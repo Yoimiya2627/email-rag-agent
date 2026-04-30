@@ -1,0 +1,8 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.hf_cache/
+chroma_db/
+.git/
+data/eval_results/
