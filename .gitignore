@@ -32,3 +32,6 @@ Thumbs.db
 
 # Logs
 *.log
+data/audit/
+data/approvals/
+data/traces/
