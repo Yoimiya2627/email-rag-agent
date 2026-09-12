@@ -41,9 +41,20 @@ Thumbs.db
 *.log
 data/audit/
 data/approvals/
+data/app/
 data/traces/
 data/mail_sync/
 data/real_emails/
 data/eval_results/*.real*.json
 data/eval_results/*.real*.md
 .pytest_tmp*/
+
+# Persistent runtime state and test caches
+.pytest_cache/
+.ruff_cache/
+data/sessions/
+data/jobs/
+*.sqlite3
+*.sqlite3-*
+*.sqlite
+*.sqlite-*
