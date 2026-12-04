@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import math
@@ -105,8 +106,60 @@ def _get_client() -> OpenAI:
     return _client
 
 
+def _is_local_cache_miss(exc: BaseException) -> bool:
+    """Distinguish HF local-cache misses from real local load failures."""
+    seen = set()
+    current = exc
+    miss_markers = (
+        "local_files_only",
+        "cached files",
+        "disk cache",
+        "offline mode",
+        "not found in cache",
+        "cannot find the requested files",
+    )
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, FileNotFoundError):
+            return True
+        if type(current).__name__ in {"LocalEntryNotFoundError", "EntryNotFoundError"}:
+            return True
+        if isinstance(current, OSError):
+            msg = str(current).lower()
+            if any(marker in msg for marker in miss_markers):
+                return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _construct_cross_encoder(cross_encoder_cls, model_name: str, *, local_files_only: bool | None, **kwargs):
+    """Instantiate CrossEncoder while gracefully dropping unsupported kwargs."""
+    attempts = []
+    base = dict(kwargs)
+    if local_files_only is not None:
+        attempts.append({**base, "local_files_only": local_files_only})
+        if "max_length" in base:
+            no_max = {k: v for k, v in base.items() if k != "max_length"}
+            attempts.append({**no_max, "local_files_only": local_files_only})
+    attempts.append(base)
+    if "max_length" in base:
+        attempts.append({k: v for k, v in base.items() if k != "max_length"})
+    last_error = None
+    for call_kwargs in attempts:
+        try:
+            return cross_encoder_cls(model_name, **call_kwargs)
+        except TypeError as exc:
+            last_error = exc
+    raise last_error
+
+
 def _get_cross_encoder():
-    """Lazy-load the local cross-encoder so normal imports stay lightweight."""
+    """Lazy-load the local cross-encoder so normal imports stay lightweight.
+
+    Tries local_files_only=True first to avoid multi-second HuggingFace Hub
+    HEAD/revision checks when the model is already cached, falling back to
+    online loading only on a local cache miss.
+    """
     global _cross_encoder, _cross_encoder_key
     key = (cfg.CROSS_ENCODER_MODEL, cfg.CROSS_ENCODER_DEVICE, getattr(cfg, "CROSS_ENCODER_MAX_LENGTH", None))
     with _cross_encoder_lock:
@@ -116,13 +169,49 @@ def _get_cross_encoder():
             if key[2]:
                 kwargs["max_length"] = key[2]
             try:
-                model = CrossEncoder(cfg.CROSS_ENCODER_MODEL, **kwargs)
-            except TypeError:
-                kwargs.pop("max_length", None)
-                model = CrossEncoder(cfg.CROSS_ENCODER_MODEL, **kwargs)
+                model = _construct_cross_encoder(
+                    CrossEncoder, cfg.CROSS_ENCODER_MODEL, local_files_only=True, **kwargs
+                )
+            except OSError as exc:
+                if not _is_local_cache_miss(exc):
+                    raise
+                logger.info("Cross-encoder not in local cache; retrying online load")
+                model = _construct_cross_encoder(
+                    CrossEncoder, cfg.CROSS_ENCODER_MODEL, local_files_only=False, **kwargs
+                )
             _cross_encoder = model
         _cross_encoder_key = key
         return _cross_encoder
+
+
+def _cross_encoder_batch_size() -> int:
+    configured = getattr(cfg, "CROSS_ENCODER_BATCH_SIZE", None)
+    if configured is not None:
+        if isinstance(configured, bool) or not isinstance(configured, int) or configured < 1:
+            raise ValueError("CROSS_ENCODER_BATCH_SIZE must be a positive integer")
+        return configured
+    device = str(getattr(cfg, "CROSS_ENCODER_DEVICE", "cpu") or "cpu").lower()
+    return 4 if device.startswith("cpu") else 32
+
+
+def _predict_cross_encoder(model, pairs: List[tuple[str, str]], batch_size: int):
+    predict = model.predict
+    kwargs = {}
+    try:
+        params = inspect.signature(predict).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if has_var_kw or "batch_size" in params:
+            kwargs["batch_size"] = batch_size
+        if has_var_kw or "show_progress_bar" in params:
+            kwargs["show_progress_bar"] = False
+    except (TypeError, ValueError):
+        kwargs = {}
+    if kwargs:
+        try:
+            return predict(pairs, **kwargs)
+        except TypeError:
+            pass
+    return predict(pairs)
 
 
 def _truncate_for_rerank(text: str, limit: int = None) -> str:
@@ -189,10 +278,19 @@ def _rerank_with_cross_encoder(query: str, results: List[SearchResult], top_n: i
     check_model_context(pairs)
     remaining_timeout(cfg.LLM_TIMEOUT)
     model = _get_cross_encoder()
-    scores = _to_float_scores(model.predict(pairs))
+    batch_size = _cross_encoder_batch_size()
+    # Sort descending by combined length so compact micro-batches group
+    # similarly-sized sequences (eliminating padding waste), then restore
+    # scores to the original candidate order with zero accuracy drift.
+    order = sorted(range(len(pairs)), key=lambda i: len(pairs[i][0]) + len(pairs[i][1]), reverse=True)
+    sorted_pairs = [pairs[i] for i in order]
+    sorted_scores = _to_float_scores(_predict_cross_encoder(model, sorted_pairs, batch_size))
     remaining_timeout(cfg.LLM_TIMEOUT)
-    if len(scores) != len(results):
-        raise ValueError(f"Score count mismatch: {len(scores)} vs {len(results)}")
+    if len(sorted_scores) != len(results):
+        raise ValueError(f"Score count mismatch: {len(sorted_scores)} vs {len(results)}")
+    scores = [0.0] * len(results)
+    for orig_idx, score in zip(order, sorted_scores):
+        scores[orig_idx] = score
     scored = sorted(zip(results, scores), key=lambda x: x[1], reverse=True)
     return [_copy_with_score(r, s) for r, s in scored[:top_n]]
 

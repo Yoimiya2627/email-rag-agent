@@ -19,6 +19,7 @@ class _Session:
     active: bool = False
     revision: int = 0
     invalidated: bool = False
+    cached_bytes: int = 0
 
 
 class SessionStore:
@@ -28,6 +29,8 @@ class SessionStore:
         self.ttl_seconds = max(1, int(ttl_seconds))
         self._entries = {}
         self._lock = threading.Lock()
+        self._session_locks = {}
+        self._total_cached_bytes = 0
         self.max_history_turns = max_history_turns
         ConversationMemory(max_history_turns)  # Validate before opening storage.
         if type(max_cached_bytes) is not int or max_cached_bytes < 1:
@@ -35,8 +38,60 @@ class SessionStore:
         self.max_cached_bytes = max_cached_bytes
         self.repository = SessionRepository(path) if path is not None else None
 
+    @contextmanager
+    def _key_lock(self, key):
+        """Per-(owner_id, session_id) lock; never acquired while holding _lock."""
+        with self._lock:
+            entry = self._session_locks.get(key)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._session_locks[key] = entry
+            entry[1] += 1
+            lock = entry[0]
+        lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+            with self._lock:
+                cur = self._session_locks.get(key)
+                if cur is not None:
+                    cur[1] -= 1
+                    if cur[1] <= 0:
+                        del self._session_locks[key]
+
+    @staticmethod
+    def _entry_bytes(entry):
+        return entry.memory.cache_size() + 256
+
+    def _put_entry_locked(self, key, entry, size):
+        old = self._entries.get(key)
+        if old is not None:
+            self._total_cached_bytes -= old.cached_bytes
+        entry.cached_bytes = size
+        self._entries[key] = entry
+        self._total_cached_bytes += size
+
+    def _pop_entry_locked(self, key):
+        old = self._entries.pop(key, None)
+        if old is not None:
+            self._total_cached_bytes -= old.cached_bytes
+        return old
+
+    def _refresh_entry_bytes_locked(self, entry):
+        new_size = self._entry_bytes(entry)
+        self._total_cached_bytes += new_size - entry.cached_bytes
+        entry.cached_bytes = new_size
+        return new_size
+
+    def _refresh_active_bytes_locked(self):
+        for entry in self._entries.values():
+            if entry.active:
+                self._refresh_entry_bytes_locked(entry)
+
     def _cache_bytes(self):
-        return sum(entry.memory.cache_size()+256 for entry in self._entries.values())
+        self._refresh_active_bytes_locked()
+        return self._total_cached_bytes
 
     @property
     def cached_bytes(self):
@@ -44,12 +99,13 @@ class SessionStore:
             return self._cache_bytes()
 
     def _evict_idle(self, exclude=()):
-        while self._cache_bytes() > self.max_cached_bytes:
+        self._refresh_active_bytes_locked()
+        while self._total_cached_bytes > self.max_cached_bytes:
             idle = [(entry.touched, key) for key, entry in self._entries.items()
                     if not entry.active and key not in exclude]
             if not idle:
                 return False
-            del self._entries[min(idle)[1]]
+            self._pop_entry_locked(min(idle)[1])
         return True
 
     def _load(self, owner_id, session_id):
@@ -58,35 +114,74 @@ class SessionStore:
         if self.repository:
             entry.revision = self.repository.revision(owner_id, session_id)
             entry.memory.load_context(self.repository.recent_context(owner_id, session_id, self.max_history_turns))
-        if entry.memory.cache_size()+256 > self.max_cached_bytes:
+        size = self._entry_bytes(entry)
+        if size > self.max_cached_bytes:
             raise SessionBusyError("Session history exceeds cache byte budget; reduce the history window or increase its budget")
+        entry.cached_bytes = size
         return entry
 
     @contextmanager
     def turn(self, owner_id, session_id):
         key = (owner_id, session_id)
         with self._lock:
-            now = time.monotonic()
-            expired = [k for k, v in self._entries.items() if not v.active and now-v.touched >= self.ttl_seconds]
-            for old in expired:
-                del self._entries[old]
-            entry = self._entries.get(key)
-            if entry is None:
-                if len(self._entries) >= self.max_sessions:
-                    idle = [(v.touched, k) for k, v in self._entries.items() if not v.active]
-                    if not idle:
-                        raise SessionBusyError('Session capacity reached')
-                    del self._entries[min(idle)[1]]
-                entry = self._entries[key] = self._load(owner_id, session_id)
-            if entry.active:
+            existing = self._entries.get(key)
+            if existing is not None and existing.active:
                 raise SessionBusyError('A turn is already running for this session')
-            if self.repository and self.repository.revision(owner_id, session_id) != entry.revision:
-                entry = self._entries[key] = self._load(owner_id, session_id)
-            if not self._evict_idle(exclude={key}):
-                self._entries.pop(key, None)
-                raise SessionBusyError('Active session histories exhaust the cache byte budget; retry when a turn finishes')
-            entry.active = True
-            snapshot = entry.memory.snapshot()
+        with self._key_lock(key):
+            created_placeholder = False
+            with self._lock:
+                now = time.monotonic()
+                expired = [k for k, v in self._entries.items() if not v.active and now-v.touched >= self.ttl_seconds]
+                for old in expired:
+                    self._pop_entry_locked(old)
+                entry = self._entries.get(key)
+                if entry is not None and entry.active:
+                    raise SessionBusyError('A turn is already running for this session')
+                need_load = entry is None
+                if need_load:
+                    if len(self._entries) >= self.max_sessions:
+                        idle = [(v.touched, k) for k, v in self._entries.items() if not v.active]
+                        if not idle:
+                            raise SessionBusyError('Session capacity reached')
+                        self._pop_entry_locked(min(idle)[1])
+                    entry = _Session(memory=ConversationMemory(self.max_history_turns), touched=now, active=True)
+                    entry.memory.cache_byte_limit = self.max_cached_bytes
+                    self._put_entry_locked(key, entry, 0)
+                    created_placeholder = True
+                else:
+                    entry.active = True
+                    cached_rev = entry.revision
+            try:
+                if need_load:
+                    loaded = self._load(owner_id, session_id)
+                    loaded.active = True
+                    loaded.touched = now
+                    entry = loaded
+                elif self.repository is not None:
+                    if self.repository.revision(owner_id, session_id) != cached_rev:
+                        loaded = self._load(owner_id, session_id)
+                        loaded.active = True
+                        loaded.touched = now
+                        entry = loaded
+            except BaseException:
+                with self._lock:
+                    if created_placeholder:
+                        self._pop_entry_locked(key)
+                    elif self._entries.get(key) is entry:
+                        entry.active = False
+                raise
+            with self._lock:
+                current = self._entries.get(key)
+                if current is not None and current.invalidated:
+                    self._pop_entry_locked(key)
+                    from core.session_repository import SessionConflictError
+                    raise SessionConflictError('session deleted during active turn')
+                size = entry.cached_bytes if entry.cached_bytes else self._entry_bytes(entry)
+                self._put_entry_locked(key, entry, size)
+                if not self._evict_idle(exclude={key}):
+                    self._pop_entry_locked(key)
+                    raise SessionBusyError('Active session histories exhaust the cache byte budget; retry when a turn finishes')
+                snapshot = entry.memory.snapshot()
         try:
             yield entry.memory
         except BaseException:
@@ -94,41 +189,59 @@ class SessionStore:
             raise
         else:
             try:
-                with self._lock:
-                    if entry.invalidated:
-                        from core.session_repository import SessionConflictError
-                        raise SessionConflictError('session deleted during active turn')
+                with self._key_lock(key):
+                    with self._lock:
+                        if entry.invalidated:
+                            from core.session_repository import SessionConflictError
+                            raise SessionConflictError('session deleted during active turn')
+                        expected_rev = entry.revision
                     if self.repository:
-                        entry.revision = self.repository.append_turns(owner_id, session_id,
-                            entry.memory.pending_turns(), expected_revision=entry.revision)
+                        pending = entry.memory.pending_turns()
+                        new_rev = self.repository.append_turns(owner_id, session_id,
+                            pending, expected_revision=expected_rev)
                         entry.memory.committed(persistent=True, base_snapshot=snapshot)
+                        with self._lock:
+                            entry.revision = new_rev
                     else:
                         entry.memory.committed()
             except BaseException:
                 entry.memory.restore(snapshot)
-                entry.revision = -1  # Force reload after any uncertain persistence result.
+                with self._lock:
+                    entry.revision = -1  # Force reload after any uncertain persistence result.
                 raise
         finally:
             with self._lock:
                 entry.active = False
                 if entry.invalidated and self._entries.get(key) is entry:
-                    self._entries.pop(key,None)
-                entry.touched = time.monotonic()
+                    self._pop_entry_locked(key)
+                else:
+                    if self._entries.get(key) is entry:
+                        self._refresh_entry_bytes_locked(entry)
+                    entry.touched = time.monotonic()
                 self._evict_idle()
 
     def clear(self, owner_id, session_id, *, invalidate_active=False):
-        with self._lock:
-            entry = self._entries.get((owner_id, session_id))
-            if entry and entry.active and not invalidate_active:
-                raise SessionBusyError('Cannot clear a running session')
+        key = (owner_id, session_id)
+        if not invalidate_active:
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry and entry.active:
+                    raise SessionBusyError('Cannot clear a running session')
+        with self._key_lock(key):
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry and entry.active and not invalidate_active:
+                    raise SessionBusyError('Cannot clear a running session')
             if self.repository:
                 self.repository.delete(owner_id, session_id)
-            if entry and entry.active:
-                entry.invalidated=True
-                entry.revision=-1
-            else:
-                self._entries.pop((owner_id, session_id), None)
-            return self.repository.context_epoch(owner_id,session_id) if self.repository else 0
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry and entry.active:
+                    entry.invalidated = True
+                    entry.revision = -1
+                else:
+                    self._pop_entry_locked(key)
+            return self.repository.context_epoch(owner_id, session_id) if self.repository else 0
 
     delete = clear
 
@@ -218,27 +331,30 @@ class SessionStore:
         # Called inside turn() before model execution. Only advance the cache
         # revision if it still matches the exact pre-event revision; concurrent
         # transcript writes must continue to fail the append CAS.
-        from core.session_repository import _key, _now
-        _key(owner_id,session_id)
-        with self._lock:
-            repo=self._persistent()
-            before=repo.revision(owner_id,session_id)
-            entry=self._entries.get((owner_id,session_id))
-            if entry is not None and entry.invalidated:
-                from core.session_repository import SessionConflictError
-                raise SessionConflictError('session deleted during active turn')
-            if entry is not None and entry.active and entry.revision!=before:
-                from core.session_repository import SessionConflictError
+        from core.session_repository import _key, _now, SessionConflictError
+        key = _key(owner_id, session_id)
+        repo = self._persistent()
+        with self._key_lock(key):
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry is not None and entry.invalidated:
+                    raise SessionConflictError('session deleted during active turn')
+                entry_active = entry.active if entry is not None else False
+                entry_rev = entry.revision if entry is not None else None
+            before = repo.revision(owner_id, session_id)
+            if entry is not None and entry_active and entry_rev != before:
                 raise SessionConflictError('session changed before current request')
             # A first request has no persisted turn yet; create a session at the
             # current tombstone revision, preserving epoch. This writes no turn.
             with repo._connect() as db:
-                db.execute('INSERT OR IGNORE INTO sessions VALUES (?,?,?,?)',(owner_id,session_id,before,_now()))
-                db.execute('INSERT OR IGNORE INTO session_epochs VALUES (?,?,0,?)',(owner_id,session_id,before))
-            kwargs.setdefault('expected_revision',before)
-            event=repo.record_current_request(owner_id,session_id,**kwargs)
-            if entry is not None and entry.revision==before:
-                entry.revision=event['revision']
+                db.execute('INSERT OR IGNORE INTO sessions VALUES (?,?,?,?)', (owner_id, session_id, before, _now()))
+                db.execute('INSERT OR IGNORE INTO session_epochs VALUES (?,?,0,?)', (owner_id, session_id, before))
+            kwargs.setdefault('expected_revision', before)
+            event = repo.record_current_request(owner_id, session_id, **kwargs)
+            with self._lock:
+                cur = self._entries.get(key)
+                if cur is not None and not cur.invalidated and cur.revision == before:
+                    cur.revision = event['revision']
             return event
 
     def generate_summary(self, owner_id, session_id, **kwargs):
@@ -273,14 +389,19 @@ class SessionStore:
     def extract_candidates(self, owner_id, session_id, **kwargs):
         # Candidate publication is a session mutation. This hook executes within
         # the same active turn as request capture, so advance only its known CAS.
-        repo=self._persistent()
-        before=repo.revision(owner_id,session_id)
-        result=repo.extract_candidates(owner_id,session_id,**kwargs)
-        if result.get('status')=='generated' and result.get('candidates'):
-            with self._lock:
-                entry=self._entries.get((owner_id,session_id))
-                if (entry is not None and not entry.invalidated and entry.revision==before==result.get('source_revision')
-                        and repo.revision(owner_id,session_id)==result.get('published_revision')
-                        and repo.context_epoch(owner_id,session_id)==result.get('epoch')):
-                    entry.revision=result['published_revision']
+        key = (owner_id, session_id)
+        repo = self._persistent()
+        before = repo.revision(owner_id, session_id)
+        result = repo.extract_candidates(owner_id, session_id, **kwargs)
+        if result.get('status') == 'generated' and result.get('candidates'):
+            with self._key_lock(key):
+                current_rev = repo.revision(owner_id, session_id)
+                current_epoch = repo.context_epoch(owner_id, session_id)
+                with self._lock:
+                    entry = self._entries.get(key)
+                    if (entry is not None and not entry.invalidated
+                            and entry.revision == before == result.get('source_revision')
+                            and current_rev == result.get('published_revision')
+                            and current_epoch == result.get('epoch')):
+                        entry.revision = result['published_revision']
         return result

@@ -134,8 +134,9 @@ def extract_filters(query: str, *, diagnostics: dict | None = None) -> dict:
         diagnostics.clear()
         diagnostics.update(status="pending", attempt_count=0)
     try:
-        system = _FILTER_SYSTEM + f"\n检索参考时间（含时区）：{_now().isoformat()}。"
-        messages = build_model_messages(system, query, stage="filter", model=cfg.DEEPSEEK_MODEL, model_revision=getattr(cfg, "MODEL_REVISION", None), max_output_tokens=1500)
+        ref_time = _prompt_reference_time(_now())
+        user_prompt = f"检索参考时间（含时区）：{ref_time}。\n{query}"
+        messages = build_model_messages(_FILTER_SYSTEM, user_prompt, stage="filter", model=cfg.DEEPSEEK_MODEL, model_revision=getattr(cfg, "MODEL_REVISION", None), max_output_tokens=1500, original_request=query)
         if diagnostics is not None:
             diagnostics["attempt_count"] = 1
         resp = create_completion(_get_client(), stage="filter",
@@ -221,6 +222,24 @@ def _now():
     return _clock_reference() or datetime.now(_retrieval_timezone())
 
 
+def _prompt_reference_time(dt: datetime, *, truncate_live_to_hour: bool = False) -> str:
+    """Format reference time for prompts while preserving KV-cache stability.
+
+    Evaluation reference instants and explicitly second-aligned fixed clocks
+    (microsecond == 0) retain their exact ISO representation. Live wall clocks
+    (microsecond != 0) drop sub-minute (or sub-hour when hourly bucketing is
+    chosen) precision so repeated requests hit DeepSeek automatic KV prefix
+    caching without changing calendar relative-date interpretation.
+    """
+    from agents.execution_scope import current_execution_scope, evaluation_reference_instant
+    tz = dt.tzinfo or _retrieval_timezone()
+    if evaluation_reference_instant(current_execution_scope(), tz) is not None or dt.microsecond == 0:
+        return dt.isoformat()
+    if truncate_live_to_hour:
+        return dt.replace(minute=0, second=0, microsecond=0).isoformat()
+    return dt.replace(second=0, microsecond=0).isoformat()
+
+
 @contextmanager
 def _fixed_reference_time(value=None):
     """Freeze one validated instant and always restore the caller's clock."""
@@ -299,7 +318,8 @@ def _body_candidates(results, scope):
 
 @index_snapshot()
 def retrieve(query: str, *, filters: dict = None, top_n: int = None,
-             fetch_k: int = None, history=None, diagnostics: dict | None = None,
+             fetch_k: int = None, rerank_limit: int | None = None,
+             history=None, diagnostics: dict | None = None,
              reference_time: datetime | None = None) -> List[SearchResult]:
     """Full retrieval pipeline: rewrite → extract filters → hybrid search →
     post-filter → rerank.
@@ -310,6 +330,10 @@ def retrieve(query: str, *, filters: dict = None, top_n: int = None,
         top_n:   results kept after rerank (default cfg.RERANK_TOP_N).
         fetch_k: candidates pulled from hybrid search before post-filter and
                  rerank get room to work (default cfg.TOP_K * 4).
+        rerank_limit: optional cap on how many top candidates are scored by the
+                      reranker; remaining candidates keep their original RRF
+                      order strictly behind the reranked head without mixing
+                      score scales.
         diagnostics: opt-in caller-owned stage details, including extracted
                      filters and candidate IDs. Never logged automatically.
         reference_time: fixed instant for relative dates, converted to the
@@ -321,11 +345,15 @@ def retrieve(query: str, *, filters: dict = None, top_n: int = None,
     details = diagnostics if diagnostics is not None else {}
     details.clear()
     details.update(status="running", stage="validate", top_n=top_n, fetch_k=fetch_k)
+    if rerank_limit is not None:
+        details["rerank_limit"] = rerank_limit
     try:
         if isinstance(top_n, bool) or not isinstance(top_n, int) or top_n < 1:
             raise ValueError("top_n 必须为正整数")
         if isinstance(fetch_k, bool) or not isinstance(fetch_k, int) or fetch_k < 1:
             raise ValueError("fetch_k 必须为正整数")
+        if rerank_limit is not None and (isinstance(rerank_limit, bool) or not isinstance(rerank_limit, int) or rerank_limit < 1):
+            raise ValueError("rerank_limit 必须为正整数")
         with _fixed_reference_time(reference_time) as reference:
             details["reference_time"] = reference.isoformat()
             # Explicit structured filters bypass both model interpretation stages.
@@ -367,10 +395,26 @@ def retrieve(query: str, *, filters: dict = None, top_n: int = None,
             # History rewrites resolve follow-up subjects for the scorer too.
             scoring_query = rewritten if history else query
             details.update(stage="rerank", scoring_query=scoring_query)
-            if diagnostics is not None:
+            if rerank_limit is not None and len(results) > rerank_limit:
+                head = results[:rerank_limit]
+                tail = results[rerank_limit:]
+                head_top_n = min(top_n, len(head))
+                details["rerank_scored_count"] = len(head)
+                if diagnostics is not None:
+                    details["reranker"] = {}
+                    reranked_head = rerank(scoring_query, head, top_n=head_top_n, diagnostics=details["reranker"])
+                else:
+                    reranked_head = rerank(scoring_query, head, top_n=head_top_n)
+                remaining = max(0, top_n - len(reranked_head))
+                results = reranked_head + tail[:remaining] if remaining else reranked_head
+            elif diagnostics is not None:
+                if rerank_limit is not None:
+                    details["rerank_scored_count"] = len(results)
                 details["reranker"] = {}
                 results = rerank(scoring_query, results, top_n=top_n, diagnostics=details["reranker"])
             else:
+                if rerank_limit is not None:
+                    details["rerank_scored_count"] = len(results)
                 results = rerank(scoring_query, results, top_n=top_n)
             details.update(status="ok" if results else "empty", stage="complete",
                            returned_count=len(results))

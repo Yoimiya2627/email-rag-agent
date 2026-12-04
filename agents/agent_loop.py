@@ -5,6 +5,7 @@ import json
 import copy
 import logging
 import re
+import threading
 import time
 import sqlite3
 from collections import Counter
@@ -34,6 +35,9 @@ import config.settings as cfg
 
 logger = logging.getLogger(__name__)
 _client = None
+_mcp_backend = None
+_mcp_backend_key = None
+_mcp_backend_lock = threading.Lock()
 
 
 def _get_client() -> OpenAI:
@@ -56,14 +60,22 @@ get_email 只展示一个区间，has_more=true 时按 next_start 和同一 sour
 _CITATION = re.compile(r"\[([^\[\]\n#]{1,200})#([^\[\]\n#]{1,200})\]")
 
 
-def _system_prompt():
-    from core.pipeline import _retrieval_timezone, _now
+def _static_system_prompt():
+    from core.pipeline import _retrieval_timezone
     return _SYSTEM + (
         f"\n邮件检索使用的日历时区为 {_retrieval_timezone()}。"
-        f"当前检索参考时间为 {_now().isoformat()}；相对日期按此时间解释。"
         "工具中的 date 保留原始时间戳；带 UTC 或时区偏移的发件日期，必须先换算到此检索时区再判断是否符合用户日期。"
         "不能只因原始 UTC 日期与用户的本地日期不同就说不匹配；IANA 时区按邮件当日的夏令时规则换算。"
         "未声明时区的日期按检索本地日期理解，不猜测为 UTC；正文账单日期不能代替发件日期。"
+    )
+
+
+def _system_prompt():
+    from core.pipeline import _now, _prompt_reference_time
+    # Keep all static instructions in the unbroken leading prefix and bucket
+    # live reference timestamps cleanly (hourly) at the tail for KV caching.
+    return _static_system_prompt() + (
+        f"\n当前检索参考时间为 {_prompt_reference_time(_now(), truncate_live_to_hour=True)}；相对日期按此时间解释。"
     )
 
 
@@ -73,9 +85,55 @@ def _serialize_tool_calls(tool_calls) -> list:
             for call in tool_calls]
 
 
+def _mcp_backend_cache_key():
+    scope = current_execution_scope()
+    eval_dir = str(scope.run_dir) if scope is not None and scope.evaluation else None
+    return (
+        getattr(cfg, "MCP_SERVER_URL", None),
+        getattr(cfg, "MCP_AUTH_TOKEN", None),
+        getattr(cfg, "MCP_TOOL_SCHEMA_CACHE_SECONDS", 60),
+        getattr(cfg, "LLM_TIMEOUT", 60),
+        getattr(cfg, "MCP_AUDIT_LOG_PATH", None),
+        getattr(cfg, "ENABLE_MCP_AUDIT", True),
+        eval_dir,
+        create_mcp_backend_from_settings,
+    )
+
+
+def close_mcp_backend() -> None:
+    """Close and clear any cached MCP tool backend cleanly."""
+    global _mcp_backend, _mcp_backend_key
+    with _mcp_backend_lock:
+        old = _mcp_backend
+        _mcp_backend = None
+        _mcp_backend_key = None
+    close = getattr(old, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
 def _get_tool_backend():
+    global _mcp_backend, _mcp_backend_key
     if cfg.AGENT_TOOL_BACKEND == "mcp":
-        return create_mcp_backend_from_settings()
+        key = _mcp_backend_cache_key()
+        old = None
+        with _mcp_backend_lock:
+            if _mcp_backend is None or _mcp_backend_key != key:
+                old = _mcp_backend
+                _mcp_backend = create_mcp_backend_from_settings()
+                _mcp_backend_key = key
+            backend = _mcp_backend
+        if old is not None and old is not backend:
+            close = getattr(old, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+        return backend
     return LocalToolBackend(schemas_provider=lambda: TOOL_SCHEMAS,
                             call_tool_fn=lambda name, args: call_tool(name, args))
 

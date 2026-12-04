@@ -7,12 +7,15 @@ remains local; MCP is only used when `AGENT_TOOL_BACKEND=mcp`.
 from __future__ import annotations
 
 import asyncio
+import atexit
+import concurrent.futures
 import contextvars
 import copy
 import json
 import threading
 import time
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any, Callable
 
@@ -139,36 +142,57 @@ class MCPToolBackend:
         self.audit_logger = audit_logger or MCPAuditLogger.from_settings()
         self._schema_cache: list[dict] | None = None
         self._schema_cache_at = 0.0
-        # This backend normally lives for one run. Never infer cross-run/server idempotency.
+        self._schema_cache_policy: tuple | None = None
+        # Keyed by (owner_id, run_id, name, args_digest) so reusing this backend
+        # across runs never leaks approval state across distinct runs.
         self._approval_results: dict[tuple[str, str, str, str], dict] = {}
+        self._state_lock = threading.Lock()
+
+    def close(self) -> None:
+        close = getattr(self.client, "close", None)
+        if callable(close):
+            close()
 
     def tool_schemas(self) -> list[dict]:
         now = time.monotonic()
-        if (
-            self._schema_cache is not None
-            and self.schema_cache_seconds > 0
-            and now - self._schema_cache_at < self.schema_cache_seconds
-        ):
-            return self._schema_cache
+        policy_key = (
+            tuple(sorted(getattr(cfg, "MCP_ALLOWED_TOOLS", ()) or ())),
+            bool(getattr(cfg, "MCP_READ_ONLY_MODE", False)),
+        )
+        with self._state_lock:
+            if (
+                self._schema_cache is not None
+                and self._schema_cache_policy == policy_key
+                and self.schema_cache_seconds > 0
+                and now - self._schema_cache_at < self.schema_cache_seconds
+            ):
+                return self._schema_cache
 
         result = self.client.list_tools()
         tools = _get_field(result, "tools", default=result)
         visible = ToolPolicy.from_settings().visible_specs(TOOL_REGISTRY)
-        self._schema_cache = [mcp_tool_to_openai_schema(tool) for tool in tools
-                              if _get_field(tool, "name") in visible]
-        self._schema_cache_at = now
-        return self._schema_cache
+        schemas = [mcp_tool_to_openai_schema(tool) for tool in tools
+                   if _get_field(tool, "name") in visible]
+        with self._state_lock:
+            self._schema_cache = schemas
+            self._schema_cache_at = now
+            self._schema_cache_policy = policy_key
+        return schemas
 
     def refresh_tools(self) -> list[dict]:
-        self._schema_cache = None
-        self._schema_cache_at = 0.0
+        with self._state_lock:
+            self._schema_cache = None
+            self._schema_cache_at = 0.0
+            self._schema_cache_policy = None
         return self.tool_schemas()
 
     def validate_reference_clock(self, contract: dict) -> None:
         # The production transport owns protocol negotiation. Injected local test
         # clients do not acquire capabilities through dynamic Mock attributes.
         if isinstance(self.client, StreamableHttpMCPClient):
-            names = [item["function"]["name"] for item in (self._schema_cache or [])]
+            with self._state_lock:
+                cached = self._schema_cache or []
+            names = [item["function"]["name"] for item in cached]
             self.client.validate_reference_clock(contract, names)
 
     def call_tool(self, name: str, arguments: dict) -> Any:
@@ -190,8 +214,13 @@ class MCPToolBackend:
                 else:
                     if context and visible[name].requires_approval:
                         cache_key = (context.owner_id, context.run_id, name, content_digest(arguments))
-                    if cache_key is not None and cache_key in self._approval_results:
-                        normalized = copy.deepcopy(self._approval_results[cache_key])
+                    cached = None
+                    if cache_key is not None:
+                        with self._state_lock:
+                            if cache_key in self._approval_results:
+                                cached = copy.deepcopy(self._approval_results[cache_key])
+                    if cached is not None:
+                        normalized = cached
                         cache_hit = True
                     else:
                         submitted = True
@@ -245,9 +274,10 @@ class MCPToolBackend:
         if key is None or context is None:
             return
         capacity = max(1, min(context.max_tool_calls, 128))
-        if key not in self._approval_results and len(self._approval_results) >= capacity:
-            self._approval_results.pop(next(iter(self._approval_results)))
-        self._approval_results[key] = copy.deepcopy(result)
+        with self._state_lock:
+            if key not in self._approval_results and len(self._approval_results) >= capacity:
+                self._approval_results.pop(next(iter(self._approval_results)))
+            self._approval_results[key] = copy.deepcopy(result)
 
 
 class MCPAuditLogger:
@@ -296,12 +326,37 @@ class MCPAuditLogger:
 
 
 class StreamableHttpMCPClient:
-    """Small synchronous facade over the MCP SDK streamable HTTP client."""
+    """Synchronous facade over a persistent MCP SDK streamable HTTP session.
+
+    Maintains one lazily-started background asyncio event loop and one pooled
+    keep-alive ClientSession owned by a single task (satisfying anyio's task-
+    affine cancel-scope contract), eliminating per-call thread spawns, event-
+    loop creation, and repeated MCP initialize() handshakes.
+    """
 
     def __init__(self, server_url: str, timeout: int | None = None):
         self.server_url = server_url
         self.timeout = timeout or cfg.LLM_TIMEOUT
         self._reference_capabilities = None
+        self._loop_lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._async_lock: asyncio.Lock | None = None
+        self._session: Any = None
+        self._session_config: Any = None
+        self._session_task: asyncio.Task | None = None
+        self._session_close_event: asyncio.Event | None = None
+        ref = weakref.ref(self)
+        atexit.register(self._atexit_close, ref)
+
+    @staticmethod
+    def _atexit_close(ref) -> None:
+        client = ref()
+        if client is not None:
+            try:
+                client.close()
+            except BaseException:
+                pass
 
     def validate_reference_clock(self, contract: dict, names: list[str]) -> None:
         from core.run_reference import prepare_reference
@@ -319,95 +374,261 @@ class StreamableHttpMCPClient:
             headers["Authorization"] = f"Bearer {cfg.MCP_AUTH_TOKEN}"
         return headers
 
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._loop_lock:
+            if (
+                self._loop is not None
+                and not self._loop.is_closed()
+                and self._thread is not None
+                and self._thread.is_alive()
+            ):
+                return self._loop
+            loop = asyncio.new_event_loop()
+            started = threading.Event()
+
+            def run_loop() -> None:
+                asyncio.set_event_loop(loop)
+                started.set()
+                try:
+                    loop.run_forever()
+                finally:
+                    pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        try:
+                            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                        except BaseException:
+                            pass
+                    loop.close()
+
+            thread = threading.Thread(target=run_loop, daemon=True, name="mcp-client-loop")
+            thread.start()
+            started.wait(5.0)
+            self._loop = loop
+            self._thread = thread
+            self._async_lock = None
+            return loop
+
+    def _get_async_lock(self) -> asyncio.Lock:
+        if self._async_lock is None:
+            self._async_lock = asyncio.Lock()
+        return self._async_lock
+
     def _run(self, coro_factory: Callable[[], Any]) -> Any:
-        box: dict[str, Any] = {}
         timeout = remaining_timeout(self.timeout)
         inherited = contextvars.copy_context()
+        loop = self._ensure_loop()
+        done: concurrent.futures.Future = concurrent.futures.Future()
+        task_holder: dict[str, asyncio.Task] = {}
 
-        async def run_bounded():
-            box["loop"] = asyncio.get_running_loop()
-            box["task"] = asyncio.current_task()
-            return await asyncio.wait_for(coro_factory(), timeout=timeout)
+        def schedule() -> None:
+            if done.cancelled():
+                return
 
-        def worker() -> None:
+            async def run_bounded():
+                return await asyncio.wait_for(coro_factory(), timeout=timeout)
+
             try:
-                box["result"] = asyncio.run(run_bounded())
-            except BaseException as exc:
-                box["error"] = exc
+                task = loop.create_task(run_bounded(), context=inherited)
+            except TypeError:
+                task = inherited.run(loop.create_task, run_bounded())
+            task_holder["task"] = task
 
-        thread = threading.Thread(target=lambda: inherited.run(worker), daemon=True)
-        thread.start()
-        thread.join(timeout + 0.05)
-        if thread.is_alive():
+            def on_done(finished: asyncio.Task) -> None:
+                if done.done():
+                    return
+                if finished.cancelled():
+                    done.set_exception(asyncio.CancelledError())
+                else:
+                    exc = finished.exception()
+                    if exc is not None:
+                        done.set_exception(exc)
+                    else:
+                        done.set_result(finished.result())
+
+            task.add_done_callback(on_done)
+
+        try:
+            loop.call_soon_threadsafe(schedule)
+        except RuntimeError:
+            raise TimeoutError("MCP event loop is unavailable; remote outcome is unknown") from None
+
+        try:
+            return done.result(timeout=timeout + 0.05)
+        except concurrent.futures.TimeoutError:
             # Cooperative local cancellation; this is not proof a remote operation stopped.
-            event_loop, task = box.get("loop"), box.get("task")
-            if event_loop is not None and task is not None:
+            task = task_holder.get("task")
+            if task is not None:
                 try:
-                    event_loop.call_soon_threadsafe(task.cancel)
+                    loop.call_soon_threadsafe(task.cancel)
                 except RuntimeError:
                     pass
-            raise TimeoutError("MCP wait timed out; remote outcome is unknown")
-        if "error" in box:
-            if isinstance(box["error"], (asyncio.CancelledError, asyncio.TimeoutError)):
-                raise TimeoutError("MCP request cancelled; remote outcome is unknown")
-            raise box["error"]
-        return box.get("result")
+            raise TimeoutError("MCP wait timed out; remote outcome is unknown") from None
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            raise TimeoutError("MCP request cancelled; remote outcome is unknown") from None
+
+    async def _close_session_async(self) -> None:
+        close_event = self._session_close_event
+        task = self._session_task
+        self._session = None
+        self._session_config = None
+        self._session_close_event = None
+        self._session_task = None
+        if close_event is not None:
+            close_event.set()
+        if task is not None:
+            if not task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+                except BaseException:
+                    task.cancel()
+                    try:
+                        await task
+                    except BaseException:
+                        pass
+            else:
+                try:
+                    task.exception()
+                except BaseException:
+                    pass
+
+    async def _ensure_session_async(self) -> tuple[Any, bool]:
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
+
+        headers = self.headers()
+        config = (
+            self.server_url,
+            tuple(sorted(headers.items())),
+            streamablehttp_client,
+            ClientSession,
+        )
+        if (
+            self._session is not None
+            and self._session_config == config
+            and self._session_task is not None
+            and not self._session_task.done()
+        ):
+            return self._session, True
+
+        await self._close_session_async()
+
+        loop = asyncio.get_running_loop()
+        ready: asyncio.Future = loop.create_future()
+        close_event = asyncio.Event()
+        connect_timeout = remaining_timeout(self.timeout)
+
+        async def owner_task() -> None:
+            try:
+                async with streamablehttp_client(
+                    self.server_url,
+                    headers=headers,
+                    timeout=connect_timeout,
+                ) as (read_stream, write_stream, _):
+                    async with ClientSession(read_stream, write_stream) as session:
+                        await session.initialize()
+                        if not ready.done():
+                            ready.set_result(session)
+                        await close_event.wait()
+            except BaseException as exc:
+                if not ready.done():
+                    ready.set_exception(exc)
+
+        task = loop.create_task(owner_task())
+        try:
+            session = await ready
+        except BaseException:
+            close_event.set()
+            if not task.done():
+                task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+            raise
+        self._session = session
+        self._session_config = config
+        self._session_task = task
+        self._session_close_event = close_event
+        return session, False
 
     async def _list_tools_async(self) -> Any:
-        from mcp import ClientSession
-        from mcp.client.streamable_http import streamablehttp_client
-
-        async with streamablehttp_client(
-            self.server_url,
-            headers=self.headers(),
-            timeout=remaining_timeout(self.timeout),
-        ) as (read_stream, write_stream, _):
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
-                result = await session.list_tools()
-                capabilities = {}
-                for tool in result.tools:
-                    meta = _get_field(tool, "meta", "_meta", default=None)
-                    version = meta.get(REFERENCE_CLOCK_META) if isinstance(meta, dict) else None
-                    capabilities[tool.name] = version if type(version) is int else None
-                self._reference_capabilities = capabilities
-                return result
+        async with self._get_async_lock():
+            result = None
+            for attempt in range(2):
+                session, reused = await self._ensure_session_async()
+                try:
+                    result = await session.list_tools()
+                    break
+                except (asyncio.CancelledError, asyncio.TimeoutError, RunDeadlineExceeded, ContextBudgetExceeded):
+                    await self._close_session_async()
+                    raise
+                except Exception:
+                    await self._close_session_async()
+                    if not reused or attempt == 1:
+                        raise
+            capabilities = {}
+            for tool in result.tools:
+                meta = _get_field(tool, "meta", "_meta", default=None)
+                version = meta.get(REFERENCE_CLOCK_META) if isinstance(meta, dict) else None
+                capabilities[tool.name] = version if type(version) is int else None
+            self._reference_capabilities = capabilities
+            return result
 
     async def _call_tool_async(self, name: str, arguments: dict) -> Any:
-        from mcp import ClientSession
-        from mcp.client.streamable_http import streamablehttp_client
-
         contract = _active_reference_clock()
         if contract is not None:
             if self._reference_capabilities is None:
                 await self._list_tools_async()
             self.validate_reference_clock(contract, [name])
-        async with streamablehttp_client(
-            self.server_url,
-            headers=self.headers(),
-            timeout=remaining_timeout(self.timeout),
-        ) as (read_stream, write_stream, _):
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
-                kwargs = {"meta": {REFERENCE_CLOCK_META: contract}} if contract is not None else {}
+        async with self._get_async_lock():
+            session, _reused = await self._ensure_session_async()
+            kwargs = {"meta": {REFERENCE_CLOCK_META: contract}} if contract is not None else {}
+            try:
                 result = await session.call_tool(name, arguments=arguments, **kwargs)
-                if contract is not None:
-                    from core.run_reference import prepare_reference
-                    payload = normalize_mcp_result(result)
-                    echoed = payload.get("reference_clock") if isinstance(payload, dict) else None
-                    try:
-                        canonical = prepare_reference({"reference_clock": echoed})[1]
-                    except (ValueError, RuntimeError, TypeError):
-                        raise MCPReferenceClockError("mcp_reference_clock_mismatch") from None
-                    if canonical != contract:
-                        raise MCPReferenceClockError("mcp_reference_clock_mismatch")
-                return result
+            except BaseException:
+                # Never silently retry a submitted tool call; drop the broken
+                # session so the next caller reconnects cleanly.
+                await self._close_session_async()
+                raise
+        if contract is not None:
+            from core.run_reference import prepare_reference
+            payload = normalize_mcp_result(result)
+            echoed = payload.get("reference_clock") if isinstance(payload, dict) else None
+            try:
+                canonical = prepare_reference({"reference_clock": echoed})[1]
+            except (ValueError, RuntimeError, TypeError):
+                raise MCPReferenceClockError("mcp_reference_clock_mismatch") from None
+            if canonical != contract:
+                raise MCPReferenceClockError("mcp_reference_clock_mismatch")
+        return result
 
     def list_tools(self) -> Any:
         return self._run(self._list_tools_async)
 
     def call_tool(self, name: str, arguments: dict) -> Any:
         return self._run(lambda: self._call_tool_async(name, arguments))
+
+    def close(self) -> None:
+        with self._loop_lock:
+            loop = self._loop
+            thread = self._thread
+            self._loop = None
+            self._thread = None
+            self._async_lock = None
+        if loop is not None and not loop.is_closed():
+            try:
+                fut = asyncio.run_coroutine_threadsafe(self._close_session_async(), loop)
+                fut.result(timeout=2.0)
+            except BaseException:
+                pass
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except RuntimeError:
+                pass
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
 
 
 def create_mcp_backend_from_settings() -> MCPToolBackend:
