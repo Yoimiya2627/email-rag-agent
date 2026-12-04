@@ -75,22 +75,36 @@ def _summary_payload(turns,task,revision,available):
         'snapshot_coverage':{'complete':len(turns)==available,'selected_turns':len(turns),'available_turns_at_least':available}}
 
 
+def _get_summary_db(repo, db, owner_id, session_id, *, active_task=None):
+    identity=_key(owner_id,session_id)
+    task=active_task if active_task is not None else repo._active_task(db,identity)
+    row=db.execute('''SELECT s.payload FROM semantic_summaries s JOIN sessions c
+        ON c.owner_id=s.owner_id AND c.session_id=s.session_id JOIN session_epochs e
+        ON e.owner_id=s.owner_id AND e.session_id=s.session_id
+        WHERE s.owner_id=? AND s.session_id=? AND s.task_id=? AND s.status='valid'
+        AND s.source_revision<=c.revision AND s.epoch=e.epoch ORDER BY s.created_at DESC LIMIT 1''',(*identity,task)).fetchone()
+    if row is None: return None
+    summary=json.loads(row[0])
+    sources=summary.get('sources',[])
+    if sources:
+        turn_ids=list(dict.fromkeys(source['turn_id'] for source in sources))
+        originals={}
+        for start in range(0,len(turn_ids),200):
+            chunk=turn_ids[start:start+200]
+            placeholders=','.join('?' for _ in chunk)
+            for orig in db.execute('SELECT turn_id,query,answer,metadata FROM session_turns WHERE owner_id=? AND session_id=? AND turn_id IN ('+placeholders+')',(*identity,*chunk)):
+                originals[orig['turn_id']]=orig
+        for source in sources:
+            original=originals.get(source['turn_id'])
+            if original is None or json.loads(original['metadata']).get('exclude_from_model_context') or any(hashlib.sha256(original[field].encode()).hexdigest()!=source[field+'_sha256'] for field in ('query','answer')):
+                return None
+    return summary
+
+
 def get_summary(repo,owner_id,session_id):
     identity=_key(owner_id,session_id)
     with repo._connect() as db:
-        task=repo._active_task(db,identity)
-        row=db.execute('''SELECT s.payload FROM semantic_summaries s JOIN sessions c
-            ON c.owner_id=s.owner_id AND c.session_id=s.session_id JOIN session_epochs e
-            ON e.owner_id=s.owner_id AND e.session_id=s.session_id
-            WHERE s.owner_id=? AND s.session_id=? AND s.task_id=? AND s.status='valid'
-            AND s.source_revision<=c.revision AND s.epoch=e.epoch ORDER BY s.created_at DESC LIMIT 1''',(*identity,task)).fetchone()
-        if row is None: return None
-        summary=json.loads(row[0])
-        for source in summary.get('sources',[]):
-            original=db.execute('SELECT query,answer,metadata FROM session_turns WHERE owner_id=? AND session_id=? AND turn_id=?',(*identity,source['turn_id'])).fetchone()
-            if original is None or json.loads(original['metadata']).get('exclude_from_model_context') or any(hashlib.sha256(original[field].encode()).hexdigest()!=source[field+'_sha256'] for field in ('query','answer')):
-                return None
-        return summary
+        return _get_summary_db(repo,db,*identity)
 
 
 def validate_summary(value,turns):
@@ -160,16 +174,31 @@ def generate_summary(repo,owner_id,session_id,*,generate,budget=None,force=False
         task=repo._active_task(db,identity)
         # Rebuild from original turns each time; never recursively summarize a summary.
         rows=db.execute('SELECT t.seq FROM session_turns t JOIN context_turn_tasks m ON m.owner_id=t.owner_id AND m.session_id=t.session_id AND m.turn_id=t.turn_id WHERE t.owner_id=? AND t.session_id=? AND m.task_id=? AND NOT COALESCE(json_extract(t.metadata,"$.exclude_from_model_context"),0) ORDER BY t.seq DESC LIMIT ?',(*identity,task,max_turns+1)).fetchall()
-        turns=[]
-        for index_row in rows[:max_turns]:
-            row=db.execute('SELECT * FROM session_turns WHERE seq=? AND owner_id=? AND session_id=?',(index_row['seq'],*identity)).fetchone()
+        selected_rows=rows[:max_turns]
+        turns_by_seq={}
+        for start in range(0,len(selected_rows),200):
+            chunk=[r['seq'] for r in selected_rows[start:start+200]]
+            placeholders=','.join('?' for _ in chunk)
+            for r in db.execute('SELECT * FROM session_turns WHERE owner_id=? AND session_id=? AND seq IN ('+placeholders+')',(*identity,*chunk)):
+                turns_by_seq[r['seq']]=r
+        base_chars=len(json.dumps(_summary_payload([],task,revision,len(rows)),ensure_ascii=False))
+        running_chars=base_chars
+        turns_rev=[]
+        for index_row in selected_rows:
+            row=turns_by_seq.get(index_row['seq'])
+            if row is None:continue
             item=_minimal_summary_turn(row)
-            candidate=[item,*turns]
-            candidate_payload=_summary_payload(candidate,task,revision,len(rows))
+            item_chars=len(json.dumps(item,ensure_ascii=False))+(2 if turns_rev else 0)
             # max_chars covers the complete serialized callback input, including
             # JSON escaping, schema instructions and bounded uncertainty flags.
-            if len(json.dumps(candidate_payload,ensure_ascii=False))>max_chars:break
-            turns=candidate
+            if running_chars+item_chars+32>=max_chars:
+                candidate=[*reversed(turns_rev)]
+                candidate.insert(0,item)
+                if len(json.dumps(_summary_payload(candidate,task,revision,len(rows)),ensure_ascii=False))>max_chars:
+                    break
+            running_chars+=item_chars
+            turns_rev.append(item)
+        turns=list(reversed(turns_rev))
         if len(turns)<min_turns:
             return {'status':'below_threshold','reason':'bounded_input_snapshot','summary':existing,'available_turns':len(turns)}
         payload=_summary_payload(turns,task,revision,len(rows))

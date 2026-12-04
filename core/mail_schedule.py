@@ -8,7 +8,13 @@ import time
 from pathlib import Path
 import uuid
 
-from core.jobs import CapacityExceeded
+from core.jobs import (
+    CapacityExceeded,
+    SQLiteConnectionPool,
+    _file_identity,
+    _mark_schema_initialized,
+    _schema_initialized,
+)
 
 
 _TERMINAL = {'succeeded', 'failed', 'incomplete', 'cancelled', 'interrupted'}
@@ -44,6 +50,14 @@ class MailScheduleStore:
     def __init__(self, path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._pool = SQLiteConnectionPool(self.path, timeout=30.0, owner=self)
+        self._ensure_schema()
+
+    def _ensure_schema(self) -> None:
+        ident = _file_identity(self._pool.path)
+        cache_key = ('mail_schedule_v1', str(self._pool.path), ident)
+        if ident is not None and _schema_initialized(cache_key):
+            return
         with self._db() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS mail_schedules (
                 owner TEXT NOT NULL, account_id TEXT NOT NULL, enabled INTEGER NOT NULL,
@@ -51,17 +65,24 @@ class MailScheduleStore:
                 revision INTEGER NOT NULL, next_due REAL, failure_count INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT, last_job_id TEXT, operation_key TEXT, attempt_revision INTEGER,
                 pending_request TEXT, updated REAL NOT NULL, PRIMARY KEY(owner,account_id))''')
+            db.execute('CREATE INDEX IF NOT EXISTS mail_schedules_due ON mail_schedules(enabled, next_due)')
+            db.execute('CREATE INDEX IF NOT EXISTS mail_schedules_active_op ON mail_schedules(owner, account_id) WHERE operation_key IS NOT NULL')
+        ident = _file_identity(self._pool.path)
+        if ident is not None:
+            _mark_schema_initialized(('mail_schedule_v1', str(self._pool.path), ident))
+
+    def close(self) -> None:
+        self._pool.close()
+
+    @contextmanager
+    def _read(self):
+        with self._pool.connection(write=False) as db:
+            yield db
 
     @contextmanager
     def _db(self):
-        db = sqlite3.connect(self.path, timeout=30)
-        db.row_factory = sqlite3.Row
-        try:
-            with db:
-                db.execute('BEGIN IMMEDIATE')
-                yield db
-        finally:
-            db.close()
+        with self._pool.connection(write=True) as db:
+            yield db
 
     @staticmethod
     def _public(row):
@@ -75,7 +96,7 @@ class MailScheduleStore:
 
     def get(self, owner, account_id):
         _identity(owner, account_id)
-        with self._db() as db:
+        with self._read() as db:
             row = db.execute('SELECT * FROM mail_schedules WHERE owner=? AND account_id=?',
                              (owner, account_id)).fetchone()
         if row is None:
@@ -101,7 +122,7 @@ class MailScheduleStore:
 
     def all_due(self, now):
         """Internal owner/account identifiers, including old attempts to reconcile."""
-        with self._db() as db:
+        with self._read() as db:
             return [(row['owner'], row['account_id']) for row in db.execute('''SELECT owner,account_id
                 FROM mail_schedules WHERE operation_key IS NOT NULL OR
                 (enabled=1 AND next_due IS NOT NULL AND next_due<=?) ORDER BY owner,account_id''', (now,))]

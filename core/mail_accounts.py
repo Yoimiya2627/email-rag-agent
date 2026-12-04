@@ -14,13 +14,52 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
 from typing import Protocol
 import uuid
+
+from core.jobs import (
+    SQLiteConnectionPool,
+    _file_identity,
+    _mark_schema_initialized,
+    _schema_initialized,
+)
 
 IMAP_HOST = "imap.163.com"
 IMAP_PORT = 993
 _ADDRESS = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}@163\.com", re.ASCII)
 _ACCOUNT_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
+_DPAPI_LOCK = threading.Lock()
+_DPAPI_HANDLES = None
+
+
+def _get_dpapi_handles():
+    global _DPAPI_HANDLES
+    if _DPAPI_HANDLES is not None:
+        return _DPAPI_HANDLES
+    with _DPAPI_LOCK:
+        if _DPAPI_HANDLES is not None:
+            return _DPAPI_HANDLES
+        from ctypes import wintypes
+
+        class Blob(ctypes.Structure):
+            _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_ubyte))]
+
+        crypt = ctypes.WinDLL("crypt32", use_last_error=True)
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        blob_ptr = ctypes.POINTER(Blob)
+        crypt.CryptProtectData.argtypes = [blob_ptr, wintypes.LPCWSTR, blob_ptr,
+                                           ctypes.c_void_p, ctypes.c_void_p,
+                                           wintypes.DWORD, blob_ptr]
+        crypt.CryptUnprotectData.argtypes = [blob_ptr, ctypes.c_void_p, blob_ptr,
+                                             ctypes.c_void_p, ctypes.c_void_p,
+                                             wintypes.DWORD, blob_ptr]
+        crypt.CryptProtectData.restype = wintypes.BOOL
+        crypt.CryptUnprotectData.restype = wintypes.BOOL
+        kernel.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel.LocalFree.restype = ctypes.c_void_p
+        _DPAPI_HANDLES = (Blob, crypt, kernel)
+        return _DPAPI_HANDLES
 
 
 class Protector(Protocol):
@@ -34,25 +73,7 @@ class WindowsDPAPIProtector:
     def __init__(self):
         if os.name != "nt":
             raise RuntimeError("unsupported_secure_storage")
-        from ctypes import wintypes
-
-        class Blob(ctypes.Structure):
-            _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_ubyte))]
-
-        self._blob = Blob
-        self._crypt = ctypes.WinDLL("crypt32", use_last_error=True)
-        self._kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        blob_ptr = ctypes.POINTER(Blob)
-        self._crypt.CryptProtectData.argtypes = [blob_ptr, wintypes.LPCWSTR, blob_ptr,
-                                                 ctypes.c_void_p, ctypes.c_void_p,
-                                                 wintypes.DWORD, blob_ptr]
-        self._crypt.CryptUnprotectData.argtypes = [blob_ptr, ctypes.c_void_p, blob_ptr,
-                                                   ctypes.c_void_p, ctypes.c_void_p,
-                                                   wintypes.DWORD, blob_ptr]
-        self._crypt.CryptProtectData.restype = wintypes.BOOL
-        self._crypt.CryptUnprotectData.restype = wintypes.BOOL
-        self._kernel.LocalFree.argtypes = [ctypes.c_void_p]
-        self._kernel.LocalFree.restype = ctypes.c_void_p
+        self._blob, self._crypt, self._kernel = _get_dpapi_handles()
 
     def _transform(self, data: bytes, entropy: bytes, *, decrypt: bool) -> bytes:
         data_buffer = ctypes.create_string_buffer(data)
@@ -105,6 +126,14 @@ class MailAccountStore:
         self._protector = protector if protector is not None else WindowsDPAPIProtector()
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._pool = SQLiteConnectionPool(self.path, timeout=30.0, owner=self)
+        self._ensure_schema()
+
+    def _ensure_schema(self) -> None:
+        ident = _file_identity(self._pool.path)
+        cache_key = ("mail_accounts_v1", str(self._pool.path), ident)
+        if ident is not None and _schema_initialized(cache_key):
+            return
         with self._connect() as connection:
             connection.execute("""CREATE TABLE IF NOT EXISTS mail_accounts (
                 id TEXT PRIMARY KEY,
@@ -117,16 +146,18 @@ class MailAccountStore:
                 updated TEXT NOT NULL,
                 UNIQUE(owner, address)
             )""")
+            connection.execute("CREATE INDEX IF NOT EXISTS mail_accounts_owner_created ON mail_accounts(owner, created, id)")
+        ident = _file_identity(self._pool.path)
+        if ident is not None:
+            _mark_schema_initialized(("mail_accounts_v1", str(self._pool.path), ident))
+
+    def close(self) -> None:
+        self._pool.close()
 
     @contextmanager
     def _connect(self):
-        connection = sqlite3.connect(str(self.path), timeout=30)
-        connection.row_factory = sqlite3.Row
-        try:
-            with connection:
-                yield connection
-        finally:
-            connection.close()
+        with self._pool.connection() as connection:
+            yield connection
 
     @staticmethod
     def _public(row) -> dict:

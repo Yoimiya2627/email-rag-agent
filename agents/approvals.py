@@ -9,15 +9,209 @@ import hashlib
 import base64
 import json
 import math
+import os
 import sqlite3
+import threading
 import time
 import uuid
+import weakref
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
 import config.settings as cfg
+
+
+_APPROVAL_SCHEMA_LOCK = threading.Lock()
+_APPROVAL_SCHEMA_CACHE: set[tuple] = set()
+_MAX_APPROVAL_SCHEMA_CACHE = 2048
+_APPROVAL_WAL_LOCK = threading.Lock()
+
+
+def _approval_enable_wal(conn: sqlite3.Connection, timeout: float) -> None:
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    delay = 0.005
+    while True:
+        try:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()
+            if mode and str(mode[0]).lower() == "wal":
+                return
+            with _APPROVAL_WAL_LOCK:
+                mode = conn.execute("PRAGMA journal_mode").fetchone()
+                if mode and str(mode[0]).lower() == "wal":
+                    return
+                conn.execute("PRAGMA journal_mode=WAL")
+                return
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "locked" not in msg and "busy" not in msg:
+                raise
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 1.5, 0.05)
+
+
+def _approval_file_identity(path: Path):
+    try:
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino, st.st_ctime_ns)
+    except OSError:
+        return None
+
+
+def _close_approval_conns(lock: threading.Lock, conns: dict) -> None:
+    with lock:
+        entries = list(conns.values())
+        conns.clear()
+    for entry in entries:
+        try:
+            entry[0].close()
+        except Exception:
+            pass
+
+
+class _ApprovalSQLitePool:
+    """Self-contained per-instance WAL connection pool (standalone-import safe)."""
+
+    def __init__(self, path: Path, *, timeout: float = 30.0, owner=None):
+        self.path = Path(path).expanduser().resolve()
+        self.timeout = float(timeout)
+        self._lock = threading.Lock()
+        self._conns: dict[int, list] = {}
+        self._finalizer = (weakref.finalize(owner, _close_approval_conns, self._lock, self._conns)
+                           if owner is not None else None)
+
+    def _open(self):
+        conn = sqlite3.connect(str(self.path), timeout=self.timeout, isolation_level=None, check_same_thread=False)
+        try:
+            conn.row_factory = sqlite3.Row
+            busy_ms = max(5000, int(self.timeout * 1000))
+            conn.execute(f"PRAGMA busy_timeout={busy_ms}")
+            _approval_enable_wal(conn, self.timeout)
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+        except BaseException:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+        return conn, _approval_file_identity(self.path)
+
+    def _prune_dead_locked(self, current_tid: int) -> list:
+        if len(self._conns) <= 1:
+            return []
+        alive = {t.ident for t in threading.enumerate()}
+        stale = []
+        for tid in list(self._conns):
+            if tid != current_tid and tid not in alive:
+                entry = self._conns.get(tid)
+                if entry is not None and entry[2] == 0:
+                    self._conns.pop(tid, None)
+                    stale.append(entry[0])
+        return stale
+
+    def _acquire(self):
+        tid = threading.get_ident()
+        stale = []
+        result = None
+        with self._lock:
+            stale.extend(self._prune_dead_locked(tid))
+            entry = self._conns.get(tid)
+            if entry is not None:
+                if entry[2] > 0:
+                    entry[2] += 1
+                    result = (entry[0], False)
+                else:
+                    ident = _approval_file_identity(self.path)
+                    if ident is None or ident != entry[1]:
+                        self._conns.pop(tid, None)
+                        stale.append(entry[0])
+                    else:
+                        entry[2] = 1
+                        result = (entry[0], True)
+        for old in stale:
+            try:
+                old.close()
+            except Exception:
+                pass
+        if result is not None:
+            return result
+        conn, ident = self._open()
+        with self._lock:
+            self._conns[tid] = [conn, ident, 1]
+        return conn, True
+
+    def _release(self, conn, is_outer: bool, failed: bool, *, write: bool) -> None:
+        tid = threading.get_ident()
+        drop = False
+        try:
+            if is_outer and failed:
+                drop = True
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except Exception:
+                    pass
+            elif is_outer and write:
+                try:
+                    if conn.in_transaction:
+                        conn.commit()
+                except BaseException:
+                    drop = True
+                    try:
+                        if conn.in_transaction:
+                            conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+        finally:
+            with self._lock:
+                entry = self._conns.get(tid)
+                if entry is not None and entry[0] is conn:
+                    entry[2] = max(0, entry[2] - 1)
+                    if drop:
+                        self._conns.pop(tid, None)
+                    elif is_outer and entry[1] is None:
+                        entry[1] = _approval_file_identity(self.path)
+            if drop:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    @contextmanager
+    def connection(self, *, write: bool) -> Iterator[sqlite3.Connection]:
+        conn, is_outer = self._acquire()
+        failed = False
+        try:
+            if write and is_outer and not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            yield conn
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            self._release(conn, is_outer, failed, write=write)
+
+    def close_thread(self) -> None:
+        tid = threading.get_ident()
+        conn = None
+        with self._lock:
+            entry = self._conns.get(tid)
+            if entry is not None and entry[2] == 0:
+                self._conns.pop(tid, None)
+                conn = entry[0]
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        _close_approval_conns(self._lock, self._conns)
 
 
 class ApprovalPreconditionError(ValueError):
@@ -36,23 +230,37 @@ class ApprovalStore:
         self.db_path = self.path.with_suffix(".sqlite3") if self.path.suffix.lower() == ".json" else self.path
         self.ttl_seconds = _valid_ttl(getattr(cfg, "APPROVAL_TTL_SECONDS", 86400) if ttl_seconds is None else ttl_seconds)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._pool = _ApprovalSQLitePool(self.db_path, timeout=30.0, owner=self)
         self._initialize()
+
+    def close(self) -> None:
+        self._pool.close()
+
+    @contextmanager
+    def _read(self) -> Iterator[sqlite3.Connection]:
+        with self._pool.connection(write=False) as connection:
+            yield connection
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
-        connection.row_factory = sqlite3.Row
-        try:
-            connection.execute("BEGIN IMMEDIATE")
+        with self._pool.connection(write=True) as connection:
             yield connection
-            connection.commit()
-        except BaseException:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
+
+    def _schema_cache_key(self):
+        db_ident = _approval_file_identity(self._pool.path)
+        if db_ident is None:
+            return None
+        legacy_key = None
+        if self.path.suffix.lower() == ".json" and self.path.exists():
+            legacy_key = (str(self.path.resolve()), _approval_file_identity(self.path))
+        return (str(self._pool.path), db_ident, legacy_key)
 
     def _initialize(self) -> None:
+        key = self._schema_cache_key()
+        if key is not None:
+            with _APPROVAL_SCHEMA_LOCK:
+                if key in _APPROVAL_SCHEMA_CACHE:
+                    return
         with self._transaction() as connection:
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS approvals (
@@ -70,6 +278,7 @@ class ApprovalStore:
             """)
             connection.execute("CREATE INDEX IF NOT EXISTS approval_owner_status ON approvals(owner_id,status,created_at)")
             connection.execute("CREATE INDEX IF NOT EXISTS approval_owner_created ON approvals(owner_id,created_at,approval_id)")
+            connection.execute("CREATE INDEX IF NOT EXISTS approval_owner_pending_exp ON approvals(owner_id,status,expires_at)")
             if 'redacted_at' not in {row[1] for row in connection.execute('PRAGMA table_info(approvals)')}:
                 connection.execute('ALTER TABLE approvals ADD COLUMN redacted_at REAL')
             connection.execute("CREATE TABLE IF NOT EXISTS approval_metadata (key TEXT PRIMARY KEY,value TEXT NOT NULL)")
@@ -79,6 +288,12 @@ class ApprovalStore:
                 execution_stopped INTEGER NOT NULL, created_at REAL NOT NULL, result_json TEXT
             )""")
             self._import_legacy(connection)
+        key = self._schema_cache_key()
+        if key is not None:
+            with _APPROVAL_SCHEMA_LOCK:
+                if len(_APPROVAL_SCHEMA_CACHE) >= _MAX_APPROVAL_SCHEMA_CACHE:
+                    _APPROVAL_SCHEMA_CACHE.clear()
+                _APPROVAL_SCHEMA_CACHE.add(key)
 
     def _import_legacy(self, connection: sqlite3.Connection) -> None:
         if self.path.suffix.lower() != ".json" or not self.path.exists():
@@ -173,22 +388,29 @@ class ApprovalStore:
 
     def list(self, status: str | None = None, *, owner_id: str = "local", session_id: str | None = None) -> list[dict[str, Any]]:
         owner_id = _identity(owner_id, "owner_id")
-        with self._transaction() as connection:
-            self._expire(connection, owner_id)
-            query, params = "SELECT * FROM approvals WHERE owner_id=?", [owner_id]
-            if status:
-                query += " AND status=?"
-                params.append(status)
-            if session_id is not None:
-                query += " AND session_id IS ?"
-                params.append(_session(session_id))
-            return [_item(row) for row in connection.execute(query + " ORDER BY created_at,approval_id", params)]
+        now = time.time()
+        query, params = "SELECT * FROM approvals WHERE owner_id=?", [owner_id]
+        if status == "pending":
+            query += " AND status='pending' AND expires_at>?"
+            params.append(now)
+        elif status == "expired":
+            query += " AND (status='expired' OR (status='pending' AND expires_at<=?))"
+            params.append(now)
+        elif status:
+            query += " AND status=?"
+            params.append(status)
+        if session_id is not None:
+            query += " AND session_id IS ?"
+            params.append(_session(session_id))
+        with self._read() as connection:
+            rows = connection.execute(query + " ORDER BY created_at,approval_id", params).fetchall()
+        return [_item(row, now=now) for row in rows]
 
     def get(self, approval_id: str, *, owner_id: str = "local") -> dict[str, Any]:
         owner_id = _identity(owner_id, "owner_id")
-        with self._transaction() as connection:
-            self._expire(connection, owner_id)
-            return _item(self._find(connection, approval_id, owner_id))
+        now = time.time()
+        with self._read() as connection:
+            return _item(self._find(connection, approval_id, owner_id), now=now)
 
     def list_page(self, status: str | None = None, *, owner_id: str = 'local',
                   session_id: str | None = None, limit: int = 50, cursor: str | None = None,
@@ -199,9 +421,16 @@ class ApprovalStore:
             raise ValueError('limit must be an integer between 1 and 200')
         if type(include_payload) is not bool:
             raise ValueError('include_payload must be a boolean')
-        binding = hashlib.sha256(_json([owner_id,status,session_id]).encode()).hexdigest()
+        now = time.time()
+        binding = hashlib.sha256(_json([owner_id, status, session_id]).encode()).hexdigest()
         query, params = ' FROM approvals WHERE owner_id=?', [owner_id]
-        if status:
+        if status == 'pending':
+            query += " AND status='pending' AND expires_at>?"
+            params.append(now)
+        elif status == 'expired':
+            query += " AND (status='expired' OR (status='pending' AND expires_at<=?))"
+            params.append(now)
+        elif status:
             query += ' AND status=?'
             params.append(status)
         if session_id is not None:
@@ -209,27 +438,27 @@ class ApprovalStore:
             params.append(_session(session_id))
         if cursor:
             try:
-                if len(cursor)>1024: raise ValueError()
-                stamp, identifier, saved_binding = json.loads(base64.urlsafe_b64decode(cursor.encode()))
-                if saved_binding != binding or type(stamp) not in (int,float) or not math.isfinite(stamp):
+                if len(cursor) > 1024:
                     raise ValueError()
-                identifier = _identity(identifier,'cursor id')
+                stamp, identifier, saved_binding = json.loads(base64.urlsafe_b64decode(cursor.encode()))
+                if saved_binding != binding or type(stamp) not in (int, float) or not math.isfinite(stamp):
+                    raise ValueError()
+                identifier = _identity(identifier, 'cursor id')
             except Exception as exc:
                 raise ValueError('invalid approval page cursor') from exc
             query += ' AND (created_at>? OR (created_at=? AND approval_id>?))'
-            params.extend([stamp,stamp,identifier])
+            params.extend([stamp, stamp, identifier])
         columns = '*' if include_payload else ('approval_id,owner_id,session_id,request_id,action_type,risk_level,'
                  'payload_hash,status,execution_state,created_at,updated_at,expires_at,error_code,redacted_at')
-        with self._transaction() as connection:
-            self._expire(connection,owner_id)
-            rows = connection.execute('SELECT '+columns+query+' ORDER BY created_at,approval_id LIMIT ?',
-                                      [*params,limit+1]).fetchall()
+        with self._read() as connection:
+            rows = connection.execute('SELECT ' + columns + query + ' ORDER BY created_at,approval_id LIMIT ?',
+                                      [*params, limit + 1]).fetchall()
         next_cursor = None
-        if len(rows)>limit:
-            last = rows[limit-1]
-            next_cursor = base64.urlsafe_b64encode(_json([last['created_at'],last['approval_id'],binding]).encode()).decode()
-        return {'items':[_item(row) if include_payload else _summary(row) for row in rows[:limit]],
-                'next_cursor':next_cursor,'limit':limit}
+        if len(rows) > limit:
+            last = rows[limit - 1]
+            next_cursor = base64.urlsafe_b64encode(_json([last['created_at'], last['approval_id'], binding]).encode()).decode()
+        return {'items': [_item(row, now=now) if include_payload else _summary(row, now=now) for row in rows[:limit]],
+                'next_cursor': next_cursor, 'limit': limit}
 
     def retain(self, *, owner_id: str = 'local', before: float, apply: bool = False) -> dict[str, Any]:
         """Redact terminal private content, preserving permanent dedup tombstones.
@@ -237,21 +466,22 @@ class ApprovalStore:
         Executing/unknown records retain evidence until manual reconciliation.
         Dry-run performs no writes. Backups/legacy JSON have separate retention.
         """
-        owner_id = _identity(owner_id,'owner_id')
-        if type(before) not in (int,float) or not math.isfinite(before) or before<0 or before>time.time():
+        owner_id = _identity(owner_id, 'owner_id')
+        if type(before) not in (int, float) or not math.isfinite(before) or before < 0 or before > time.time():
             raise ValueError('before must be a finite past Unix timestamp')
         if type(apply) is not bool:
             raise ValueError('apply must be boolean')
-        with self._transaction() as connection:
+        ctx = self._transaction() if apply else self._read()
+        with ctx as connection:
             predicate = "owner_id=? AND status IN ('approved','rejected','failed','expired') AND updated_at<? AND redacted_at IS NULL"
-            params = (owner_id,before)
-            count = connection.execute('SELECT COUNT(*) FROM approvals WHERE '+predicate,params).fetchone()[0]
-            excluded = connection.execute("SELECT COUNT(*) FROM approvals WHERE owner_id=? AND status IN ('executing','unknown') AND updated_at<?",params).fetchone()[0]
+            params = (owner_id, before)
+            count = connection.execute('SELECT COUNT(*) FROM approvals WHERE ' + predicate, params).fetchone()[0]
+            excluded = connection.execute("SELECT COUNT(*) FROM approvals WHERE owner_id=? AND status IN ('executing','unknown') AND updated_at<?", params).fetchone()[0]
             if apply and count:
-                connection.execute("UPDATE approval_reconciliations SET evidence='[redacted]',reviewer='[redacted]',result_json=NULL WHERE approval_id IN (SELECT approval_id FROM approvals WHERE "+predicate+')',params)
-                connection.execute("UPDATE approvals SET payload_json='{}',result_json=NULL,review_note=NULL,reviewer=NULL,requested_by='[redacted]',redacted_at=? WHERE "+predicate,(time.time(),*params))
-        return {'dry_run':not apply,'eligible':count,'redacted':count if apply else 0,
-                'uncertain_preserved':excluded,'tombstones_deleted':0}
+                connection.execute("UPDATE approval_reconciliations SET evidence='[redacted]',reviewer='[redacted]',result_json=NULL WHERE approval_id IN (SELECT approval_id FROM approvals WHERE " + predicate + ')', params)
+                connection.execute("UPDATE approvals SET payload_json='{}',result_json=NULL,review_note=NULL,reviewer=NULL,requested_by='[redacted]',redacted_at=? WHERE " + predicate, (time.time(), *params))
+        return {'dry_run': not apply, 'eligible': count, 'redacted': count if apply else 0,
+                'uncertain_preserved': excluded, 'tombstones_deleted': 0}
 
     def approve(self, approval_id: str, reviewer: str = "human", note: str = "",
                 executor: Callable[[dict[str, Any]], dict[str, Any]] | None = None, *, owner_id: str = "local") -> dict[str, Any]:
@@ -276,6 +506,7 @@ class ApprovalStore:
                                        (claim_token, reviewer, note, time.time(), approval_id))
                     claimed = _item(self._find(connection, approval_id, owner_id))
         if conflict is not None:
+            self._pool.close_thread()
             raise ValueError(conflict)
         # Do not hold a database transaction while calling an external provider.
         try:
@@ -285,11 +516,13 @@ class ApprovalStore:
             _json(result)
         except BaseException as error:
             self._record_failure(approval_id, claim_token, error)
+            self._pool.close_thread()
             raise
         try:
             return self._complete(approval_id, owner_id, claim_token, result)
         except BaseException as error:
             self._record_failure(approval_id, claim_token, error, observed_result=result)
+            self._pool.close_thread()
             raise
 
     def _complete(self, approval_id: str, owner_id: str, claim_token: str, result: dict[str, Any]) -> dict[str, Any]:
@@ -333,6 +566,7 @@ class ApprovalStore:
                                    (reviewer, note, _json({"mode": "blocked_by_human", "sent": False}), time.time(), approval_id))
                 result = _item(self._find(connection, approval_id, owner_id))
         if conflict is not None:
+            self._pool.close_thread()
             raise ValueError(conflict)
         return result
 
@@ -389,7 +623,7 @@ class ApprovalStore:
 
     def reconciliation_history(self, approval_id: str, *, owner_id: str = 'local') -> list[dict[str, Any]]:
         owner_id = _identity(owner_id, 'owner_id')
-        with self._transaction() as connection:
+        with self._read() as connection:
             self._find(connection, approval_id, owner_id)
             rows = connection.execute('SELECT * FROM approval_reconciliations WHERE approval_id=? AND owner_id=? ORDER BY id',
                                       (approval_id, owner_id)).fetchall()
@@ -434,20 +668,31 @@ def _parse_timestamp(value: Any, default: float) -> float:
     return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
 
 
-def _item(row: sqlite3.Row) -> dict[str, Any]:
+def _item(row: sqlite3.Row, *, now: float | None = None) -> dict[str, Any]:
     item = {key: row[key] for key in row.keys() if key not in ("payload_json", "result_json", "claim_token") and row[key] is not None}
     item["payload"] = json.loads(row["payload_json"])
     if row["result_json"] is not None:
         item["result"] = json.loads(row["result_json"])
+    expired_pending = now is not None and row["status"] == "pending" and row["expires_at"] <= now
+    if expired_pending:
+        item["status"] = "expired"
+        item["execution_state"] = "not_started"
     for name in ("created_at", "updated_at", "expires_at"):
-        item[name] = _utc_now(row[name])
+        stamp = max(row["updated_at"], row["expires_at"]) if (expired_pending and name == "updated_at") else row[name]
+        item[name] = _utc_now(stamp)
     return item
 
 
-def _summary(row: sqlite3.Row) -> dict[str, Any]:
-    item = {key:row[key] for key in row.keys() if row[key] is not None}
-    for key in ('created_at','updated_at','expires_at','redacted_at'):
-        if key in item: item[key] = _utc_now(item[key])
+def _summary(row: sqlite3.Row, *, now: float | None = None) -> dict[str, Any]:
+    item = {key: row[key] for key in row.keys() if row[key] is not None}
+    expired_pending = now is not None and row["status"] == "pending" and row["expires_at"] <= now
+    if expired_pending:
+        item["status"] = "expired"
+        item["execution_state"] = "not_started"
+        item["updated_at"] = max(row["updated_at"], row["expires_at"])
+    for key in ('created_at', 'updated_at', 'expires_at', 'redacted_at'):
+        if key in item:
+            item[key] = _utc_now(item[key])
     return item
 
 

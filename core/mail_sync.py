@@ -20,6 +20,67 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from agents.runtime import RunCancelled, current_run, remaining_timeout
+from core.jobs import (
+    SQLiteConnectionPool,
+    _file_identity,
+    _mark_schema_initialized,
+    _schema_initialized,
+)
+
+_FLAG_SEEN = 1
+_FLAG_FLAGGED = 2
+_FLAG_DELETED = 4
+_PROMOTED_MESSAGE_COLS = (
+    ('email_id', 'TEXT'),
+    ('subject', 'TEXT'),
+    ('sender', 'TEXT'),
+    ('date_str', 'TEXT'),
+    ('date_jd', 'REAL'),
+    ('attachment_count', 'INTEGER NOT NULL DEFAULT 0'),
+    ('body_empty', 'INTEGER'),
+    ('decode_suspect', 'INTEGER NOT NULL DEFAULT 0'),
+    ('report_meta', 'TEXT'),
+    ('flags_mask', 'INTEGER NOT NULL DEFAULT 0'),
+)
+
+
+def _flags_mask(flag_values) -> int:
+    mask = 0
+    for value in flag_values or ():
+        if value == '\\Seen':
+            mask |= _FLAG_SEEN
+        elif value == '\\Flagged':
+            mask |= _FLAG_FLAGGED
+        elif value == '\\Deleted':
+            mask |= _FLAG_DELETED
+    return mask
+
+
+def _extract_summary_fields(email_dict):
+    if not email_dict:
+        return None, None, None, None, 0, None, 0, None
+    email_id = email_dict.get('id')
+    subject = email_dict.get('subject')
+    sender = email_dict.get('sender')
+    date_str = email_dict.get('date')
+    attachments = email_dict.get('attachments') or []
+    attachment_count = len(attachments)
+    body_empty = 0 if (email_dict.get('body') or '').strip() else 1
+    quality = email_dict.get('decode_quality') or {}
+    decode_suspect = 1 if (
+        quality.get('status') == 'suspect'
+        or any(isinstance(v, dict) and v.get('status') == 'suspect' for v in quality.values())
+    ) else 0
+    warnings = [str(w) for w in ((email_dict.get('source') or {}).get('warnings') or [])]
+    att_meta = [
+        [part.get('status', 'not_read'), part.get('reason') if part.get('status') != 'complete' else None]
+        for part in attachments
+    ]
+    report_meta = (
+        json.dumps({'w': warnings, 'a': att_meta}, ensure_ascii=False, separators=(',', ':'))
+        if (warnings or att_meta) else None
+    )
+    return email_id, subject, sender, date_str, attachment_count, body_empty, decode_suspect, report_meta
 
 
 class ImapSyncError(RuntimeError):
@@ -88,13 +149,21 @@ class MailSyncStore:
     def __init__(self, root, account_id):
         self.root, self.account_id = Path(root), account_id
         self.root.mkdir(parents=True, exist_ok=True)
-        self.path = self.root/'mail.sqlite3'
+        self.path = self.root / 'mail.sqlite3'
+        self._pool = SQLiteConnectionPool(self.path, timeout=10.0, owner=self)
+        self._ensure_schema()
+
+    def _ensure_schema(self) -> None:
+        ident = _file_identity(self._pool.path)
+        cache_key = ('mail_sync_v2', str(self._pool.path), ident, self.account_id)
+        if ident is not None and _schema_initialized(cache_key):
+            return
         with self.db() as db:
             db.execute('CREATE TABLE IF NOT EXISTS binding (account_id TEXT PRIMARY KEY)')
             old = db.execute('SELECT account_id FROM binding').fetchall()
-            if old and [r[0] for r in old] != [account_id]:
+            if old and [r[0] for r in old] != [self.account_id]:
                 raise ImapSyncError('account_binding_mismatch')
-            db.execute('INSERT OR IGNORE INTO binding VALUES (?)', (account_id,))
+            db.execute('INSERT OR IGNORE INTO binding VALUES (?)', (self.account_id,))
             db.execute('''CREATE TABLE IF NOT EXISTS folders (
                 name TEXT PRIMARY KEY, uidvalidity TEXT NOT NULL, remote_count INTEGER NOT NULL,
                 scanned REAL NOT NULL)''')
@@ -102,24 +171,75 @@ class MailSyncStore:
                 key TEXT PRIMARY KEY, folder TEXT NOT NULL, uidvalidity TEXT NOT NULL, uid INTEGER NOT NULL,
                 present INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL, raw_sha256 TEXT,
                 email TEXT, error_code TEXT, parser_version TEXT, attempts INTEGER NOT NULL DEFAULT 1,
-                updated REAL NOT NULL)''')
+                updated REAL NOT NULL, flags TEXT NOT NULL DEFAULT '[]',
+                email_id TEXT, subject TEXT, sender TEXT, date_str TEXT, date_jd REAL,
+                attachment_count INTEGER NOT NULL DEFAULT 0, body_empty INTEGER,
+                decode_suspect INTEGER NOT NULL DEFAULT 0, report_meta TEXT,
+                flags_mask INTEGER NOT NULL DEFAULT 0)''')
             db.execute('CREATE INDEX IF NOT EXISTS message_folder ON messages(folder,uidvalidity,present,uid)')
             db.execute('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-            if 'flags' not in {row[1] for row in db.execute('PRAGMA table_info(messages)')}:
+            existing_cols = {row[1] for row in db.execute('PRAGMA table_info(messages)')}
+            if 'flags' not in existing_cols:
                 db.execute("ALTER TABLE messages ADD COLUMN flags TEXT NOT NULL DEFAULT '[]'")
                 db.execute("UPDATE messages SET flags=COALESCE(json_extract(email,'$.labels'),'[]')")
+                existing_cols.add('flags')
+            added_promoted = False
+            added_flags_mask = False
+            for col_name, col_def in _PROMOTED_MESSAGE_COLS:
+                if col_name not in existing_cols:
+                    db.execute(f'ALTER TABLE messages ADD COLUMN {col_name} {col_def}')
+                    added_promoted = True
+                    if col_name == 'flags_mask':
+                        added_flags_mask = True
+            if added_promoted:
+                backfill = []
+                for row in db.execute('SELECT key, email, flags FROM messages WHERE email IS NOT NULL AND body_empty IS NULL'):
+                    try:
+                        email_dict = json.loads(row['email'])
+                    except (TypeError, ValueError):
+                        continue
+                    summary = _extract_summary_fields(email_dict)
+                    try:
+                        flag_vals = json.loads(row['flags'] or '[]')
+                    except (TypeError, ValueError):
+                        flag_vals = []
+                    backfill.append((*summary[:4], summary[3], *summary[4:], _flags_mask(flag_vals), row['key']))
+                if backfill:
+                    db.executemany(
+                        '''UPDATE messages SET email_id=?, subject=?, sender=?, date_str=?,
+                           date_jd=julianday(?), attachment_count=?, body_empty=?,
+                           decode_suspect=?, report_meta=?, flags_mask=? WHERE key=?''',
+                        backfill,
+                    )
+                if added_flags_mask:
+                    mask_updates = []
+                    for row in db.execute("SELECT key, flags FROM messages WHERE email IS NULL AND flags != '[]'"):
+                        try:
+                            flag_vals = json.loads(row['flags'] or '[]')
+                        except (TypeError, ValueError):
+                            flag_vals = []
+                        mask_updates.append((_flags_mask(flag_vals), row['key']))
+                    if mask_updates:
+                        db.executemany('UPDATE messages SET flags_mask=? WHERE key=?', mask_updates)
+            db.execute('CREATE INDEX IF NOT EXISTS message_browse ON messages(present, date_jd DESC, uid DESC, key)')
+            db.execute('CREATE INDEX IF NOT EXISTS message_failures_browse ON messages(present, status, date_jd DESC, uid DESC, key)')
+            db.execute('CREATE INDEX IF NOT EXISTS message_report_cover ON messages(present, status, body_empty, decode_suspect, flags, key)')
+            db.execute('CREATE INDEX IF NOT EXISTS message_errors ON messages(present, error_code) WHERE error_code IS NOT NULL')
+            db.execute('CREATE INDEX IF NOT EXISTS message_report_meta ON messages(present) WHERE report_meta IS NOT NULL')
+            db.execute('CREATE INDEX IF NOT EXISTS message_unindexed_summary ON messages(present) WHERE email IS NOT NULL AND body_empty IS NULL')
             from core.mail_search import ensure
             ensure(db)
+        ident = _file_identity(self._pool.path)
+        if ident is not None:
+            _mark_schema_initialized(('mail_sync_v2', str(self._pool.path), ident, self.account_id))
+
+    def close(self) -> None:
+        self._pool.close()
 
     @contextmanager
     def db(self):
-        db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
+        with self._pool.connection() as db:
+            yield db
 
     @contextmanager
     def sync_lock(self):
@@ -179,8 +299,8 @@ class MailSyncStore:
                 email = json.loads(row['email']) if row['email'] else None
                 if email is not None:
                     email['labels'] = email['label_names'] = current
-                db.execute('UPDATE messages SET flags=?,email=? WHERE key=?',
-                           (json.dumps(current),json.dumps(email,ensure_ascii=False) if email else None,row['key']))
+                db.execute('UPDATE messages SET flags=?,flags_mask=?,email=? WHERE key=?',
+                           (json.dumps(current), _flags_mask(current), json.dumps(email, ensure_ascii=False) if email else None, row['key']))
                 if email is not None and ('\\Deleted' in current) != ('\\Deleted' in json.loads(row['flags'])):
                     update(db, row['key'], None if '\\Deleted' in current else email)
                 changed += 1
@@ -201,25 +321,42 @@ class MailSyncStore:
                 total += max(0,snapshot['remote_count']-known) + retry
         return total
 
-    def save(self, folder, validity, uid, *, raw=None, email=None, error_code=None, version='', flags=None):
+    def save(self, folder, validity, uid, *, raw=None, email=None, error_code=None, version='', flags=None,
+             raw_sha256=None, raw_written=False):
         from core.mail_search import update
-        digest = hashlib.sha256(raw).hexdigest() if raw is not None else None
         if raw is not None:
-            location = self.raw_path(digest)
-            if not location.exists() or hashlib.sha256(location.read_bytes()).hexdigest() != digest:
-                atomic_write(location, raw)
+            digest = raw_sha256 if (raw_written and isinstance(raw_sha256, str)) else (raw_sha256 or hashlib.sha256(raw).hexdigest())
+            if not raw_written:
+                location = self.raw_path(digest)
+                if not location.exists() or location.stat().st_size != len(raw) or hashlib.sha256(location.read_bytes()).hexdigest() != digest:
+                    atomic_write(location, raw)
+        else:
+            digest = None
         key = message_key(self.account_id, folder, validity, uid)
-        encoded = json.dumps(email.model_dump(), ensure_ascii=False) if email is not None else None
-        encoded_flags = json.dumps(sorted(set(email.labels if email is not None else (flags or []))))
+        email_dict = email.model_dump() if email is not None else None
+        encoded = json.dumps(email_dict, ensure_ascii=False) if email_dict is not None else None
+        flag_list = sorted(set(email.labels if email is not None else (flags or [])))
+        encoded_flags = json.dumps(flag_list)
+        flags_mask = _flags_mask(flag_list)
+        email_id, subject, sender, date_str, attachment_count, body_empty, decode_suspect, report_meta = _extract_summary_fields(email_dict)
         with self.db() as db:
-            db.execute('''INSERT INTO messages (key,folder,uidvalidity,uid,present,status,raw_sha256,email,error_code,parser_version,updated)
-                VALUES (?,?,?,?,1,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET present=1,status=excluded.status,
+            db.execute('''INSERT INTO messages (
+                    key,folder,uidvalidity,uid,present,status,raw_sha256,email,error_code,parser_version,updated,
+                    flags,email_id,subject,sender,date_str,date_jd,attachment_count,body_empty,decode_suspect,report_meta,flags_mask)
+                VALUES (?,?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,julianday(?),?,?,?,?,?)
+                ON CONFLICT(key) DO UPDATE SET present=1,status=excluded.status,
                 raw_sha256=COALESCE(excluded.raw_sha256,messages.raw_sha256),email=excluded.email,
                 error_code=excluded.error_code,parser_version=excluded.parser_version,
-                attempts=messages.attempts+1,updated=excluded.updated''',
-                       (key, folder, validity, uid, 'parsed' if email is not None else 'failed', digest,
-                        encoded, error_code, version, time.time()))
-            db.execute('UPDATE messages SET flags=? WHERE key=?', (encoded_flags,key))
+                attempts=messages.attempts+1,updated=excluded.updated,flags=excluded.flags,
+                email_id=excluded.email_id,subject=excluded.subject,sender=excluded.sender,
+                date_str=excluded.date_str,date_jd=excluded.date_jd,
+                attachment_count=excluded.attachment_count,body_empty=excluded.body_empty,
+                decode_suspect=excluded.decode_suspect,report_meta=excluded.report_meta,
+                flags_mask=excluded.flags_mask''',
+                (key, folder, validity, uid, 'parsed' if email is not None else 'failed', digest,
+                 encoded, error_code, version, time.time(), encoded_flags,
+                 email_id, subject, sender, date_str, date_str,
+                 attachment_count, body_empty, decode_suspect, report_meta, flags_mask))
             update(db, key, email)
         return key
 
@@ -230,46 +367,111 @@ class MailSyncStore:
         return self.root/'raw'/f'{digest}.eml'
 
     def report(self):
-        counts, issues, attachments = Counter(), Counter(), Counter()
+        issues, attachments = Counter(), Counter()
         with self.db() as db:
             folders = [dict(row) for row in db.execute('SELECT * FROM folders ORDER BY name')]
-            archived = db.execute('SELECT COUNT(*) FROM messages WHERE present=0').fetchone()[0]
-            for row in db.execute('SELECT status,email,error_code FROM messages WHERE present=1'):
-                counts[row['status']] += 1
-                if row['error_code']:
-                    issues[row['error_code']] += 1
-                if row['email']:
-                    email = json.loads(row['email'])
-                    counts['body_nonempty' if email.get('body','').strip() else 'body_empty'] += 1
-                    quality = email.get('decode_quality') or {}
-                    if quality.get('status') == 'suspect' or any(isinstance(v,dict) and v.get('status')=='suspect' for v in quality.values()):
-                        counts['decode_suspect'] += 1
-                    for warning in (email.get('source') or {}).get('warnings',[]):
-                        issues['parse:'+str(warning)] += 1
-                    for part in email.get('attachments', []):
-                        attachments[part.get('status','not_read')] += 1
-                        if part.get('status') != 'complete' and part.get('reason'):
-                            issues['attachment:'+part['reason']] += 1
+            agg = db.execute('''SELECT
+                COALESCE(SUM(CASE WHEN present=0 THEN 1 ELSE 0 END), 0) AS archived,
+                COALESCE(SUM(CASE WHEN present=1 AND status='parsed' THEN 1 ELSE 0 END), 0) AS parsed,
+                COALESCE(SUM(CASE WHEN present=1 AND status='failed' THEN 1 ELSE 0 END), 0) AS failed,
+                COALESCE(SUM(CASE WHEN present=1 AND body_empty=0 THEN 1 ELSE 0 END), 0) AS body_nonempty,
+                COALESCE(SUM(CASE WHEN present=1 AND body_empty=1 THEN 1 ELSE 0 END), 0) AS body_empty,
+                COALESCE(SUM(CASE WHEN present=1 AND decode_suspect=1 THEN 1 ELSE 0 END), 0) AS decode_suspect
+                FROM messages''').fetchone()
+            archived = agg['archived']
+            parsed_count = agg['parsed']
+            failed_count = agg['failed']
+            body_nonempty = agg['body_nonempty']
+            body_empty = agg['body_empty']
+            decode_suspect = agg['decode_suspect']
+            for err_code, cnt in db.execute('SELECT error_code, COUNT(*) FROM messages WHERE present=1 AND error_code IS NOT NULL GROUP BY error_code'):
+                issues[err_code] += cnt
+            for (raw_meta,) in db.execute('SELECT report_meta FROM messages WHERE present=1 AND report_meta IS NOT NULL'):
+                meta = json.loads(raw_meta)
+                for warning in meta.get('w', ()):
+                    issues['parse:' + warning] += 1
+                for att_status, att_reason in meta.get('a', ()):
+                    attachments[att_status] += 1
+                    if att_status != 'complete' and att_reason:
+                        issues['attachment:' + att_reason] += 1
+            # Fallback only for rows inserted directly via SQL without promoted columns.
+            for (raw_email,) in db.execute('SELECT email FROM messages WHERE present=1 AND email IS NOT NULL AND body_empty IS NULL'):
+                email = json.loads(raw_email)
+                if (email.get('body') or '').strip():
+                    body_nonempty += 1
+                else:
+                    body_empty += 1
+                quality = email.get('decode_quality') or {}
+                if quality.get('status') == 'suspect' or any(isinstance(v, dict) and v.get('status') == 'suspect' for v in quality.values()):
+                    decode_suspect += 1
+                for warning in (email.get('source') or {}).get('warnings', []):
+                    issues['parse:' + str(warning)] += 1
+                for part in email.get('attachments', []):
+                    attachments[part.get('status', 'not_read')] += 1
+                    if part.get('status') != 'complete' and part.get('reason'):
+                        issues['attachment:' + part['reason']] += 1
             row = db.execute("SELECT value FROM meta WHERE key='last_run'").fetchone()
             from core.mail_search import status
             search_status = status(db)
         remote = sum(row['remote_count'] for row in folders)
-        return {'account_id':self.account_id, 'folders':folders, 'remote_snapshot_count':remote,
-                'parsed':counts['parsed'], 'failed':counts['failed'],
-                'not_downloaded':max(0,remote-counts['parsed']-counts['failed']),
-                'body_nonempty':counts['body_nonempty'], 'body_empty':counts['body_empty'],
-                'decode_suspect':counts['decode_suspect'], 'attachments':dict(attachments),
-                'issues':dict(issues), 'historical_records':archived,
-                'last_run':json.loads(row['value']) if row else None,
-                'scope':'selected_folder_snapshots', 'local_only':True, 'model_calls':0,
-                'local_search':search_status}
+        return {'account_id': self.account_id, 'folders': folders, 'remote_snapshot_count': remote,
+                'parsed': parsed_count, 'failed': failed_count,
+                'not_downloaded': max(0, remote - parsed_count - failed_count),
+                'body_nonempty': body_nonempty, 'body_empty': body_empty,
+                'decode_suspect': decode_suspect, 'attachments': dict(attachments),
+                'issues': dict(issues), 'historical_records': archived,
+                'last_run': json.loads(row['value']) if row else None,
+                'scope': 'selected_folder_snapshots', 'local_only': True, 'model_calls': 0,
+                'local_search': search_status}
 
     def messages(self, *, offset=0, limit=25, failures_only=False):
         condition = "present=1" + (" AND status!='parsed'" if failures_only else '')
         with self.db() as db:
             total = db.execute(f'SELECT COUNT(*) FROM messages WHERE {condition}').fetchone()[0]
-            rows = db.execute(f"SELECT * FROM messages WHERE {condition} ORDER BY julianday(json_extract(email,'$.date')) DESC,uid DESC,key LIMIT ? OFFSET ?",
-                              (limit,offset)).fetchall()
+            has_unindexed = db.execute(
+                f'SELECT 1 FROM messages WHERE {condition} AND email IS NOT NULL AND body_empty IS NULL LIMIT 1'
+            ).fetchone() is not None
+            if not has_unindexed:
+                rows = db.execute(
+                    f'''SELECT key,folder,uidvalidity,uid,present,status,raw_sha256,
+                           error_code,parser_version,attempts,updated,flags,
+                           email_id,subject,sender,date_str,attachment_count
+                        FROM messages WHERE {condition}
+                        ORDER BY date_jd DESC,uid DESC,key LIMIT ? OFFSET ?''',
+                    (limit, offset),
+                ).fetchall()
+                items = []
+                for row in rows:
+                    flag_list = json.loads(row['flags'] or '[]')
+                    items.append({
+                        'key': row['key'],
+                        'folder': row['folder'],
+                        'uidvalidity': row['uidvalidity'],
+                        'uid': row['uid'],
+                        'present': row['present'],
+                        'status': row['status'],
+                        'raw_sha256': row['raw_sha256'],
+                        'error_code': row['error_code'],
+                        'parser_version': row['parser_version'],
+                        'attempts': row['attempts'],
+                        'updated': row['updated'],
+                        'flags': flag_list,
+                        'is_read': '\\Seen' in flag_list,
+                        'is_starred': '\\Flagged' in flag_list,
+                        'id': row['email_id'],
+                        'subject': row['subject'],
+                        'sender': row['sender'],
+                        'date': row['date_str'],
+                        'attachment_count': row['attachment_count'],
+                    })
+                return {'items': items, 'total': total, 'next_offset': offset + limit if offset + limit < total else None}
+            rows = db.execute(
+                f'''SELECT key,folder,uidvalidity,uid,present,status,raw_sha256,email,
+                       error_code,parser_version,attempts,updated,flags
+                    FROM messages WHERE {condition}
+                    ORDER BY julianday(json_extract(email,'$.date')) DESC,uid DESC,key LIMIT ? OFFSET ?''',
+                (limit, offset),
+            ).fetchall()
         items = []
         for row in rows:
             value = dict(row)
@@ -277,14 +479,19 @@ class MailSyncStore:
             value['is_read'] = '\\Seen' in value['flags']
             value['is_starred'] = '\\Flagged' in value['flags']
             email = json.loads(value.pop('email') or '{}')
-            value.update({k:email.get(k) for k in ('id','subject','sender','date')})
-            value['attachment_count'] = len(email.get('attachments',[]))
+            value.update({k: email.get(k) for k in ('id', 'subject', 'sender', 'date')})
+            value['attachment_count'] = len(email.get('attachments', []))
             items.append(value)
-        return {'items':items, 'total':total, 'next_offset':offset+limit if offset+limit<total else None}
+        return {'items': items, 'total': total, 'next_offset': offset + limit if offset + limit < total else None}
 
     def message(self, key):
         with self.db() as db:
-            row = db.execute('SELECT * FROM messages WHERE key=?', (key,)).fetchone()
+            row = db.execute(
+                '''SELECT key,folder,uidvalidity,uid,present,status,raw_sha256,email,
+                          error_code,parser_version,attempts,updated,flags
+                   FROM messages WHERE key=?''',
+                (key,),
+            ).fetchone()
         if row is None:
             raise KeyError('Message not found')
         result = dict(row)
@@ -370,6 +577,8 @@ def sync_mailbox(provider, store, folders, *, max_messages=100, parser=None, par
                     run.progress('imap_sync', attempted=attempted, parsed=parsed, failed=failures)
                 attempted += 1
                 raw = None
+                digest = None
+                raw_written = False
                 try:
                     # Fetch again when retrying: metadata/raw version is bound to
                     # this selected UIDVALIDITY, never just a recycled UID.
@@ -378,6 +587,7 @@ def sync_mailbox(provider, store, folders, *, max_messages=100, parser=None, par
                     digest = hashlib.sha256(raw).hexdigest()
                     location = store.raw_path(digest)
                     atomic_write(location, raw)
+                    raw_written = True
                     fetched += 1
                     locator = dict(account_id=store.account_id, folder=folder, uidvalidity=validity,
                                    uid=uid, internal_date=value.get('internal_date',''), flags=normalized_flags(value.get('flags',[])))
@@ -387,10 +597,12 @@ def sync_mailbox(provider, store, folders, *, max_messages=100, parser=None, par
                         'received_size':len(raw),
                         'size_mismatch_verified':bool(value.get('size_mismatch',False)),
                     }
-                    store.save(folder, validity, uid, raw=raw, email=email, version=version)
+                    store.save(folder, validity, uid, raw=raw, email=email, version=version,
+                               raw_sha256=digest, raw_written=raw_written)
                     parsed += 1
                 except (ImapMessageMissing, ImapMessageTooLarge, MailParseError, ImapSyncError) as exc:
-                    store.save(folder, validity, uid, raw=raw, error_code=exc.code, version=version,flags=flags[uid])
+                    store.save(folder, validity, uid, raw=raw, error_code=exc.code, version=version,
+                               flags=flags[uid], raw_sha256=digest, raw_written=raw_written)
                     failures += 1
                 except ImapReadError as exc:
                     # A fully received but invalid message response is isolated.

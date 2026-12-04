@@ -49,7 +49,21 @@ def hit_windows(row, query, max_chars=320):
     return hits
 
 
-def search(db, key, query, limit, fts_available=True, *, task_id=None, diagnostics=None):
+def _fetch_turns_by_seq(db, key, seqs, *, batch_size=200):
+    fetched = {}
+    for start in range(0, len(seqs), batch_size):
+        chunk = seqs[start:start + batch_size]
+        placeholders = ','.join('?' for _ in chunk)
+        rows = db.execute(
+            'SELECT * FROM session_turns WHERE owner_id=? AND session_id=? AND seq IN (' + placeholders + ')',
+            (*key, *chunk),
+        ).fetchall()
+        for row in rows:
+            fetched[row['seq']] = row
+    return fetched
+
+
+def search(db, key, query, limit, fts_available=True, *, task_id=None, diagnostics=None, index_incomplete=None):
     import sqlite3
     import time
     started=time.monotonic()
@@ -62,6 +76,12 @@ def search(db, key, query, limit, fts_available=True, *, task_id=None, diagnosti
     candidates={};scanned=set();chars=0;degraded=None;limited=False
     db.set_progress_handler(lambda: int(time.monotonic()>deadline),1000)
     try:
+        if index_incomplete is None:
+            index_incomplete = db.execute(
+                'SELECT 1 FROM session_turns t LEFT JOIN history_documents d ON d.seq=t.seq '
+                'WHERE t.owner_id=? AND t.session_id=? AND d.seq IS NULL LIMIT 1',
+                key,
+            ).fetchone() is not None
         fts_ids=[]
         if fts_available and terms:
             expression=' OR '.join('"'+word.replace('"','""')+'"' for word in terms)
@@ -72,21 +92,43 @@ def search(db, key, query, limit, fts_available=True, *, task_id=None, diagnosti
                 degraded='fts_query_failed_or_timed_out'
         else:
             degraded='fts_unavailable' if not fts_available else 'literal_fallback'
+
+        fts_selected=[]
         for item in fts_ids:
             if time.monotonic()>deadline or chars+item['chars']>max_chars:
                 limited=True;continue
-            row=db.execute('SELECT * FROM session_turns WHERE seq=? AND owner_id=? AND session_id=?',(item['seq'],*key)).fetchone()
-            if row is not None:candidates[row['seq']]=row;scanned.add(row['seq']);chars+=item['chars']
+            fts_selected.append(item)
+            scanned.add(item['seq']);chars+=item['chars']
+        if fts_selected:
+            fetched=_fetch_turns_by_seq(db,key,[item['seq'] for item in fts_selected])
+            for item in fts_selected:
+                row=fetched.get(item['seq'])
+                if row is not None:
+                    candidates[row['seq']]=row
+
+        # Skip unconditional 1,000-row scan when FTS5 is healthy and complete.
+        # Keep fallback when FTS5 is degraded/unavailable/incomplete or when
+        # a single CJK character query could miss bigram-indexed documents.
+        has_single_cjk = any(len(term) == 1 and '\u3400' <= term <= '\u9fff' for term in terms)
+        need_fallback = (degraded is not None) or bool(index_incomplete) or (not candidates and has_single_cjk)
         fallback=[]
-        if time.monotonic()<deadline:
+        if need_fallback and time.monotonic()<deadline:
             fallback=db.execute('SELECT t.seq,length(t.query)+length(t.answer) AS chars FROM session_turns t WHERE owner_id=? AND session_id=?'+task_filter+' ORDER BY seq DESC LIMIT ?',(*key,*task_params,MAX_FALLBACK+1)).fetchall()
-        for item in fallback[:MAX_FALLBACK]:
-            if item['seq'] in scanned:continue
-            if time.monotonic()>deadline or chars+item['chars']>max_chars:
-                limited=True;break
-            row=db.execute('SELECT * FROM session_turns WHERE seq=? AND owner_id=? AND session_id=?',(item['seq'],*key)).fetchone()
-            chars+=item['chars'];scanned.add(item['seq'])
-            if row is not None and query.casefold().strip() in (row['query']+'\n'+row['answer']).casefold():candidates[row['seq']]=row
+            fb_selected=[]
+            for item in fallback[:MAX_FALLBACK]:
+                if item['seq'] in scanned:continue
+                if time.monotonic()>deadline or chars+item['chars']>max_chars:
+                    limited=True;break
+                fb_selected.append(item)
+                chars+=item['chars'];scanned.add(item['seq'])
+            if fb_selected:
+                query_cf=query.casefold().strip()
+                fetched=_fetch_turns_by_seq(db,key,[item['seq'] for item in fb_selected])
+                for item in fb_selected:
+                    row=fetched.get(item['seq'])
+                    if row is not None and query_cf in (row['query']+'\n'+row['answer']).casefold():
+                        candidates[row['seq']]=row
+
         exact=bool(re.fullmatch(r'[A-Za-z0-9]+(?:[._@:/+\-][A-Za-z0-9]+)+',query.strip()))
         ranked=[]
         for row in candidates.values():

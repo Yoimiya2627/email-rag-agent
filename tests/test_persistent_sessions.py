@@ -22,6 +22,7 @@ class PersistentSessionTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "sessions.sqlite3"
         self.store = SessionStore(path=self.path, max_history_turns=12, ttl_seconds=1, max_sessions=2)
+        self.addCleanup(self.store.repository.close)
 
     def append(self, query="question", answer="answer", *, owner="owner", sid="session", metadata=None, **kwargs):
         with self.store.turn(owner, sid) as memory:

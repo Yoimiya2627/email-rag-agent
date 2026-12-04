@@ -73,6 +73,7 @@ def _case(case):
         stored=len(store.list(owner_id='benchmark'))
         list_seconds=time.perf_counter()-listed
         _,peak=tracemalloc.get_traced_memory()
+        store.close()
     tracemalloc.stop()
     successful=[row['seconds'] for row in rows if row['status']=='success']
     warm=[row['seconds'] for row in rows[1:] if row['status']=='success']

@@ -1,4 +1,7 @@
 """Local mailbox management and optional local AI indexing; no LLM calls."""
+from collections import OrderedDict
+from pathlib import Path
+import threading
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -6,19 +9,78 @@ from typing import Any
 
 import config.settings as cfg
 from api.security import Identity, require_identity
+import core.mail_accounts as _mail_accounts_mod
 from core.mail_accounts import MailAccountStore, get_data_dir
 from core.mail_sync import MailSyncStore, ImapSyncError, sync_mailbox
-from core.jobs import CapacityExceeded
+from core.jobs import CapacityExceeded, _file_identity
 from agents.runtime import current_run
+
+_STORE_CACHE_LOCK = threading.Lock()
+_ACCOUNTS_CACHE: OrderedDict = OrderedDict()
+_SCHEDULES_CACHE: OrderedDict = OrderedDict()
+_MAILBOX_CACHE: OrderedDict = OrderedDict()
+_MAX_ACCOUNTS_CACHE = 16
+_MAX_SCHEDULES_CACHE = 16
+_MAX_MAILBOX_CACHE = 64
+
+
+def _cache_get_or_create(cache: OrderedDict, max_size: int, key, db_path: Path, factory):
+    ident = _file_identity(db_path)
+    with _STORE_CACHE_LOCK:
+        entry = cache.get(key)
+        if entry is not None:
+            store, cached_ident = entry
+            if ident is not None and cached_ident == ident:
+                cache.move_to_end(key)
+                return store
+            cache.pop(key, None)
+            try:
+                store.close()
+            except Exception:
+                pass
+    store = factory()
+    new_ident = _file_identity(db_path)
+    evicted = []
+    with _STORE_CACHE_LOCK:
+        cache[key] = (store, new_ident)
+        cache.move_to_end(key)
+        while len(cache) > max_size:
+            _, (old_store, _) = cache.popitem(last=False)
+            evicted.append(old_store)
+    for old_store in evicted:
+        try:
+            old_store.close()
+        except Exception:
+            pass
+    return store
+
+
+def clear_store_caches() -> None:
+    """Close and evict all cached mailbox/account/schedule store handles."""
+    stores = []
+    with _STORE_CACHE_LOCK:
+        for cache in (_ACCOUNTS_CACHE, _SCHEDULES_CACHE, _MAILBOX_CACHE):
+            stores.extend(store for store, _ in cache.values())
+            cache.clear()
+    for store in stores:
+        try:
+            store.close()
+        except Exception:
+            pass
 
 
 def accounts():
-    return MailAccountStore(cfg.MAIL_ACCOUNTS_PATH)
+    path = Path(cfg.MAIL_ACCOUNTS_PATH).expanduser().resolve()
+    key = (str(path), _mail_accounts_mod.WindowsDPAPIProtector)
+    return _cache_get_or_create(_ACCOUNTS_CACHE, _MAX_ACCOUNTS_CACHE, key, path,
+                                lambda: MailAccountStore(path))
 
 
 def schedules():
     from core.mail_schedule import MailScheduleStore
-    return MailScheduleStore(cfg.MAIL_SCHEDULE_PATH)
+    path = Path(cfg.MAIL_SCHEDULE_PATH).expanduser().resolve()
+    return _cache_get_or_create(_SCHEDULES_CACHE, _MAX_SCHEDULES_CACHE, str(path), path,
+                                lambda: MailScheduleStore(path))
 
 
 def scheduled_request(owner, account_id, folders, max_messages):
@@ -29,7 +91,10 @@ def scheduled_request(owner, account_id, folders, max_messages):
 
 def mailbox(owner, account_id):
     accounts().get(owner, account_id)
-    return MailSyncStore(get_data_dir(cfg.IMAP_DATA_ROOT, owner, account_id), account_id)
+    root = get_data_dir(cfg.IMAP_DATA_ROOT, owner, account_id).expanduser().resolve()
+    key = (str(root), account_id)
+    return _cache_get_or_create(_MAILBOX_CACHE, _MAX_MAILBOX_CACHE, key, root / 'mail.sqlite3',
+                                lambda: MailSyncStore(root, account_id))
 
 
 def provider_for(owner, account_id):
