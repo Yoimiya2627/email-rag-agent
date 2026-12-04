@@ -89,19 +89,26 @@ class ContextRepositoryMixin:
                 finally:
                     db.set_progress_handler(None,0)
                 total=0
+                to_migrate=[]
                 for item in pending:
                     if total+item['chars']>2_000_000:break
-                    row=db.execute('SELECT * FROM session_turns WHERE seq=?',(item['seq'],)).fetchone()
-                    db.execute('SAVEPOINT migrate_history_index')
-                    try:
-                        index_turn(db,row)
-                        db.execute('RELEASE migrate_history_index')
-                    except (sqlite3.OperationalError,ValueError) as exc:
-                        db.execute('ROLLBACK TO migrate_history_index');db.execute('RELEASE migrate_history_index')
-                        if any(word in str(exc).lower() for word in ('disk','readonly','locked','i/o','malformed')):raise
-                        db.execute('INSERT OR REPLACE INTO history_index_failures VALUES (?,?,?)',(row['seq'],type(exc).__name__,now()))
-                        self.history_index_degraded=type(exc).__name__
+                    to_migrate.append(item)
                     total+=item['chars']
+                if to_migrate:
+                    placeholders=','.join('?' for _ in to_migrate)
+                    rows_by_seq={r['seq']:r for r in db.execute('SELECT * FROM session_turns WHERE seq IN ('+placeholders+')',[item['seq'] for item in to_migrate])}
+                    for item in to_migrate:
+                        row=rows_by_seq.get(item['seq'])
+                        if row is None:continue
+                        db.execute('SAVEPOINT migrate_history_index')
+                        try:
+                            index_turn(db,row)
+                            db.execute('RELEASE migrate_history_index')
+                        except (sqlite3.OperationalError,ValueError) as exc:
+                            db.execute('ROLLBACK TO migrate_history_index');db.execute('RELEASE migrate_history_index')
+                            if any(word in str(exc).lower() for word in ('disk','readonly','locked','i/o','malformed')):raise
+                            db.execute('INSERT OR REPLACE INTO history_index_failures VALUES (?,?,?)',(row['seq'],type(exc).__name__,now()))
+                            self.history_index_degraded=type(exc).__name__
             except sqlite3.OperationalError as exc:
                 if 'fts5' not in str(exc).lower() and 'no such module' not in str(exc).lower():
                     raise
@@ -117,10 +124,18 @@ class ContextRepositoryMixin:
     deletion_epoch = context_epoch
 
     def validate_context_epoch(self, owner_id, session_id, expected_epoch):
-        from core.session_repository import SessionConflictError
+        from core.session_repository import SessionConflictError, _key
+        if type(expected_epoch) is not int:
+            raise SessionConflictError('session deletion epoch changed')
         with self._connect() as db:
-            exists=db.execute('SELECT 1 FROM sessions WHERE owner_id=? AND session_id=?',(owner_id,session_id)).fetchone()
-        if not exists or type(expected_epoch) is not int or self.context_epoch(owner_id,session_id) != expected_epoch:
+            row=db.execute('''SELECT COALESCE(e.epoch,0) AS epoch
+                FROM sessions s LEFT JOIN session_epochs e
+                ON e.owner_id=s.owner_id AND e.session_id=s.session_id
+                WHERE s.owner_id=? AND s.session_id=?''', (owner_id, session_id)).fetchone()
+        if row is None:
+            raise SessionConflictError('session deletion epoch changed')
+        _key(owner_id, session_id)
+        if row['epoch'] != expected_epoch:
             raise SessionConflictError('session deletion epoch changed')
         return True
 
@@ -204,14 +219,11 @@ class ContextRepositoryMixin:
                 'source_quote':source[0],'updated_at':stamp,'task_id':task_id,'scope':scope,'status':status,
                 'authority':'user_note_not_execution_permission'}
 
-    def task_facts(self, owner_id, session_id, *, include_history=False, task_id=None, include_candidates=False):
-        from core.session_repository import _key
-        identity=_key(owner_id,session_id)
-        with self._connect() as db:
-            task_id=task_id or self._active_task(db,identity)
-            rows=db.execute('SELECT * FROM context_facts WHERE owner_id=? AND session_id=? AND (scope="session" OR task_id=?) ORDER BY fact_key,version',(*identity,task_id)).fetchall()
-            # Migrated legacy notes keep their original sources and versions.
-            legacy=db.execute('SELECT * FROM task_facts WHERE owner_id=? AND session_id=? ORDER BY fact_key,version',identity).fetchall() if not rows and task_id=='default' else []
+    def _task_facts_db(self, db, identity, *, include_history=False, task_id=None, include_candidates=False):
+        task_id=task_id or self._active_task(db,identity)
+        rows=db.execute('SELECT * FROM context_facts WHERE owner_id=? AND session_id=? AND (scope="session" OR task_id=?) ORDER BY fact_key,version',(*identity,task_id)).fetchall()
+        # Migrated legacy notes keep their original sources and versions.
+        legacy=db.execute('SELECT * FROM task_facts WHERE owner_id=? AND session_id=? ORDER BY fact_key,version',identity).fetchall() if not rows and task_id=='default' else []
         values=[]
         for row in rows:
             item=dict(row); item['key']=item.pop('fact_key'); item['value']=json.loads(item['value'])
@@ -227,6 +239,12 @@ class ContextRepositoryMixin:
             if not include_history:
                 values=list({item['key']:item for item in values}.values())
         return values
+
+    def task_facts(self, owner_id, session_id, *, include_history=False, task_id=None, include_candidates=False):
+        from core.session_repository import _key
+        identity=_key(owner_id,session_id)
+        with self._connect() as db:
+            return self._task_facts_db(db, identity, include_history=include_history, task_id=task_id, include_candidates=include_candidates)
 
     def revoke_task_fact(self, owner_id, session_id, key, *, source_turn_id, expected_version, explicit_user=False, **kwargs):
         return self.set_task_fact(owner_id,session_id,key,None,source_turn_id=source_turn_id,
@@ -275,6 +293,7 @@ class ContextRepositoryMixin:
 
     def context_state(self, owner_id, session_id):
         from core.session_repository import _key
+        from core.session_summary import _get_summary_db
         identity=_key(owner_id,session_id)
         with self._connect() as db:
             task_id=self._active_task(db,identity)
@@ -290,6 +309,8 @@ class ContextRepositoryMixin:
             if len(active)>100:
                 required_omissions.append({'material_id':'active_user_events','reason':'active_user_event_count_limit',
                     'required':True,'limit':100,'omitted_count_at_least':len(active)-100})
+            selected_ids=[]
+            selected_chars={}
             for is_active,rows in ((True,active[:100]),(False,inactive),(False,ordinary)):
                 for item in rows:
                     if event_chars+item['text_chars']>100000:
@@ -297,22 +318,46 @@ class ContextRepositoryMixin:
                             required_omissions.append({'material_id':'event:'+item['event_id'],
                                 'reason':'active_user_event_char_limit','required':True,'limit':100000})
                         continue
-                    row=db.execute('SELECT event_id,event_type,text,revision,task_id FROM context_events WHERE owner_id=? AND session_id=? AND event_id=?',(*identity,item['event_id'])).fetchone()
-                    event=dict(row);event_chars+=item['text_chars']
-                    changes=db.execute('SELECT fact_key,status FROM context_event_changes WHERE owner_id=? AND session_id=? AND event_id=?',(*identity,event['event_id'])).fetchall()
+                    event_chars+=item['text_chars']
+                    selected_ids.append(item['event_id'])
+                    selected_chars[item['event_id']]=item['text_chars']
+            if selected_ids:
+                unique_ids=list(dict.fromkeys(selected_ids))
+                placeholders=','.join('?' for _ in unique_ids)
+                event_rows={r['event_id']:dict(r) for r in db.execute(
+                    'SELECT event_id,event_type,text,revision,task_id FROM context_events '
+                    'WHERE owner_id=? AND session_id=? AND event_id IN ('+placeholders+')',
+                    (*identity,*unique_ids))}
+                changes_by_event={}
+                for ch in db.execute(
+                    'SELECT event_id,fact_key,status FROM context_event_changes '
+                    'WHERE owner_id=? AND session_id=? AND event_id IN ('+placeholders+')',
+                    (*identity,*unique_ids)):
+                    changes_by_event.setdefault(ch['event_id'],[]).append(ch)
+                for eid in selected_ids:
+                    row=event_rows.get(eid)
+                    if row is None:
+                        continue
+                    event=dict(row)
+                    changes=changes_by_event.get(eid,[])
                     event['affected_keys']=[c['fact_key'] for c in changes if c['status']=='active']
                     event['status']='active' if event['affected_keys'] else ('superseded' if changes else 'unresolved')
                     event['requires_protection']=event['event_type']=='current_user_correction' and event['status']=='active'
                     events.append(event)
             events.sort(key=lambda event:event['revision'],reverse=True)
-        facts=self.task_facts(*identity,include_candidates=True)
-        return {'revision':self.revision(*identity),'deletion_epoch':self.context_epoch(*identity),'task_id':task_id,
+            facts=self._task_facts_db(db,identity,task_id=task_id,include_candidates=True)
+            rev_row=db.execute('SELECT revision FROM sessions WHERE owner_id=? AND session_id=?',identity).fetchone()
+            epoch_row=db.execute('SELECT epoch,revision FROM session_epochs WHERE owner_id=? AND session_id=?',identity).fetchone()
+            revision=rev_row[0] if rev_row else (epoch_row['revision'] if epoch_row else 0)
+            deletion_epoch=epoch_row['epoch'] if epoch_row else 0
+            summary=_get_summary_db(self,db,*identity,active_task=task_id)
+        return {'revision':revision,'deletion_epoch':deletion_epoch,'task_id':task_id,
                 'task_state':json.loads(task_row[0]) if task_row else {'task_id':task_id,'revision':0},
                 'facts':[f for f in facts if f['status']=='active'],'candidates':[f for f in facts if f['status']=='candidate'],
                 'events':[dict(e) for e in events],
                 'required_omissions':required_omissions,'user_event_overflow':bool(required_omissions),
                 'user_event_chars':event_chars,
-                'user_events':[dict(e) for e in events if e['task_id']==task_id],'summary':self.get_semantic_summary(*identity)}
+                'user_events':[dict(e) for e in events if e['task_id']==task_id],'summary':summary}
 
     def get_semantic_summary(self, owner_id, session_id):
         from core.session_summary import get_summary
@@ -337,15 +382,27 @@ class ContextRepositoryMixin:
             db.execute('BEGIN IMMEDIATE')
             rows=db.execute('SELECT seq,length(query)+length(answer) AS chars FROM session_turns WHERE seq>? ORDER BY seq LIMIT ?',(after,batch_size+1)).fetchall()
             count=0;processed=0;size=0;last=after;deadline=time.monotonic()+1.0
+            to_index=[]
             for item in rows[:batch_size]:
                 if item['chars']>max_chars:
                     db.execute('INSERT OR REPLACE INTO history_index_failures VALUES (?,?,?)',(item['seq'],'document_exceeds_rebuild_budget',now()))
                     last=item['seq'];processed+=1;continue
                 if size+item['chars']>max_chars or time.monotonic()>deadline:break
-                row=db.execute('SELECT * FROM session_turns WHERE seq=?',(item['seq'],)).fetchone()
-                index_turn(db,row)
-                db.execute('DELETE FROM history_index_failures WHERE seq=?',(item['seq'],))
-                count+=1;processed+=1;size+=item['chars'];last=item['seq']
+                to_index.append(item)
+                size+=item['chars']
+            if to_index:
+                rows_by_seq={}
+                for start in range(0,len(to_index),200):
+                    chunk=[item['seq'] for item in to_index[start:start+200]]
+                    placeholders=','.join('?' for _ in chunk)
+                    for r in db.execute('SELECT * FROM session_turns WHERE seq IN ('+placeholders+')',chunk):
+                        rows_by_seq[r['seq']]=r
+                for item in to_index:
+                    row=rows_by_seq.get(item['seq'])
+                    if row is None:continue
+                    index_turn(db,row)
+                    db.execute('DELETE FROM history_index_failures WHERE seq=?',(item['seq'],))
+                    count+=1;processed+=1;last=item['seq']
         return {'indexed_turns':count,'analyzer_version':'cjk-bigram-v1','has_more':processed<len(rows),
                 'next_after':last,'scan_chars':size,'degraded_reason':'rebuild_budget_exhausted' if count<len(rows) else None,'processed_turns':processed}
 

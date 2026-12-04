@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
+from core.jobs import SQLiteConnectionPool
 from core.session_state import ContextRepositoryMixin
 
 
@@ -80,13 +81,21 @@ class SessionRepository(ContextRepositoryMixin):
                             for block in iter(lambda:stream.read(1024*1024),b''):
                                 digest.update(block)
                         backup.with_suffix(backup.suffix+'.sha256').write_text(digest.hexdigest()+'\n',encoding='ascii')
+        self._pool = SQLiteConnectionPool(
+            self.path,
+            timeout=5.0,
+            foreign_keys=True,
+            connect_fn=lambda *args, **kwargs: sqlite3.connect(*args, **kwargs),
+            owner=self,
+        )
         with self._connect() as db:
-            db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS sessions (
                     owner_id TEXT NOT NULL, session_id TEXT NOT NULL,
                     revision INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
                     PRIMARY KEY(owner_id, session_id));
+                CREATE INDEX IF NOT EXISTS sessions_owner_updated
+                    ON sessions(owner_id, updated_at DESC, session_id ASC);
                 CREATE TABLE IF NOT EXISTS session_turns (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT, owner_id TEXT NOT NULL,
                     session_id TEXT NOT NULL, turn_id TEXT NOT NULL, query TEXT NOT NULL,
@@ -111,6 +120,9 @@ class SessionRepository(ContextRepositoryMixin):
 
         self._init_context()
 
+    def close(self):
+        self._pool.close()
+
     @property
     def last_history_diagnostics(self):
         return getattr(self._diagnostics_local,'history',{})
@@ -125,17 +137,8 @@ class SessionRepository(ContextRepositoryMixin):
 
     @contextmanager
     def _connect(self):
-        db = sqlite3.connect(self.path, timeout=5)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
-        try:
+        with self._pool.connection() as db:
             yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
 
     def revision(self, owner_id, session_id):
         with self._connect() as db:
@@ -238,12 +241,22 @@ class SessionRepository(ContextRepositoryMixin):
         if type(offset) is not int or not 0 <= offset <= 1000000:
             raise ValueError("invalid session listing offset")
         with self._connect() as db:
-            rows = db.execute("""SELECT session_id,updated_at,revision,
-                              (SELECT count(*) FROM session_turns t WHERE t.owner_id=s.owner_id
-                               AND t.session_id=s.session_id) AS turn_count
-                              FROM sessions s WHERE owner_id=? ORDER BY updated_at DESC,session_id ASC LIMIT ? OFFSET ?""",
+            rows = db.execute("""SELECT session_id, updated_at, revision
+                              FROM sessions WHERE owner_id=?
+                              ORDER BY updated_at DESC, session_id ASC LIMIT ? OFFSET ?""",
                               (owner_id, limit + 1, offset)).fetchall()
-        return {"sessions": [dict(row) for row in rows[:limit]],
+            page_rows = rows[:limit]
+            counts = {}
+            if page_rows:
+                session_ids = [row["session_id"] for row in page_rows]
+                placeholders = ",".join("?" for _ in session_ids)
+                for cnt_row in db.execute(
+                    f"SELECT session_id, COUNT(*) AS turn_count FROM session_turns "
+                    f"WHERE owner_id=? AND session_id IN ({placeholders}) GROUP BY session_id",
+                    (owner_id, *session_ids),
+                ):
+                    counts[cnt_row["session_id"]] = cnt_row["turn_count"]
+        return {"sessions": [{**dict(row), "turn_count": counts.get(row["session_id"], 0)} for row in page_rows],
                 "next_offset": offset + limit if len(rows) > limit else None}
 
     def get_turn(self, owner_id, session_id, turn_id):
@@ -269,8 +282,8 @@ class SessionRepository(ContextRepositoryMixin):
             raise ValueError("invalid history search")
         with self._connect() as db:
             self.last_history_diagnostics={}
-            results=search(db,_key(owner_id,session_id),query,_limit(limit),self.fts_available,task_id=task_id,diagnostics=self.last_history_diagnostics)
             incomplete=db.execute('SELECT 1 FROM session_turns t LEFT JOIN history_documents d ON d.seq=t.seq WHERE t.owner_id=? AND t.session_id=? AND d.seq IS NULL LIMIT 1',(owner_id,session_id)).fetchone() is not None
+            results=search(db,_key(owner_id,session_id),query,_limit(limit),self.fts_available,task_id=task_id,diagnostics=self.last_history_diagnostics,index_incomplete=incomplete)
             self.last_history_diagnostics['index_incomplete']=incomplete
             for row,metadata in results:metadata['index_incomplete']=incomplete
             task_ids={}

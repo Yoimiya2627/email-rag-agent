@@ -10,6 +10,13 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from core.jobs import (
+    SQLiteConnectionPool,
+    _file_identity,
+    _mark_schema_initialized,
+    _schema_initialized,
+)
+
 
 class ToolResultUnavailable(ValueError):
     pass
@@ -52,6 +59,14 @@ class ToolResultStore:
         if any(type(v) is not int or v < 1 for v in (max_object_bytes, max_run_bytes, max_total_bytes, max_objects, retention_seconds)):
             raise ValueError('Invalid tool result limits')
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._pool = SQLiteConnectionPool(self.path, timeout=5.0, owner=self)
+        self._ensure_schema()
+
+    def _ensure_schema(self) -> None:
+        ident = _file_identity(self._pool.path)
+        cache_key = ('tool_results_v2', str(self._pool.path), ident)
+        if ident is not None and _schema_initialized(cache_key):
+            return
         with self._db() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS tool_results (
                 id TEXT PRIMARY KEY, owner TEXT NOT NULL, session TEXT NOT NULL,
@@ -60,16 +75,43 @@ class ToolResultStore:
                 payload TEXT NOT NULL, bytes INTEGER NOT NULL, expires REAL NOT NULL,
                 UNIQUE(owner, session, run, call_id, epoch))''')
             db.execute('CREATE INDEX IF NOT EXISTS tool_results_scope ON tool_results(owner,session,run)')
+            db.execute('CREATE INDEX IF NOT EXISTS tool_results_scope_bytes ON tool_results(owner,session,run,bytes)')
+            db.execute('CREATE INDEX IF NOT EXISTS tool_results_expires ON tool_results(expires)')
+            db.execute('''CREATE TABLE IF NOT EXISTS tool_results_stats (
+                id INTEGER PRIMARY KEY CHECK (id=1),
+                total_bytes INTEGER NOT NULL DEFAULT 0,
+                total_objects INTEGER NOT NULL DEFAULT 0)''')
+            db.execute('''CREATE TRIGGER IF NOT EXISTS tool_results_stats_ai
+                AFTER INSERT ON tool_results BEGIN
+                    UPDATE tool_results_stats
+                    SET total_bytes=total_bytes+NEW.bytes, total_objects=total_objects+1
+                    WHERE id=1;
+                END''')
+            db.execute('''CREATE TRIGGER IF NOT EXISTS tool_results_stats_ad
+                AFTER DELETE ON tool_results BEGIN
+                    UPDATE tool_results_stats
+                    SET total_bytes=total_bytes-OLD.bytes, total_objects=total_objects-1
+                    WHERE id=1;
+                END''')
+            db.execute('''CREATE TRIGGER IF NOT EXISTS tool_results_stats_au
+                AFTER UPDATE OF bytes ON tool_results BEGIN
+                    UPDATE tool_results_stats
+                    SET total_bytes=total_bytes-OLD.bytes+NEW.bytes
+                    WHERE id=1;
+                END''')
+            db.execute('''INSERT OR REPLACE INTO tool_results_stats(id,total_bytes,total_objects)
+                SELECT 1, COALESCE(SUM(bytes),0), COUNT(*) FROM tool_results''')
+        ident = _file_identity(self._pool.path)
+        if ident is not None:
+            _mark_schema_initialized(('tool_results_v2', str(self._pool.path), ident))
+
+    def close(self) -> None:
+        self._pool.close()
 
     @contextmanager
     def _db(self):
-        db = sqlite3.connect(self.path, timeout=5)
-        db.row_factory = sqlite3.Row
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
+        with self._pool.connection() as db:
+            yield db
 
     @staticmethod
     def _scope(owner, session, run, epoch):
@@ -98,14 +140,20 @@ class ToolResultStore:
             # expired objects. A same-call retry cannot extend its retention.
             # Purged IDs stay missing; checkpoint validation therefore rejects
             # recovery even if a trusted caller later writes a fresh snapshot.
-            db.execute('DELETE FROM tool_results WHERE expires<=?', (time.time(),))
-            total = db.execute('SELECT COALESCE(SUM(bytes),0), COUNT(*) FROM tool_results').fetchone()
+            now = time.time()
+            db.execute('DELETE FROM tool_results WHERE expires<=?', (now,))
+            total = db.execute('SELECT total_bytes, total_objects FROM tool_results_stats WHERE id=1').fetchone()
+            if total is None:
+                total = db.execute('SELECT COALESCE(SUM(bytes),0), COUNT(*) FROM tool_results').fetchone()
+                db.execute('INSERT OR REPLACE INTO tool_results_stats(id,total_bytes,total_objects) VALUES (1,?,?)', (total[0], total[1]))
             run_size = db.execute('SELECT COALESCE(SUM(bytes),0) FROM tool_results WHERE owner=? AND session=? AND run=?', (owner, session, run)).fetchone()[0]
             if total[0] + size > self.max_total_bytes or total[1] >= self.max_objects or run_size + size > self.max_run_bytes:
                 raise ToolResultUnavailable('store_capacity')
             result_id = uuid.uuid4().hex
-            db.execute('INSERT INTO tool_results VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', (result_id, owner, session, run, call_id, epoch, tool, argument_hash, digest, payload, size, time.time() + self.retention_seconds))
-            return self._ref(db.execute('SELECT * FROM tool_results WHERE id=?', (result_id,)).fetchone())
+            db.execute('INSERT INTO tool_results VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', (result_id, owner, session, run, call_id, epoch, tool, argument_hash, digest, payload, size, now + self.retention_seconds))
+            return {'result_id': result_id, 'content_hash': digest, 'call_id': call_id,
+                    'tool': tool, 'argument_hash': argument_hash, 'bytes': size,
+                    'epoch': epoch, 'material_type': 'historical_tool_result'}
 
     @staticmethod
     def _ref(row):
