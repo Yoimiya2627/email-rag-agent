@@ -56,7 +56,8 @@ def search_emails(query: str, sender: str = "", date_hint: str = "",
         horizon = int(getattr(cfg, "SEARCH_PAGE_CANDIDATES", 100))
         if not 1 <= horizon <= 500:
             raise ValueError("SEARCH_PAGE_CANDIDATES must be between 1 and 500")
-        results = retrieve(query, filters=filters, top_n=horizon, fetch_k=horizon)
+        rerank_limit = min(horizon, max(limit * 4, 20))
+        results = retrieve(query, filters=filters, top_n=horizon, fetch_k=horizon, rerank_limit=rerank_limit)
         selected, seen = [], set()
         for result in results:
             if result.email_id not in seen:

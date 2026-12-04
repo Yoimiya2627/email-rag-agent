@@ -74,7 +74,9 @@ async def lifespan(app):
             await asyncio.to_thread(_jobs.wait_idle,5)
         if admission.active == 0:
             from core.model_clients import close_model_clients
+            from agents.agent_loop import close_mcp_backend
             close_model_clients()
+            close_mcp_backend()
 
 
 app = FastAPI(title='Email RAG API', version='1.1.0', lifespan=lifespan)
@@ -125,15 +127,31 @@ def health():
 
 
 def _warm_components():
-    # Explicit warmup may load local/downloaded embedding weights; it does not
+    # Explicit warmup may load local/downloaded embedding/reranker weights; it does not
     # send prompts to the model provider or open an OAuth authorization flow.
     from core.embedder import embed_texts
     from core.generator import _get_client
+    components = {'embedding': 'initialized', 'model_client': 'initialized', 'index': 'verified'}
     with admission.slot():
         verify_collection_readiness()
         embed_texts(['warmup'])
         _get_client()
-    return {'embedding':'initialized','model_client':'initialized','index':'verified'}
+        if (getattr(cfg, 'ENABLE_RERANKER', False)
+                and str(getattr(cfg, 'RERANKER_BACKEND', 'cross_encoder')).lower() == 'cross_encoder'):
+            from core.reranker import _get_cross_encoder
+            _get_cross_encoder()
+            components['reranker'] = 'initialized'
+        if getattr(cfg, 'ENABLE_BM25', False):
+            import core.retriever as retriever_mod
+            loader = getattr(retriever_mod, '_get_bm25_index', None)
+            if callable(loader):
+                try:
+                    bm25 = loader()
+                    components['lexical_index'] = 'initialized' if bm25 is not None else 'empty'
+                except Exception as exc:
+                    logger.warning('Warmup lexical index skipped error_type=%s', type(exc).__name__)
+                    components['lexical_index'] = 'skipped'
+    return components
 
 
 @app.get('/ready')
@@ -160,11 +178,12 @@ def warmup(identity: Identity = Depends(require_identity)):
         raise _safe_error(exc) from None
 
 
-def _session_material(owner, sid, query, *, memory=None, context=None):
+def _session_material(owner, sid, query, *, memory=None, context=None, state=None):
     from core.session_context import assemble_session_context
     from core.context_contracts import TrustedScope
     started = time.perf_counter()
-    state = sessions.context_state(owner, sid) if sessions.repository else {}
+    if state is None:
+        state = sessions.context_state(owner, sid) if sessions.repository else {}
     # The user request is kept verbatim in the model call. Derived history is
     # supplied only from this backend-bound session; request.context cannot
     # select an owner, history repository or remembered execution permission.
@@ -210,20 +229,28 @@ def _summary_generate(*, payload, budget=None):
 
 
 def _prepare_session_context(owner, sid, query, memory, context, scope):
+    state = None
     if sessions.repository:
         context.session_repository = scope.session_repository = sessions.repository
-        state = sessions.context_state(owner, sid)
-        context.context_epoch = scope.context_epoch = state['deletion_epoch']
         scope.session_id = sid
-        if cfg.ENABLE_CONTEXT_OPTIMIZATION and not getattr(context,'resuming',False):
+        resuming = getattr(context, 'resuming', False)
+        mutating = (not resuming) and (
+            cfg.ENABLE_CONTEXT_OPTIMIZATION or cfg.ENABLE_CONTEXT_SUMMARY or cfg.ENABLE_CONTEXT_CANDIDATES
+        )
+        if mutating:
+            context.context_epoch = scope.context_epoch = sessions.context_epoch(owner, sid)
+        else:
+            state = sessions.context_state(owner, sid)
+            context.context_epoch = scope.context_epoch = state['deletion_epoch']
+        if cfg.ENABLE_CONTEXT_OPTIMIZATION and not resuming:
             sessions.record_current_request(owner, sid, text=query, request_id=context.run_id)
-        if cfg.ENABLE_CONTEXT_SUMMARY and not getattr(context,'resuming',False):
+        if cfg.ENABLE_CONTEXT_SUMMARY and not resuming:
             outcome = sessions.generate_summary(owner, sid, generate=_summary_generate, budget=context,
                 min_turns=cfg.CONTEXT_SUMMARY_MIN_TURNS, max_attempts=cfg.CONTEXT_SUMMARY_MAX_ATTEMPTS,
                 model_id=cfg.DEEPSEEK_MODEL,model_revision=cfg.MODEL_REVISION or 'unknown')
             context.context_metrics['summary'] = {key:outcome.get(key) for key in
                 ('status','reason','reused','attempts') if key in outcome}
-        if cfg.ENABLE_CONTEXT_CANDIDATES and not getattr(context,'resuming',False):
+        if cfg.ENABLE_CONTEXT_CANDIDATES and not resuming:
             outcome=sessions.extract_candidates(owner,sid,generate=_candidate_generate,budget=context,
                 model_id=cfg.DEEPSEEK_MODEL,model_revision=cfg.MODEL_REVISION or 'unknown')
             context.context_metrics['memory_candidates']={key:outcome.get(key) for key in ('status','reason') if key in outcome}
@@ -235,7 +262,9 @@ def _prepare_session_context(owner, sid, query, memory, context, scope):
                 context.tool_result_store = scope.tool_result_store = store
             except (OSError, ValueError, sqlite3.Error) as exc:
                 context.context_metrics['result_storage_degraded'] = type(exc).__name__
-    context.task_context = _session_material(owner, sid, query, memory=memory, context=context)
+        if state is None:
+            state = sessions.context_state(owner, sid)
+    context.task_context = _session_material(owner, sid, query, memory=memory, context=context, state=state)
 
 
 def _candidate_generate(*, payload, budget=None):
@@ -333,15 +362,29 @@ def _recorded_evidence(metadata, context, answer):
     return refs
 
 
-def _direct_chat_reply(request, owner):
+def _direct_chat_reply(request, owner, *, classified_out: dict | None = None):
     direct = direct_general_response(request.query)
     if direct is not None:
         return direct
     from agents.mailbox_status_agent import direct_mailbox_status_response
-    return direct_mailbox_status_response(request, owner)
+    if classified_out is None:
+        return direct_mailbox_status_response(request, owner)
+    return direct_mailbox_status_response(request, owner, classified_out=classified_out)
 
 
-def _chat_turn(request, identity, runner, *, context=None, admitted=False):
+def _invoke_route(req, memory, cached_intent=None):
+    if cached_intent is not None:
+        import inspect
+        try:
+            params = inspect.signature(route).parameters
+            if 'intent' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                return route(req, memory=memory, intent=cached_intent)
+        except (TypeError, ValueError):
+            pass
+    return route(req, memory=memory)
+
+
+def _chat_turn(request, identity, runner, *, context=None, admitted=False, classified_out=None):
     session_id = request.session_id or (str(uuid.uuid5(uuid.NAMESPACE_URL,identity.owner_id+':'+request.operation_key))
         if request.operation_key else str(uuid.uuid4()))
     request = request.model_copy(update={'session_id': session_id})
@@ -355,7 +398,9 @@ def _chat_turn(request, identity, runner, *, context=None, admitted=False):
         with (nullcontext() if admitted else admission.slot()), use_execution_scope(scope), use_run_context(context), sessions.turn(identity.owner_id, session_id) as memory:
             try:
                 remaining_timeout(cfg.LLM_TIMEOUT)
-                direct = None if context.resuming else _direct_chat_reply(request, identity.owner_id)
+                direct = None if context.resuming else _direct_chat_reply(
+                    request, identity.owner_id, classified_out=classified_out
+                )
                 if direct is None:
                     _prepare_session_context(identity.owner_id,session_id,request.query,memory,context,scope)
                     remaining_timeout(cfg.LLM_TIMEOUT)
@@ -384,7 +429,13 @@ def _chat_turn(request, identity, runner, *, context=None, admitted=False):
 
 @app.post('/chat', response_model=AgentResponse)
 def chat(request: AgentRequest, identity: Identity = Depends(require_identity)):
-    return _chat_turn(request, identity, lambda req, memory: route(req, memory=memory))
+    classified = {}
+    return _chat_turn(
+        request,
+        identity,
+        lambda req, memory: _invoke_route(req, memory, classified.get('intent')),
+        classified_out=classified,
+    )
 
 
 @app.post('/chat/agent', response_model=AgentResponse)
@@ -439,12 +490,15 @@ async def chat_stream(request: AgentRequest, identity: Identity = Depends(requir
                 metadata = {'status':'incomplete','completion_status':'incomplete'}
                 try:
                     remaining_timeout(cfg.LLM_TIMEOUT)
-                    direct = _direct_chat_reply(request, identity.owner_id)
+                    classified = {}
+                    direct = _direct_chat_reply(request, identity.owner_id, classified_out=classified)
                     if direct is None:
                         _prepare_session_context(identity.owner_id,session_id,request.query,memory,context,scope)
                         history = memory.to_messages()
                         remaining_timeout(cfg.LLM_TIMEOUT)
-                        intent = classify_intent(request.query, history=history)
+                        intent = classified.get('intent')
+                        if intent is None:
+                            intent = classify_intent(request.query, history=history)
                     else:
                         intent = direct.intent
                     if not emit({'intent': intent.value, 'session_id': session_id}):

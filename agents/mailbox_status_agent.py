@@ -67,14 +67,19 @@ def mailbox_status_response(request, owner):
     })
 
 
-def direct_mailbox_status_response(request, owner):
+def direct_mailbox_status_response(request, owner, *, classified_out: dict | None = None):
     if is_mailbox_status_question(request.query):
+        if classified_out is not None:
+            classified_out['intent'] = IntentType.MAILBOX_STATUS
         return mailbox_status_response(request, owner)
     if status_candidate(request.query):
         from agents.coordinator import classify_intent
         # Classification receives only the user's question, not mailbox state,
         # credentials, mail content, or conversation history.
-        if classify_intent(request.query) == IntentType.MAILBOX_STATUS:
+        intent = classify_intent(request.query)
+        if classified_out is not None:
+            classified_out['intent'] = intent
+        if intent == IntentType.MAILBOX_STATUS:
             return mailbox_status_response(request, owner)
     return None
 
