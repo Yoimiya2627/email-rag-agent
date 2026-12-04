@@ -34,7 +34,7 @@ def _conservative_token_estimate(raw: str) -> int:
 
     Pure UTF-8 byte length overestimates 3-byte CJK characters by ~4.5x
     (3.0 tokens/char vs ~0.65-1.0 in modern BPE vocabularies). Keep 1.0/char
-    for ASCII and add 0.25/extra-UTF-8-byte (1.25 tokens per 3-byte CJK char,
+    for ASCII and add 0.125/extra-UTF-8-byte (1.25 tokens per 3-byte CJK char,
     1.375 per 4-byte emoji), staying strictly above character count on
     multibyte text and safely above real BPE token counts while cutting CJK
     budget waste by 2.4x.
