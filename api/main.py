@@ -159,15 +159,24 @@ def _normalize_device_label(value) -> Optional[str]:
     return None
 
 
-def _reranker_target_device(ce) -> str:
-    for candidate in (
-        getattr(ce, 'device', None),
-        getattr(ce, '_target_device', None),
-        getattr(getattr(ce, 'model', None), 'device', None),
-    ):
-        label = _normalize_device_label(candidate)
+def _extract_model_device(model) -> Optional[str]:
+    if model is None:
+        return None
+    label = _normalize_device_label(getattr(model, 'device', None))
+    if label is not None:
+        return label
+    inner = getattr(model, 'model', None)
+    if inner is not None:
+        label = _normalize_device_label(getattr(inner, 'device', None))
         if label is not None:
             return label
+    return _normalize_device_label(getattr(model, '_target_device', None))
+
+
+def _reranker_target_device(ce) -> str:
+    label = _extract_model_device(ce)
+    if label is not None:
+        return label
     gpu_runtime = _gpu_runtime_module()
     get_status = getattr(gpu_runtime, 'get_runtime_status', None)
     if callable(get_status):
@@ -252,6 +261,36 @@ def _warm_cross_encoder_kernel(ce) -> bool:
         return False
 
 
+def _warm_reranker_component() -> None:
+    import core.reranker as reranker_mod
+
+    get_ce = reranker_mod._get_cross_encoder
+    real_get_ce = getattr(reranker_mod, '_REAL_GET_CROSS_ENCODER', None)
+    gpu_runtime = _gpu_runtime_module()
+    coordinator = getattr(gpu_runtime, 'gpu_coordinator', None)
+    lease_fn = getattr(coordinator, 'lease', None)
+    if real_get_ce is not None and get_ce is real_get_ce and callable(lease_fn):
+        with lease_fn(
+            'reranker',
+            configured_device=getattr(cfg, 'CROSS_ENCODER_DEVICE', 'cpu'),
+            configured_dtype=getattr(cfg, 'CROSS_ENCODER_DTYPE', 'auto'),
+            load_model=lambda dev, dt: get_ce(target_device=dev, target_dtype=dt),
+            current_model_fn=getattr(reranker_mod, '_current_cross_encoder_for', None),
+            on_model_ready=getattr(reranker_mod, '_sync_cross_encoder_ready', None),
+            priority=2,
+            release_to_cpu_on_exit=False,
+        ) as lease:
+            lease_device = _normalize_device_label(getattr(lease, 'device', None)) or 'cpu'
+            if lease_device != 'cpu' and not lease_device.startswith('cpu:'):
+                try:
+                    _run_warmup_predict(getattr(lease, 'model', None))
+                except Exception as exc:
+                    logger.warning('Warmup reranker kernel skipped error_type=%s', type(exc).__name__)
+        return
+    ce = get_ce()
+    _warm_cross_encoder_kernel(ce)
+
+
 def _warm_components():
     # Explicit warmup may load local/downloaded embedding/reranker weights; it does not
     # send prompts to the model provider or open an OAuth authorization flow.
@@ -264,9 +303,7 @@ def _warm_components():
         _get_client()
         if (getattr(cfg, 'ENABLE_RERANKER', False)
                 and str(getattr(cfg, 'RERANKER_BACKEND', 'cross_encoder')).lower() == 'cross_encoder'):
-            from core.reranker import _get_cross_encoder
-            ce = _get_cross_encoder()
-            _warm_cross_encoder_kernel(ce)
+            _warm_reranker_component()
             components['reranker'] = 'initialized'
         if getattr(cfg, 'ENABLE_BM25', False):
             import core.retriever as retriever_mod
