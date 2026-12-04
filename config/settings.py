@@ -20,8 +20,12 @@ if DEEPSEEK_THINKING_MODE not in {'enabled', 'disabled'}:
 # Local embedding model (sentence-transformers, no API cost)
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
 EMBEDDING_DEVICE = os.getenv("EMBEDDING_DEVICE", "cpu")
+EMBEDDING_DTYPE = os.getenv("EMBEDDING_DTYPE", "auto").strip().lower()
 EMBEDDING_BATCH_SIZE = int(os.getenv("EMBEDDING_BATCH_SIZE", "32"))
 EMBEDDING_CPU_THREADS = int(os.getenv("EMBEDDING_CPU_THREADS", "0"))
+GPU_VRAM_HEADROOM_MB = int(os.getenv("GPU_VRAM_HEADROOM_MB", "256"))
+GPU_BULK_EMBED_THRESHOLD = int(os.getenv("GPU_BULK_EMBED_THRESHOLD", "16"))
+GPU_EMBEDDING_BATCH_SIZE = int(os.getenv("GPU_EMBEDDING_BATCH_SIZE", "16"))
 
 # ChromaDB
 CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", str(BASE_DIR / "chroma_db"))
@@ -45,7 +49,10 @@ GENERATION_CONTEXT_CHAR_LIMIT = int(os.getenv("GENERATION_CONTEXT_CHAR_LIMIT", "
 # ENABLE_RERANKER=true and RERANKER_BACKEND=cross_encoder.
 CROSS_ENCODER_MODEL = os.getenv("CROSS_ENCODER_MODEL", "BAAI/bge-reranker-v2-m3")
 CROSS_ENCODER_DEVICE = os.getenv("CROSS_ENCODER_DEVICE", EMBEDDING_DEVICE)
+CROSS_ENCODER_DTYPE = os.getenv("CROSS_ENCODER_DTYPE", "auto").strip().lower()
 CROSS_ENCODER_MAX_LENGTH = int(os.getenv("CROSS_ENCODER_MAX_LENGTH", "512"))
+_raw_ce_bs = os.getenv("CROSS_ENCODER_BATCH_SIZE", "").strip()
+CROSS_ENCODER_BATCH_SIZE = int(_raw_ce_bs) if _raw_ce_bs else None
 
 # Data
 EMAIL_DATA_PATH = os.getenv("EMAIL_DATA_PATH", str(BASE_DIR / "data" / "emails.json"))

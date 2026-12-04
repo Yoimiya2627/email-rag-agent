@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 from models.schemas import EmailChunk
 from core.filters import FilterSpec, FilterCoverageError
+from core import gpu_runtime
 from core import index_manifest as manifests
 from core.index_metrics import measure_stage, index_operation, set_outcome, add_count
 from core.storage_paths import validate_chroma_path
@@ -32,6 +33,9 @@ _model: Optional[SentenceTransformer] = None
 _client: Optional[chromadb.PersistentClient] = None
 _collection = None
 _model_key = None
+_model_identity = None
+_resolved_commit_hash: Optional[str] = None
+_resolved_commit_identity = None
 _client_key = None
 _collection_key = None
 _model_lock = threading.Lock()
@@ -700,13 +704,112 @@ def _encoding_options() -> tuple[int, int]:
     return batch_size, cpu_threads
 
 
-def _get_model() -> SentenceTransformer:
-    global _model, _model_key
+def _extract_commit_hash(model) -> Optional[str]:
+    if model is None:
+        return None
+    try:
+        first = model[0]
+        for attr in ("auto_model", "model"):
+            inner = getattr(first, attr, None)
+            config = getattr(inner, "config", None)
+            value = getattr(config, "_commit_hash", None)
+            if isinstance(value, str) and value:
+                return value
+    except (AttributeError, IndexError, KeyError, TypeError):
+        pass
+    return None
+
+
+def _construct_sentence_transformer(
+    st_cls,
+    model_name: str,
+    *,
+    device: str,
+    revision: str | None,
+    model_kwargs: dict | None = None,
+):
+    options = {"revision": revision} if revision else {}
+    if model_kwargs:
+        options["model_kwargs"] = model_kwargs
+    try:
+        supports_local = "local_files_only" in inspect.signature(st_cls).parameters
+    except (TypeError, ValueError):
+        supports_local = False
+
+    def _instantiate(local_only: bool | None):
+        call_opts = dict(options)
+        if local_only is not None:
+            call_opts["local_files_only"] = local_only
+        try:
+            return st_cls(model_name, device=device, **call_opts)
+        except TypeError:
+            if "model_kwargs" not in call_opts:
+                raise
+            call_opts.pop("model_kwargs", None)
+            return st_cls(model_name, device=device, **call_opts)
+
+    if supports_local:
+        try:
+            return _instantiate(True)
+        except OSError:
+            if os.getenv("HF_HUB_OFFLINE") == "1" or os.getenv("TRANSFORMERS_OFFLINE") == "1":
+                raise
+            logger.info("Embedding model missing from local cache; retrying online load")
+            return _instantiate(None)
+    return _instantiate(None)
+
+
+def _default_embed_device_and_dtype() -> tuple[str, str]:
+    raw_device = str(getattr(cfg, "EMBEDDING_DEVICE", "cpu") or "cpu").strip().lower()
+    raw_dtype = getattr(cfg, "EMBEDDING_DTYPE", "auto")
+    if raw_device == "auto":
+        reranker_enabled = bool(getattr(cfg, "ENABLE_RERANKER", False))
+        ce_device = str(getattr(cfg, "CROSS_ENCODER_DEVICE", raw_device) or "cpu").strip().lower()
+        if reranker_enabled and ce_device != "cpu":
+            return ("cpu", "float32")
+    req_vram = (
+        None
+        if gpu_runtime.gpu_coordinator.is_resident_on_gpu("embedder")
+        else gpu_runtime.required_vram_mb("embedder")
+    )
+    return gpu_runtime.resolve_device_and_dtype(
+        raw_device,
+        raw_dtype,
+        role="embedder",
+        require_vram_mb=req_vram,
+    )
+
+
+def _get_model(*, target_device: str | None = None, target_dtype: str | None = None) -> SentenceTransformer:
+    global _model, _model_key, _model_identity, _resolved_commit_hash, _resolved_commit_identity
     _, cpu_threads = _encoding_options()
     revision = getattr(cfg, "EMBEDDING_MODEL_REVISION", None) or None
-    key = (cfg.EMBEDDING_MODEL, cfg.EMBEDDING_DEVICE, revision, cpu_threads)
+    if target_device is None:
+        resolved_device, resolved_dtype = _default_embed_device_and_dtype()
+    else:
+        resolved_device, resolved_dtype = gpu_runtime.resolve_device_and_dtype(
+            target_device,
+            target_dtype if target_dtype is not None else getattr(cfg, "EMBEDDING_DTYPE", "auto"),
+            role="embedder",
+            require_vram_mb=None,
+        )
+    identity = (cfg.EMBEDDING_MODEL, revision, cpu_threads)
+    key = (cfg.EMBEDDING_MODEL, resolved_device, revision, cpu_threads, resolved_dtype)
     with _model_lock:
-        if _model is None or (_model_key is not None and _model_key != key):
+        reuse_in_memory = (
+            _model is not None
+            and _model_identity == identity
+            and gpu_runtime.is_torch_model(_model)
+        )
+        need_load = (
+            _model is None
+            or (
+                _model_key is not None
+                and _model_key != key
+                and not reuse_in_memory
+            )
+        )
+        if need_load:
             with measure_stage("model_load"):
                 if cpu_threads:
                     # PyTorch's intra-op setting is process-wide. Set it only
@@ -714,40 +817,60 @@ def _get_model() -> SentenceTransformer:
                     import torch
                     torch.set_num_threads(cpu_threads)
                 from sentence_transformers import SentenceTransformer
-                logger.info("Loading embedding model")
-                options = {"revision": revision} if revision else {}
-                try:
-                    supports_local = "local_files_only" in inspect.signature(SentenceTransformer).parameters
-                except (TypeError, ValueError):
-                    supports_local = False
-                if supports_local:
-                    try:
-                        _model = SentenceTransformer(
-                            cfg.EMBEDDING_MODEL,
-                            device=cfg.EMBEDDING_DEVICE,
-                            local_files_only=True,
-                            **options,
-                        )
-                    except OSError:
-                        if os.getenv("HF_HUB_OFFLINE") == "1" or os.getenv("TRANSFORMERS_OFFLINE") == "1":
-                            raise
-                        logger.info("Embedding model missing from local cache; retrying online load")
-                        _model = SentenceTransformer(cfg.EMBEDDING_MODEL, device=cfg.EMBEDDING_DEVICE, **options)
-                else:
-                    _model = SentenceTransformer(cfg.EMBEDDING_MODEL, device=cfg.EMBEDDING_DEVICE, **options)
+                logger.info(
+                    "Loading embedding model (device=%s, dtype=%s)",
+                    resolved_device,
+                    resolved_dtype,
+                )
+                model_kwargs = None
+                if resolved_device != "cpu" and resolved_dtype != "float32":
+                    torch_dtype = gpu_runtime.resolve_torch_dtype(resolved_dtype)
+                    if torch_dtype is not None:
+                        model_kwargs = {"torch_dtype": torch_dtype}
+                _model = _construct_sentence_transformer(
+                    SentenceTransformer,
+                    cfg.EMBEDDING_MODEL,
+                    device=resolved_device,
+                    revision=revision,
+                    model_kwargs=model_kwargs,
+                )
+            _model_identity = identity
+            commit = _extract_commit_hash(_model)
+            _resolved_commit_hash = commit
+            _resolved_commit_identity = (cfg.EMBEDDING_MODEL, revision)
+            gpu_runtime.gpu_coordinator.register_model(
+                "embedder",
+                _model,
+                device=resolved_device,
+                dtype=resolved_dtype,
+            )
+        else:
+            if _model_identity is None:
+                _model_identity = identity
+            commit = _extract_commit_hash(_model)
+            if commit:
+                _resolved_commit_hash = commit
+                _resolved_commit_identity = (cfg.EMBEDDING_MODEL, revision)
         _model_key = key
         return _model
 
 
+_REAL_GET_MODEL = _get_model
+
+
 def resolved_model_revision():
+    global _resolved_commit_hash, _resolved_commit_identity
+    revision = getattr(cfg, "EMBEDDING_MODEL_REVISION", None) or None
+    current_id = (cfg.EMBEDDING_MODEL, revision)
     if _model is not None:
-        try:
-            value = getattr(_model[0].auto_model.config, "_commit_hash", None)
-            if isinstance(value, str) and value:
-                return value
-        except (AttributeError, IndexError, KeyError, TypeError):
-            pass
-    return getattr(cfg, "EMBEDDING_MODEL_REVISION", None) or None
+        value = _extract_commit_hash(_model)
+        if value:
+            _resolved_commit_hash = value
+            _resolved_commit_identity = current_id
+            return value
+        if _resolved_commit_hash and _resolved_commit_identity == current_id:
+            return _resolved_commit_hash
+    return revision
 
 
 def _get_client():
@@ -875,12 +998,147 @@ def _corpus_write():
         connection.close()
 
 
+def _embed_lease_policy(text_count: int) -> tuple[str, str, int, bool]:
+    """Return (configured_device, configured_dtype, priority, release_to_cpu_on_exit)."""
+    raw_device = str(getattr(cfg, "EMBEDDING_DEVICE", "cpu") or "cpu").strip().lower()
+    raw_dtype = str(getattr(cfg, "EMBEDDING_DTYPE", "auto") or "auto").strip().lower()
+    if raw_device == "cpu":
+        return ("cpu", "float32", 1, False)
+    bulk_threshold = max(1, int(getattr(cfg, "GPU_BULK_EMBED_THRESHOLD", 16)))
+    is_bulk = text_count >= bulk_threshold
+    reranker_enabled = bool(getattr(cfg, "ENABLE_RERANKER", False))
+    ce_device = str(getattr(cfg, "CROSS_ENCODER_DEVICE", raw_device) or "cpu").strip().lower()
+    if raw_device == "auto":
+        if not is_bulk and reranker_enabled and ce_device != "cpu":
+            # Keep single-query serving embeddings on CPU FP32 (0 MiB VRAM) so
+            # interactive queries never evict or block the GPU reranker.
+            return ("cpu", "float32", 1, False)
+        if is_bulk:
+            return (raw_device, raw_dtype, 3, reranker_enabled)
+        return (raw_device, raw_dtype, 1, False)
+    if is_bulk:
+        return (raw_device, raw_dtype, 3, reranker_enabled)
+    return (raw_device, raw_dtype, 1, False)
+
+
+def _current_embed_model_for(target_device: str, target_dtype: str):
+    _, cpu_threads = _encoding_options()
+    revision = getattr(cfg, "EMBEDDING_MODEL_REVISION", None) or None
+    identity = (cfg.EMBEDDING_MODEL, revision, cpu_threads)
+    key = (cfg.EMBEDDING_MODEL, target_device, revision, cpu_threads, target_dtype)
+    if _model is None:
+        return None
+    if gpu_runtime.is_torch_model(_model) and _model_identity == identity:
+        return _model
+    if _model_key is None or _model_key == key:
+        return _model
+    return None
+
+
+def _sync_embed_model_key(model, active_device: str, active_dtype: str) -> None:
+    global _model_key
+    _, cpu_threads = _encoding_options()
+    revision = getattr(cfg, "EMBEDDING_MODEL_REVISION", None) or None
+    with _model_lock:
+        if _model is model:
+            _model_key = (cfg.EMBEDDING_MODEL, active_device, revision, cpu_threads, active_dtype)
+
+
+def _encode_with_oom_recovery(
+    model,
+    texts: List[str],
+    *,
+    cpu_batch_size: int,
+    active_device: str,
+    active_dtype: str,
+    lease=None,
+) -> List[List[float]]:
+    if gpu_runtime.is_gpu_device(active_device):
+        gpu_bs = max(1, int(getattr(cfg, "GPU_EMBEDDING_BATCH_SIZE", 16)))
+        cur_batch_size = min(cpu_batch_size, gpu_bs)
+    else:
+        cur_batch_size = cpu_batch_size
+
+    cur_device = active_device
+    cur_dtype = active_dtype
+    while True:
+        try:
+            vectors = model.encode(
+                texts,
+                batch_size=cur_batch_size,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
+            break
+        except Exception as exc:
+            if not gpu_runtime.is_oom_error(exc) or cur_device == "cpu":
+                raise
+            gpu_runtime.clear_cuda_cache()
+            if cur_batch_size > 1:
+                next_bs = max(1, cur_batch_size // 2)
+                logger.warning(
+                    "Embedding CUDA OOM at batch_size=%d; retrying with batch_size=%d",
+                    cur_batch_size,
+                    next_bs,
+                )
+                cur_batch_size = next_bs
+            else:
+                logger.warning(
+                    "Embedding CUDA OOM at batch_size=1; falling back to CPU float32"
+                )
+                if lease is not None:
+                    cur_device, cur_dtype = lease.fallback_to_cpu()
+                else:
+                    gpu_runtime.move_model(model, "cpu", dtype="float32")
+                    gpu_runtime.clear_cuda_cache()
+                    cur_device, cur_dtype = "cpu", "float32"
+                _sync_embed_model_key(model, cur_device, cur_dtype)
+                cur_batch_size = cpu_batch_size
+
+    if cur_dtype != "float32" or gpu_runtime.is_half_precision_array(vectors):
+        vectors = gpu_runtime.normalize_float32_embeddings(vectors, normalize=True)
+    return vectors.tolist()
+
+
 def embed_texts(texts: List[str]) -> List[List[float]]:
-    batch_size, _ = _encoding_options()
-    model = _get_model()
-    with measure_stage("embedding"):
-        vectors = model.encode(texts, batch_size=batch_size, normalize_embeddings=True, show_progress_bar=False)
-        return vectors.tolist()
+    cpu_batch_size, _ = _encoding_options()
+    if _get_model is not _REAL_GET_MODEL:
+        model = _get_model()
+        resolved_device, resolved_dtype = gpu_runtime.resolve_device_and_dtype(
+            getattr(cfg, "EMBEDDING_DEVICE", "cpu"),
+            getattr(cfg, "EMBEDDING_DTYPE", "auto"),
+            role="embedder",
+        )
+        with measure_stage("embedding"):
+            return _encode_with_oom_recovery(
+                model,
+                texts,
+                cpu_batch_size=cpu_batch_size,
+                active_device=resolved_device,
+                active_dtype=resolved_dtype,
+                lease=None,
+            )
+
+    lease_device, lease_dtype, priority, release_on_exit = _embed_lease_policy(len(texts))
+    with gpu_runtime.gpu_coordinator.lease(
+        "embedder",
+        configured_device=lease_device,
+        configured_dtype=lease_dtype,
+        load_model=lambda dev, dt: _get_model(target_device=dev, target_dtype=dt),
+        current_model_fn=_current_embed_model_for,
+        on_model_ready=_sync_embed_model_key,
+        priority=priority,
+        release_to_cpu_on_exit=release_on_exit,
+    ) as lease:
+        with measure_stage("embedding"):
+            return _encode_with_oom_recovery(
+                lease.model,
+                texts,
+                cpu_batch_size=cpu_batch_size,
+                active_device=lease.device,
+                active_dtype=lease.dtype,
+                lease=lease,
+            )
 
 
 def _embed_query(query: str) -> List[float]:
