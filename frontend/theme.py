@@ -58,13 +58,15 @@ _CSS = """
 .st-key-sidebar_sessions_list [data-testid="stHorizontalBlock"] {flex-wrap:nowrap;gap:2px;align-items:center}
 .st-key-sidebar_sessions_list [data-testid="stColumn"]:first-child {min-width:0;flex:1 1 auto}
 .st-key-sidebar_sessions_list [data-testid="stColumn"]:last-child {flex:0 0 28px;min-width:28px;max-width:28px}
-.st-key-sidebar_sessions_list [data-testid="stBaseButton-primary"] {background:var(--mail-action-soft);border:1px solid transparent;color:var(--mail-action);min-height:32px;padding:4px 8px;border-radius:7px;justify-content:flex-start;text-align:left}
+.st-key-sidebar_sessions_list [data-testid="stBaseButton-primary"] {background:var(--mail-action-soft);border:1px solid transparent;color:var(--mail-action);min-height:32px;padding:4px 8px;border-radius:7px}
 .st-key-sidebar_sessions_list [data-testid="stBaseButton-primary"]:hover {background:var(--mail-action-soft);filter:none;color:var(--mail-action)}
 .st-key-sidebar_sessions_list [data-testid="stBaseButton-primary"] p {font-weight:600;color:var(--mail-action)}
-.st-key-sidebar_sessions_list [data-testid="stBaseButton-secondary"] {background:transparent;border:1px solid transparent;color:var(--mail-ink);min-height:32px;padding:4px 8px;border-radius:7px;justify-content:flex-start;text-align:left}
+.st-key-sidebar_sessions_list [data-testid="stBaseButton-secondary"] {background:transparent;border:1px solid transparent;color:var(--mail-ink);min-height:32px;padding:4px 8px;border-radius:7px}
 .st-key-sidebar_sessions_list [data-testid="stBaseButton-secondary"]:hover {background:var(--mail-rule);border-color:transparent;color:var(--mail-ink)}
-.st-key-sidebar_sessions_list :is([data-testid="stBaseButton-primary"],[data-testid="stBaseButton-secondary"]) [data-testid="stMarkdownContainer"] {width:100%;min-width:0;overflow:hidden}
-.st-key-sidebar_sessions_list :is([data-testid="stBaseButton-primary"],[data-testid="stBaseButton-secondary"]) p {font-size:13px;line-height:1.45;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:left;margin:0}
+.st-key-sidebar_sessions_list :is([data-testid="stBaseButton-primary"],[data-testid="stBaseButton-secondary"]) {display:flex!important;width:100%!important;justify-content:flex-start!important;text-align:left!important}
+.st-key-sidebar_sessions_list :is([data-testid="stBaseButton-primary"],[data-testid="stBaseButton-secondary"]) > div,.st-key-sidebar_sessions_list :is([data-testid="stBaseButton-primary"],[data-testid="stBaseButton-secondary"]) > div > span {display:flex!important;width:100%!important;min-width:0!important;justify-content:flex-start!important;text-align:left!important}
+.st-key-sidebar_sessions_list :is([data-testid="stBaseButton-primary"],[data-testid="stBaseButton-secondary"]) [data-testid="stMarkdownContainer"] {width:100%!important;min-width:0!important;overflow:hidden;text-align:left!important}
+.st-key-sidebar_sessions_list :is([data-testid="stBaseButton-primary"],[data-testid="stBaseButton-secondary"]) p {font-size:13px;line-height:1.45;width:100%!important;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:left!important;margin:0}
 .st-key-sidebar_sessions_list [data-testid="stBaseButton-tertiary"] {min-height:28px;height:28px;width:28px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--mail-muted);opacity:.55}
 .st-key-sidebar_sessions_list [data-testid="stBaseButton-tertiary"]:hover,.st-key-sidebar_sessions_list [data-testid="stBaseButton-tertiary"]:focus-visible {background:var(--mail-rule);color:#B42318;opacity:1}
 .st-key-sidebar_account {margin-top:auto;padding-top:1rem;border-top:1px solid var(--mail-rule)}
