@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import copy
 import math
+import re
 import threading
 import time
 import weakref
@@ -17,7 +18,8 @@ from typing import Any
 from collections.abc import Mapping
 from urllib.parse import urlsplit
 
-from openai import OpenAI
+import httpx
+from openai import DefaultHttpxClient, OpenAI
 from core.model_errors import provider_error_from_sdk
 
 import config.settings as cfg
@@ -36,23 +38,202 @@ _STAGES = frozenset({"generate", "stream_generate", "intent", "write_reply", "su
                      "analyze", "rewrite", "filter", "rerank", "graph_grade", "agent",
                      "agent_plan", "agent_finalize", "graph_generate", "session_summary", "context_compress", "context_candidates"})
 
+_SSE_DONE_MARKER = b"[DONE]"
+_SSE_TAIL_WINDOW = 32
+_SSE_DRAIN_BYTE_LIMIT = 1024
+_DEEPSEEK_V4_MODELS = frozenset({"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"})
+_REASONING_MODEL_RE = re.compile(
+    r"(reasoner|thinking|qwq|(?:^|[^a-z0-9])(?:r1|o1|o3)(?:$|[^a-z0-9]))",
+    re.IGNORECASE,
+)
 
-def get_model_client(legacy=None, *, factory=OpenAI):
+
+class _SSEKeepAliveStream(httpx.SyncByteStream):
+    """Drain trailing HTTP/1.1 chunked EOF after SSE ``[DONE]`` so sockets stay pooled."""
+
+    def __init__(self, stream: httpx.SyncByteStream) -> None:
+        self._stream = stream
+        self._iter: Any = None
+        self._tail = b""
+        self._saw_done = False
+        self._exhausted = False
+        self._errored = False
+        self._closed = False
+
+    def __iter__(self):
+        self._iter = iter(self._stream)
+        try:
+            for chunk in self._iter:
+                if chunk and not self._saw_done:
+                    window = self._tail + bytes(chunk)
+                    if _SSE_DONE_MARKER in window:
+                        self._saw_done = True
+                        self._tail = b""
+                    else:
+                        self._tail = window[-_SSE_TAIL_WINDOW:]
+                yield chunk
+        except Exception:
+            self._errored = True
+            raise
+        self._exhausted = True
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if (self._iter is not None and not self._exhausted
+                    and not self._errored and self._saw_done):
+                drained = 0
+                empty_reads = 0
+                while drained < _SSE_DRAIN_BYTE_LIMIT:
+                    try:
+                        chunk = next(self._iter)
+                    except StopIteration:
+                        self._exhausted = True
+                        break
+                    except Exception:
+                        break
+                    if chunk:
+                        drained += len(chunk)
+                    else:
+                        empty_reads += 1
+                        if empty_reads > 16:
+                            break
+        finally:
+            try:
+                self._stream.close()
+            finally:
+                self._iter = None
+
+
+class _KeepAliveHttpxClient(DefaultHttpxClient):
+    """Preserve HTTP/1.1 keep-alive connections across OpenAI streaming SSE calls."""
+
+    def send(self, request: httpx.Request, *, stream: bool = False, **kwargs: Any) -> httpx.Response:
+        response = super().send(request, stream=stream, **kwargs)
+        if stream and isinstance(response.stream, httpx.SyncByteStream):
+            content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            content_encoding = response.headers.get("content-encoding", "").strip().lower()
+            if content_type == "text/event-stream" and content_encoding in ("", "identity"):
+                response.stream = _SSEKeepAliveStream(response.stream)
+        return response
+
+
+def _pool_limits_config() -> tuple[int, int, float]:
+    raw_max_conn = getattr(cfg, "LLM_MAX_CONNECTIONS", 32)
+    if isinstance(raw_max_conn, bool) or not isinstance(raw_max_conn, int) or raw_max_conn < 1:
+        max_connections = 32
+    else:
+        max_connections = raw_max_conn
+
+    raw_max_keepalive = getattr(cfg, "LLM_MAX_KEEPALIVE_CONNECTIONS", 16)
+    if (isinstance(raw_max_keepalive, bool) or not isinstance(raw_max_keepalive, int)
+            or raw_max_keepalive < 0 or raw_max_keepalive > max_connections):
+        max_keepalive_connections = min(16, max_connections)
+    else:
+        max_keepalive_connections = raw_max_keepalive
+
+    raw_expiry = getattr(cfg, "LLM_KEEPALIVE_EXPIRY_SECONDS", 60.0)
+    if (isinstance(raw_expiry, bool) or not isinstance(raw_expiry, (int, float))
+            or not math.isfinite(raw_expiry) or raw_expiry < 0.0):
+        keepalive_expiry = 60.0
+    else:
+        keepalive_expiry = float(raw_expiry)
+
+    return (max_connections, max_keepalive_connections, keepalive_expiry)
+
+
+def _is_official_deepseek_endpoint(base_url: Any) -> bool:
+    try:
+        url = urlsplit("" if base_url is None else str(base_url))
+        return (
+            url.scheme == "https"
+            and url.hostname == "api.deepseek.com"
+            and url.port in (None, 443)
+            and not url.username
+            and not url.password
+            and not url.query
+            and not url.fragment
+            and url.path.rstrip("/") in ("", "/v1", "/beta")
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def router_model() -> str:
+    """Return optional lightweight router model, falling back to DEEPSEEK_MODEL."""
+    return (getattr(cfg, "LLM_ROUTER_MODEL", "") or "").strip() or cfg.DEEPSEEK_MODEL
+
+
+def router_model_revision(model: str, stage: str) -> str | None:
+    """Resolve model revision without leaking primary MODEL_REVISION to an independent router model."""
+    if model == cfg.DEEPSEEK_MODEL:
+        return getattr(cfg, "MODEL_REVISION", None)
+    return model_profile(model, stage).get("revision")
+
+
+def stage_max_tokens(
+    stage: str,
+    *,
+    thinking_tokens: int = 1500,
+    compact_tokens: int = 256,
+    model: str | None = None,
+    base_url: str | None = None,
+) -> int:
+    """Choose a thinking-safe max_tokens budget for lightweight structured stages."""
+    resolved_model = (model if model is not None else getattr(cfg, "DEEPSEEK_MODEL", "")) or ""
+    resolved_model = str(resolved_model).strip() or str(getattr(cfg, "DEEPSEEK_MODEL", "") or "").strip()
+    lower_model = resolved_model.lower()
+    if _REASONING_MODEL_RE.search(lower_model):
+        return thinking_tokens
+    if lower_model in _DEEPSEEK_V4_MODELS:
+        resolved_base_url = getattr(cfg, "DEEPSEEK_BASE_URL", "") if base_url is None else base_url
+        mode = str(getattr(cfg, "DEEPSEEK_THINKING_MODE", "disabled") or "").strip().lower()
+        if mode == "disabled" and _is_official_deepseek_endpoint(resolved_base_url):
+            return compact_tokens
+        return thinking_tokens
+    return compact_tokens
+
+
+def get_model_client(legacy=None, *, factory=None):
     """Singleflight construction keyed by SDK factory and connection settings.
 
     Caller-injected clients remain authoritative. A formerly managed client is
     refreshed on config changes; all modules sharing the same settings reuse it.
     At most eight configurations per SDK factory are retained until shutdown.
     """
+    if factory is None:
+        factory = OpenAI
     with _CLIENT_LOCK:
         if legacy is not None and _MANAGED.get(id(legacy)) is not legacy:
             return legacy
         api_key, base_url = str(cfg.DEEPSEEK_API_KEY), str(cfg.DEEPSEEK_BASE_URL)
-        key = (factory, base_url, hashlib.sha256(api_key.encode()).digest())
+        is_openai = factory is OpenAI
+        pool = _pool_limits_config() if is_openai else None
+        key = (factory, base_url, hashlib.sha256(api_key.encode()).digest(), pool)
         if key not in _CLIENTS:
             if sum(existing[0] is factory for existing in _CLIENTS) >= 8:
                 raise RuntimeError("model client configuration capacity reached; restart after active requests finish")
-            client = factory(api_key=api_key, base_url=base_url, max_retries=0)
+            if is_openai:
+                max_connections, max_keepalive_connections, keepalive_expiry = pool
+                http_client = _KeepAliveHttpxClient(
+                    limits=httpx.Limits(
+                        max_connections=max_connections,
+                        max_keepalive_connections=max_keepalive_connections,
+                        keepalive_expiry=keepalive_expiry,
+                    )
+                )
+                try:
+                    client = factory(api_key=api_key, base_url=base_url, max_retries=0, http_client=http_client)
+                except BaseException:
+                    try:
+                        http_client.close()
+                    except Exception:
+                        pass
+                    raise
+            else:
+                client = factory(api_key=api_key, base_url=base_url, max_retries=0)
             _CLIENTS[key] = client
             try:
                 _MANAGED[id(client)] = client
@@ -122,6 +303,32 @@ def _usage(response):
     if total is None and prompt is not None and completion is not None:
         total = prompt + completion
     return {"input_tokens": prompt, "output_tokens": completion, "total_tokens": total}
+
+
+def _cache_hit_tokens(response) -> int | None:
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return None
+    direct = (
+        usage.get("prompt_cache_hit_tokens")
+        if isinstance(usage, Mapping)
+        else getattr(usage, "prompt_cache_hit_tokens", None)
+    )
+    if type(direct) is int and direct >= 0:
+        return direct
+    details = (
+        usage.get("prompt_tokens_details")
+        if isinstance(usage, Mapping)
+        else getattr(usage, "prompt_tokens_details", None)
+    )
+    if details is None:
+        return None
+    cached = (
+        details.get("cached_tokens")
+        if isinstance(details, Mapping)
+        else getattr(details, "cached_tokens", None)
+    )
+    return cached if type(cached) is int and cached >= 0 else None
 
 
 @dataclass
@@ -256,6 +463,7 @@ class _Call:
         self.started = time.monotonic()
         self.finished = False
         self.usage = {"input_tokens": None, "output_tokens": None, "total_tokens": None}
+        self._provider_cache_hit_tokens: int | None = None
         estimate = measure_context(kwargs.get("messages", []), kwargs.get("tools"),
                                    token_counter=getattr(run, "token_counter", None), model=kwargs.get("model"),
                                    model_revision=model_profile(kwargs.get("model"), stage)["revision"], stage=stage)
@@ -302,12 +510,23 @@ class _Call:
                 self.run.context_metrics.update(provider_input_tokens=actual,
                     input_estimate_error_tokens=(actual-self.input_estimate if actual is not None else None),
                     provider_usage_available=actual is not None)
+        cache_hits = _cache_hit_tokens(response)
+        if cache_hits is not None:
+            self._provider_cache_hit_tokens = cache_hits
 
     def finish(self, status):
         with self.meter.lock:
             if self.finished:
                 return
             self.finished = True
+            if self.run is not None and self._provider_cache_hit_tokens is not None:
+                prev_total = self.run.context_metrics.get("provider_cache_hit_tokens_total", 0)
+                if type(prev_total) is not int or prev_total < 0:
+                    prev_total = 0
+                self.run.context_metrics["provider_cache_hit_tokens"] = self._provider_cache_hit_tokens
+                self.run.context_metrics["provider_cache_hit_tokens_total"] = (
+                    prev_total + self._provider_cache_hit_tokens
+                )
             actual_cost = self._cost(self.usage["input_tokens"], self.usage["output_tokens"])
             actual_tokens = self.usage["total_tokens"]
             self.meter.reserved_tokens -= self.tokens
@@ -380,19 +599,11 @@ def _apply_deepseek_thinking(client, kwargs):
     if extra is not None and not isinstance(extra, Mapping):
         return  # Preserve SDK-specific sentinels and its argument validation.
     model = extra.get('model', kwargs.get('model')) if extra is not None else kwargs.get('model')
-    if model not in {'deepseek-flash', 'deepseek-v4-flash', 'deepseek-v4-pro'}:
+    if model not in _DEEPSEEK_V4_MODELS:
         return
-    try:
-        # Injected clients may point elsewhere even when application config is
-        # DeepSeek. Never infer their destination from global settings.
-        url = urlsplit(str(getattr(client, 'base_url', '')))
-        official = (url.scheme == 'https' and url.hostname == 'api.deepseek.com'
-                    and url.port in (None, 443) and not url.username and not url.password
-                    and not url.query and not url.fragment
-                    and url.path.rstrip('/') in ('', '/v1', '/beta'))
-    except (TypeError, ValueError):
-        return
-    if not official:
+    # Injected clients may point elsewhere even when application config is
+    # DeepSeek. Never infer their destination from global settings.
+    if not _is_official_deepseek_endpoint(getattr(client, 'base_url', '')):
         return
     body = copy.deepcopy(dict(extra)) if extra is not None else {}
     if 'thinking' not in body:
