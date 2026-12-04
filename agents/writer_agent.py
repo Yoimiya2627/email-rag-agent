@@ -5,18 +5,23 @@ WriterAgent: finds the most relevant original email and drafts a reply.
 reply for a *specific, already-known* email — multi-step tasks pass an
 email_id from search results straight into the draft step.
 """
+from __future__ import annotations
+
+import copy
 import logging
 import json
+from typing import Iterator
 
 from openai import OpenAI, APITimeoutError
 
 from models.schemas import AgentRequest, AgentResponse, SearchResult
 from core.pipeline import retrieve
 from core.embedder import get_indexed_email
+from core.generator import AgentStreamHandle, iter_stream_completion
 from agents.runtime import remaining_timeout, RunCancelled, ContextBudgetExceeded
 from core.memory import build_model_messages
 from core.evidence import evidence_reference, source_coverage
-from core.model_outcomes import display_text, outcome_metadata, text_from_choice
+from core.model_outcomes import ModelText, display_text, outcome_metadata, text_from_choice
 import config.settings as cfg
 
 from core.model_clients import get_model_client, create_completion, ModelBudgetExceeded
@@ -24,6 +29,9 @@ from core.model_clients import get_model_client, create_completion, ModelBudgetE
 logger = logging.getLogger(__name__)
 
 _client = None
+
+_NO_EMAIL_FALLBACK = "未找到原始邮件，无法生成回复草稿。请先索引邮件数据。"
+_UNAVAILABLE_EMAIL_FALLBACK = "目标邮件已不可用，请重新检索后起草。"
 
 
 def _get_client() -> OpenAI:
@@ -55,11 +63,7 @@ def _draft_coverage(email: dict) -> dict:
     return source_coverage(metadata)
 
 
-def draft_reply_for_email(email: dict, instruction: str = "", *, history=None) -> str:
-    """Draft a reply for an explicit original email.
-
-    `email` keys used: sender / date / subject / body (or content).
-    """
+def _build_reply_prompt(email: dict, instruction: str = "", *, history=None):
     body = email.get("body") or email.get("content", "")
     context = (
         f"原始邮件\n"
@@ -70,9 +74,30 @@ def draft_reply_for_email(email: dict, instruction: str = "", *, history=None) -
         f"{body}"
     )
     ask = (instruction or "") or "请根据原始邮件内容起草一封得体的回复。"
-    messages = build_model_messages(_SYSTEM, f"{context}\n\n用户要求：{ask}", history, stage="write_reply", model=cfg.DEEPSEEK_MODEL, model_revision=getattr(cfg, "MODEL_REVISION", None), max_output_tokens=1000, original_request=ask)
-    references = [evidence_reference(chunk) for chunk in email.get("chunks", [])
-                  if chunk.get("content") and chunk["content"] in body]
+    messages = build_model_messages(
+        _SYSTEM,
+        f"{context}\n\n用户要求：{ask}",
+        history,
+        stage="write_reply",
+        model=cfg.DEEPSEEK_MODEL,
+        model_revision=getattr(cfg, "MODEL_REVISION", None),
+        max_output_tokens=1000,
+        original_request=ask,
+    )
+    references = [
+        evidence_reference(chunk)
+        for chunk in email.get("chunks", [])
+        if chunk.get("content") and chunk["content"] in body
+    ]
+    return messages, references
+
+
+def draft_reply_for_email(email: dict, instruction: str = "", *, history=None) -> str:
+    """Draft a reply for an explicit original email.
+
+    `email` keys used: sender / date / subject / body (or content).
+    """
+    messages, references = _build_reply_prompt(email, instruction, history=history)
     resp = create_completion(_get_client(), stage="write_reply", evidence_refs=references,
         model=cfg.DEEPSEEK_MODEL,
         messages=messages,
@@ -84,23 +109,151 @@ def draft_reply_for_email(email: dict, instruction: str = "", *, history=None) -
     return text_from_choice(resp.choices[0] if resp.choices else None)
 
 
+_REAL_DRAFT_REPLY = draft_reply_for_email
+
+
+def _retrieve_for_writer(
+    query: str,
+    *,
+    filters=None,
+    history=None,
+    rewritten_query: str | None = None,
+    reference_time=None,
+):
+    retrieve_kwargs = {
+        "filters": filters,
+        "top_n": 3,
+        "fetch_k": cfg.TOP_K * 4,
+        "history": history,
+    }
+    if rewritten_query is not None:
+        retrieve_kwargs["rewritten_query"] = rewritten_query
+    if reference_time is not None:
+        retrieve_kwargs["reference_time"] = reference_time
+    return retrieve(query, **retrieve_kwargs)
+
+
+def _deterministic_handle(message: str) -> AgentStreamHandle:
+    def _fallback_tokens() -> Iterator[str]:
+        yield message
+
+    def _finish_fallback(answer: str) -> AgentResponse:
+        text = answer if isinstance(answer, str) and answer.strip() else message
+        return AgentResponse(answer=text, sources=[])
+
+    return AgentStreamHandle(
+        tokens=_fallback_tokens(),
+        sources=[],
+        base_metadata={},
+        _finish=_finish_fallback,
+    )
+
+
 class WriterAgent:
-    def run(self, request: AgentRequest, memory=None, *, instruction=None, filters=None) -> AgentResponse:
+    def run(
+        self,
+        request: AgentRequest,
+        memory=None,
+        *,
+        instruction=None,
+        filters=None,
+        rewritten_query: str | None = None,
+        reference_time=None,
+    ) -> AgentResponse:
         history = memory.to_messages() if memory else None
-        reranked = retrieve(request.query, filters=filters, top_n=3,
-                            fetch_k=cfg.TOP_K * 4, history=history)
+        reranked = _retrieve_for_writer(
+            request.query,
+            filters=filters,
+            history=history,
+            rewritten_query=rewritten_query,
+            reference_time=reference_time,
+        )
 
         if not reranked:
-            return AgentResponse(
-                answer="未找到原始邮件，无法生成回复草稿。请先索引邮件数据。",
-                sources=[],
-            )
+            return AgentResponse(answer=_NO_EMAIL_FALLBACK, sources=[])
 
         email = get_indexed_email(reranked[0].email_id)
         if email.get("error"):
-            return AgentResponse(answer="目标邮件已不可用，请重新检索后起草。", sources=[])
+            return AgentResponse(answer=_UNAVAILABLE_EMAIL_FALLBACK, sources=[])
         answer = draft_reply_for_email(email, request.query if instruction is None else instruction,
                                        **({"history": history} if history else {}))
         sources = [SearchResult(**chunk) for chunk in email["chunks"]]
         return AgentResponse(answer=display_text(answer), sources=sources,
                              metadata={**outcome_metadata(answer), "coverage": _draft_coverage(email)})
+
+    def stream_run(
+        self,
+        request: AgentRequest | str,
+        memory=None,
+        *,
+        instruction=None,
+        filters=None,
+        rewritten_query: str | None = None,
+        reference_time=None,
+    ) -> AgentStreamHandle:
+        query = request if isinstance(request, str) else request.query
+        history = memory.to_messages() if memory else None
+        reranked = _retrieve_for_writer(
+            query,
+            filters=filters,
+            history=history,
+            rewritten_query=rewritten_query,
+            reference_time=reference_time,
+        )
+
+        if not reranked:
+            return _deterministic_handle(_NO_EMAIL_FALLBACK)
+
+        email = get_indexed_email(reranked[0].email_id)
+        if email.get("error"):
+            return _deterministic_handle(_UNAVAILABLE_EMAIL_FALLBACK)
+
+        effective_instruction = query if instruction is None else instruction
+        coverage = _draft_coverage(email)
+        sources = [SearchResult(**chunk) for chunk in email["chunks"]]
+        base_metadata = {"coverage": copy.deepcopy(coverage)}
+        messages, references = _build_reply_prompt(
+            email,
+            effective_instruction,
+            history=history if history else None,
+        )
+        stream_state = {"completed": False}
+
+        def _tokens() -> Iterator[str]:
+            stream = create_completion(
+                _get_client(),
+                stage="write_reply",
+                evidence_refs=references,
+                model=cfg.DEEPSEEK_MODEL,
+                messages=messages,
+                temperature=0.5,
+                max_tokens=1000,
+                stream=True,
+                timeout=remaining_timeout(cfg.LLM_TIMEOUT),
+            )
+            yield from iter_stream_completion(stream)
+            stream_state["completed"] = True
+
+        def _finish(answer: str) -> AgentResponse:
+            outcome_input = (
+                ModelText(answer, finish_reason="stop")
+                if stream_state["completed"] and isinstance(answer, str) and not isinstance(answer, ModelText) and answer.strip()
+                else answer
+            )
+            return AgentResponse(
+                answer=display_text(outcome_input),
+                sources=sources,
+                metadata={**outcome_metadata(outcome_input), "coverage": copy.deepcopy(coverage)},
+            )
+
+        return AgentStreamHandle(
+            tokens=_tokens(),
+            sources=sources,
+            base_metadata=base_metadata,
+            _finish=_finish,
+        )
+
+
+WriterAgent._REAL_RUN = staticmethod(WriterAgent.run)
+WriterAgent._REAL_DRAFT_REPLY = staticmethod(draft_reply_for_email)
+_REAL_RUN = WriterAgent.run
