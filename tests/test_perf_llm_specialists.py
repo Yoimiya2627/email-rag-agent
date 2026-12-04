@@ -13,9 +13,8 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
-from openai import APIStatusError, APITimeoutError
+from openai import APITimeoutError
 
-import config.settings as cfg
 from agents import analyzer_agent, summarizer_agent, writer_agent
 from agents.runtime import (
     ContextBudgetExceeded,
@@ -134,14 +133,6 @@ def _sample_stats():
             "omitted_active_dates": 3,
         },
     }
-
-
-def _sdk_404():
-    return APIStatusError(
-        "PRIVATE_SECRET_CANARY",
-        response=httpx.Response(404, request=httpx.Request("POST", "https://offline.invalid/v1")),
-        body={"secret": "PRIVATE_SECRET_CANARY"},
-    )
 
 
 # ── 1. core/generator.py: iter_stream_completion & compact divider ───────────
@@ -361,9 +352,12 @@ def test_analyzer_run_uses_compact_prompt_concise_rules_and_preserves_original_m
     system_prompt = sent[0]["content"]
     user_prompt = sent[-1]["content"]
 
-    # Concise decode guidance + all original honesty/coverage/truthfulness rules preserved.
-    assert "结论先行" in system_prompt
+    # Scope-caveat-first ordering + concise decode guidance + all original honesty rules preserved.
+    assert "先在开头说明" in system_prompt
+    assert "切勿先断言指定期间" in system_prompt
     assert "逐日明细" in system_prompt
+    assert "避免逐日列表铺陈" in system_prompt
+    assert system_prompt.index("先在开头说明") < system_prompt.index("逐日明细")
     assert "coverage" in system_prompt
     assert "未读附件" in system_prompt
     assert "解码疑点" in system_prompt

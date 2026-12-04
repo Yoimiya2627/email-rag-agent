@@ -11,27 +11,27 @@ from __future__ import annotations
 import copy
 import json
 import logging
-from collections import Counter
 from typing import Any, Dict, Iterator
 
-from openai import OpenAI, APITimeoutError
+from openai import OpenAI
 
 from models.schemas import AgentRequest, AgentResponse
 from core.embedder import get_all_metadata as get_all_chunks
 from core.generator import AgentStreamHandle, iter_stream_completion
-from agents.runtime import remaining_timeout, RunCancelled, ContextBudgetExceeded
+from agents.runtime import remaining_timeout
 from core.memory import build_model_messages
 from core.model_outcomes import ModelText, display_text, outcome_metadata, text_from_choice
 import config.settings as cfg
 
-from core.model_clients import get_model_client, create_completion, ModelBudgetExceeded
+from core.model_clients import get_model_client, create_completion
 
 logger = logging.getLogger(__name__)
 
 _SYSTEM = (
     "你是邮件数据分析专家。根据统计数据，用清晰、简洁的语言回答用户的分析问题。"
-    "结论先行；除非用户明确要求逐日明细，否则仅汇总关键日期区间、峰值与总量，避免逐日列表铺陈。"
     "只按 coverage 中的明确范围解释；未解析用户自然语言范围，不能把全索引统计冒充指定期间或指定集合。"
+    "若用户指定了时间范围或特定集合但统计数据未按该条件单独筛选，必须先在开头说明当前仅为全索引统计范围，再给出全索引发件人排行与总量，切勿先断言指定期间的结论。"
+    "在明确范围的前提下保持简明扼要：除非用户明确要求逐日明细，否则仅汇总关键日期区间、峰值与总量，避免逐日列表铺陈。"
     "存在未读附件、解码疑点或同步不完整时明确说明，日期较新也不自动代表结论仍有效。"
 )
 
