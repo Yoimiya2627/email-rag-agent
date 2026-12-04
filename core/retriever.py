@@ -7,7 +7,10 @@ import logging
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from typing import List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from rank_bm25 import BM25Okapi
 
 from models.schemas import SearchResult
 from core.embedder import (
@@ -16,6 +19,7 @@ from core.embedder import (
     get_collection_count,
     get_corpus_revision,
     get_filtered_chunks,
+    get_recent_chunks,
     search_sidecar_fts,
     invalidate_sidecar_caches,
 )
@@ -271,4 +275,31 @@ def hybrid_search(query: str, top_k: int = None, *, filters: FilterSpec | None =
             metadata=rrf_map[k].metadata,
         )
         for k in sorted_keys
+    ]
+
+
+def recent_search(
+    limit_emails: int = None,
+    *,
+    chunks_per_email: int = 1,
+    filters: FilterSpec | None = None,
+    tz=None,
+) -> List[SearchResult]:
+    """Chronological DESC retrieval over the active generation sidecar / index."""
+    limit_emails = cfg.RERANK_TOP_N if limit_emails is None else limit_emails
+    raw = get_recent_chunks(
+        limit_emails=limit_emails,
+        chunks_per_email=chunks_per_email,
+        filters=filters if (filters and filters.active) else None,
+        tz=tz,
+    )
+    return [
+        SearchResult(
+            chunk_id=item["chunk_id"],
+            email_id=item["email_id"],
+            content=item["content"],
+            score=item["score"],
+            metadata=item["metadata"],
+        )
+        for item in raw
     ]

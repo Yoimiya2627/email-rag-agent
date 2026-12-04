@@ -3,7 +3,7 @@ import sys
 import json
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Callable, Dict, Generator, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from openai import OpenAI, APITimeoutError
 
@@ -85,9 +85,19 @@ def build_context(results: List[SearchResult], *, return_references=False):
         if ref is not None:
             references.append(ref)
         m = r.metadata
+        sender_display = m.get('sender', '?')
+        sender_name = m.get('sender_name', '')
+        if (
+            isinstance(sender_name, str)
+            and sender_name.strip()
+            and isinstance(sender_display, str)
+            and "<" not in sender_display
+            and sender_name.strip().lower() != sender_display.strip().lower()
+        ):
+            sender_display = f"{sender_name.strip()} <{sender_display}>"
         header = (
             f"【邮件{i + 1}】[{r.email_id}#{r.chunk_id}] "
-            f"发件人: {m.get('sender', '?')} | "
+            f"发件人: {sender_display} | "
             f"发件日期: {format_email_date(m.get('date', '?'))} | "
             f"主题: {m.get('subject', '?')}"
         )
