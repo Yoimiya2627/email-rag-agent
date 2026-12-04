@@ -1,8 +1,62 @@
 """Pure retrieval scope shared by vector, lexical and defensive post-filtering."""
-import json
-import re
+from __future__ import annotations
+
+from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import json
+import re
+from typing import Any
+
+
+LABEL_REQUEST_RE = re.compile(
+    r"标签|标记|标为|标有|分类|类别|星标|标星|\b(?:labels?|labelled|labeled|tags?|tagged|categories|category|categorized|categorised)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_user_label_request(query: str, history: Any = None) -> bool:
+    if isinstance(query, str) and LABEL_REQUEST_RE.search(query):
+        return True
+    if not history:
+        return False
+    for msg in history:
+        if isinstance(msg, Mapping) and msg.get("role") == "user":
+            content = msg.get("content")
+            if isinstance(content, str) and LABEL_REQUEST_RE.search(content):
+                return True
+    return False
+
+
+def sanitize_extracted_filters(
+    parsed: Any,
+    query: str,
+    *,
+    now: datetime | None = None,
+    history: Any = None,
+    diagnostics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate and sanitize LLM-extracted retrieval filters with fail-closed semantics."""
+    # Python's JSON decoder accepts NaN/Infinity (including exponent overflow).
+    # Reject non-finite or non-JSON values before preserving model output in diagnostics.
+    try:
+        json.dumps(parsed, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("filters 包含非有限或无效 JSON 值") from exc
+    if diagnostics is not None:
+        diagnostics["parsed_filters"] = deepcopy(parsed)
+    clock = datetime.now(timezone.utc) if now is None else now
+    FilterSpec.from_mapping(parsed, now=clock)
+    filters: dict[str, Any] = deepcopy(parsed)
+    # Model-inferred topics/source descriptions must not narrow the corpus
+    # to nonexistent labels. Keep original wording on single-turn queries, while
+    # preserving resolved multi-turn search queries when history is present.
+    if filters.get("labels") and not _has_user_label_request(query, history):
+        filters["labels"] = []
+        if not history:
+            filters["query"] = query
+    return filters
 
 
 class FilterCoverageError(ValueError):

@@ -1,5 +1,6 @@
 import os
 import json
+import math
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -84,6 +85,43 @@ ENABLE_BM25 = os.getenv("ENABLE_BM25", "true").lower() == "true"
 ENABLE_RRF = os.getenv("ENABLE_RRF", "true").lower() == "true"
 ENABLE_RERANKER = os.getenv("ENABLE_RERANKER", "false").lower() == "true"
 ENABLE_QUERY_REWRITE = os.getenv("ENABLE_QUERY_REWRITE", "false").lower() == "true"
+ENABLE_UNIFIED_QUERY_PLANNER = os.getenv("ENABLE_UNIFIED_QUERY_PLANNER", "true").strip().lower() == "true"
+ENABLE_FUSED_REWRITE_FILTER = os.getenv("ENABLE_FUSED_REWRITE_FILTER", "true").strip().lower() == "true"
+
+# Cloud LLM routing & HTTP keep-alive transport pool
+LLM_ROUTER_MODEL = os.getenv("LLM_ROUTER_MODEL", "").strip()
+
+
+def _parse_nonneg_finite_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value >= 0.0 else default
+
+
+def _parse_bounded_int(name: str, default: int, *, minimum: int, maximum: int | None = None) -> int:
+    fallback = min(default, maximum) if maximum is not None else default
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return fallback
+    try:
+        value = int(raw)
+    except ValueError:
+        return fallback
+    if value < minimum or (maximum is not None and value > maximum):
+        return fallback
+    return value
+
+
+LLM_KEEPALIVE_EXPIRY_SECONDS = _parse_nonneg_finite_float("LLM_KEEPALIVE_EXPIRY_SECONDS", 60.0)
+LLM_MAX_CONNECTIONS = _parse_bounded_int("LLM_MAX_CONNECTIONS", 32, minimum=1)
+LLM_MAX_KEEPALIVE_CONNECTIONS = _parse_bounded_int(
+    "LLM_MAX_KEEPALIVE_CONNECTIONS", 16, minimum=0, maximum=LLM_MAX_CONNECTIONS
+)
 
 # Timeout and degradation
 LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "60"))

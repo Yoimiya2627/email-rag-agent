@@ -110,6 +110,8 @@ def _run_metadata(reference_time: datetime, gold_path: str | Path) -> dict:
                 "GPU_VRAM_HEADROOM_MB", "GPU_BULK_EMBED_THRESHOLD", "GPU_EMBEDDING_BATCH_SIZE",
                 "TOP_K", "RERANK_TOP_N", "RERANK_INPUT_CHAR_LIMIT",
                 "RETRIEVAL_TIMEZONE", "RETRIEVAL_TIMEZONE_OFFSET_HOURS",
+                "ENABLE_UNIFIED_QUERY_PLANNER", "ENABLE_FUSED_REWRITE_FILTER", "LLM_ROUTER_MODEL",
+                "LLM_KEEPALIVE_EXPIRY_SECONDS", "LLM_MAX_CONNECTIONS", "LLM_MAX_KEEPALIVE_CONNECTIONS",
             )
         }
     except Exception as exc:
