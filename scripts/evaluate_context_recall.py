@@ -103,8 +103,11 @@ def _run_metadata(reference_time: datetime, gold_path: str | Path) -> dict:
         metadata["settings"] = {
             name: getattr(cfg, name, None)
             for name in (
-                "DEEPSEEK_MODEL", "MODEL_REVISION", "EMBEDDING_MODEL", "EMBEDDING_MODEL_REVISION",
-                "CROSS_ENCODER_MODEL", "CROSS_ENCODER_DEVICE", "CROSS_ENCODER_MAX_LENGTH",
+                "DEEPSEEK_MODEL", "MODEL_REVISION",
+                "EMBEDDING_MODEL", "EMBEDDING_MODEL_REVISION", "EMBEDDING_DEVICE", "EMBEDDING_DTYPE",
+                "CROSS_ENCODER_MODEL", "CROSS_ENCODER_DEVICE", "CROSS_ENCODER_DTYPE",
+                "CROSS_ENCODER_BATCH_SIZE", "CROSS_ENCODER_MAX_LENGTH",
+                "GPU_VRAM_HEADROOM_MB", "GPU_BULK_EMBED_THRESHOLD", "GPU_EMBEDDING_BATCH_SIZE",
                 "TOP_K", "RERANK_TOP_N", "RERANK_INPUT_CHAR_LIMIT",
                 "RETRIEVAL_TIMEZONE", "RETRIEVAL_TIMEZONE_OFFSET_HOURS",
             )

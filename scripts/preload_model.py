@@ -14,17 +14,37 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger(__name__)
 
 
+def _resolve_preload_device(configured_device):
+    try:
+        from core.gpu_runtime import resolve_preload_device
+    except ImportError:
+        resolve_preload_device = None
+    if callable(resolve_preload_device):
+        return resolve_preload_device(configured_device)
+    if not isinstance(configured_device, str):
+        return "cpu"
+    normalized = configured_device.strip().lower()
+    if normalized in ("", "cpu", "auto"):
+        return "cpu"
+    return configured_device.strip()
+
+
 def main():
+    configured_device = getattr(cfg, "EMBEDDING_DEVICE", "cpu")
+    device = _resolve_preload_device(configured_device)
     logger.info(
-        f"Preloading embedding model {cfg.EMBEDDING_MODEL} (device={cfg.EMBEDDING_DEVICE}) ..."
+        "Preloading embedding model %s (configured_device=%s, preload_device=%s) ...",
+        cfg.EMBEDDING_MODEL,
+        configured_device,
+        device,
     )
     logger.info("Explicit model preparation may download weights; size depends on the selected model.")
 
     from sentence_transformers import SentenceTransformer
 
     revision = getattr(cfg, 'EMBEDDING_MODEL_REVISION', None)
-    options = {'revision':revision} if revision else {}
-    model = SentenceTransformer(cfg.EMBEDDING_MODEL, device=cfg.EMBEDDING_DEVICE, **options)
+    options = {'revision': revision} if revision else {}
+    model = SentenceTransformer(cfg.EMBEDDING_MODEL, device=device, **options)
     # Force a tiny encode so any lazy initialization (tokenizer, weights) finishes now.
     _ = model.encode(["hello"], show_progress_bar=False)
     logger.info("Embedding model ready.")
