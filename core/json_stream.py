@@ -15,7 +15,10 @@ except ImportError:  # pragma: no cover - stdlib fallback when orjson is absent
 
 _IN_STR_RE = re.compile(rb'[\\"]')
 _OUT_STR_RE = re.compile(rb'["{}\[\]]')
-_FAST_STRUCT_RE = re.compile(rb'(?:[^"{}\[\]]++|"(?>[^"\\]++|\\.)*")*+([{}\[\]"])', re.DOTALL)
+try:
+    _FAST_STRUCT_RE = re.compile(rb'(?:[^"{}\[\]]++|"(?>[^"\\]++|\\.)*")*+([{}\[\]"])', re.DOTALL)
+except re.error:  # pragma: no cover - Python 3.10 lacks atomic/possessive quantifiers
+    _FAST_STRUCT_RE = None
 _WS_SKIP_RE = re.compile(rb'[ \t\r\n]*')
 _READ_CHUNK_BYTES = 65536
 
@@ -144,6 +147,7 @@ def iter_email_records(path):
     max_input = int(getattr(cfg, "MAX_INDEX_INPUT_BYTES", 2000000000))
     max_record = int(getattr(cfg, "MAX_EMAIL_RECORD_BYTES", 16000000))
     max_depth = int(getattr(cfg, "MAX_EMAIL_JSON_DEPTH", 64))
+    fast_struct_re = _FAST_STRUCT_RE
 
     total = 0
     started = False
@@ -241,12 +245,20 @@ def iter_email_records(path):
                         else:  # '"'
                             in_string = False
                     else:
-                        match = _FAST_STRUCT_RE.match(buf, pos)
-                        if match is None:
-                            pos = length
-                            break
-                        byte = buf[match.start(1)]
-                        pos = match.end(1)
+                        if fast_struct_re is not None:
+                            match = fast_struct_re.match(buf, pos)
+                            if match is None:
+                                pos = length
+                                break
+                            byte = buf[match.start(1)]
+                            pos = match.end(1)
+                        else:
+                            match = _OUT_STR_RE.search(buf, pos)
+                            if match is None:
+                                pos = length
+                                break
+                            byte = buf[match.start()]
+                            pos = match.end()
                         if byte == 34:  # '"' (unclosed string spanning chunk boundary)
                             in_string = True
                         elif byte == 123 or byte == 91:  # '{' or '['

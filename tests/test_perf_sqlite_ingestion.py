@@ -562,3 +562,38 @@ def test_concurrent_fresh_wal_initialization_never_deadlocks():
             assert len(set(ids)) == 1
             gc.collect()
 
+
+def test_json_stream_py310_fallback_path_parity_and_limits(tmp_path, monkeypatch):
+    records = [
+        _make_email_record(0, body='py310-boundary \\"中文\\" ' * 5000 + 'trailing\\'),
+        _make_email_record(1, body='nested braces {} [] and escaped \\\\\\" quote'),
+        _make_email_record(2, body='simple record'),
+    ]
+    data_path = tmp_path / "emails_py310.json"
+    data_path.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+
+    fast_out = list(json_stream.iter_email_records(data_path))
+    monkeypatch.setattr(json_stream, "_FAST_STRUCT_RE", None)
+    fallback_out = list(json_stream.iter_email_records(data_path))
+    assert fallback_out == fast_out
+    assert fallback_out[0]["body"] == records[0]["body"]
+    assert fallback_out[1]["body"] == records[1]["body"]
+
+    monkeypatch.setattr(cfg, "MAX_EMAIL_RECORD_BYTES", 120, raising=False)
+    with pytest.raises(ValueError, match="MAX_EMAIL_RECORD_BYTES") as exc:
+        list(json_stream.iter_email_records(data_path))
+    assert "py310-boundary" not in str(exc.value)
+    monkeypatch.setattr(cfg, "MAX_EMAIL_RECORD_BYTES", 16_000_000, raising=False)
+
+    deep_path = tmp_path / "deep_py310.json"
+    deep_path.write_text('[{"a":' + "[" * 70 + "1" + "]" * 70 + "}]", encoding="utf-8")
+    with pytest.raises(ValueError, match="MAX_EMAIL_JSON_DEPTH"):
+        list(json_stream.iter_email_records(deep_path))
+
+    for bad in ('[{},]', '[{}] trailing', '[{"body":"broken}', '[1]'):
+        bad_path = tmp_path / "bad.json"
+        bad_path.write_text(bad, encoding="utf-8")
+        with pytest.raises(ValueError):
+            list(json_stream.iter_email_records(bad_path))
+
+
