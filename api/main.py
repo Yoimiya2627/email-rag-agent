@@ -22,7 +22,15 @@ from core.cleaner import clean_email
 from core.chunker import chunk_email
 from core.embedder import index_chunks, clear_collection, get_collection_stats, verify_collection_readiness
 from core.storage_paths import validate_chroma_path
-from agents.coordinator import route
+from agents.coordinator import (
+    route,
+    classify_intent,
+    plan_query,
+    _REAL_CLASSIFY_INTENT,
+    _REAL_PLAN_QUERY,
+    _RETRIEVAL_INTENTS,
+)
+_REAL_ROUTE = route
 from agents.general_agent import direct_general_response
 from agents.approvals import ApprovalStore
 from agents.mail_providers import MailProviderError, create_mail_provider_from_settings
@@ -536,16 +544,156 @@ def _direct_chat_reply(request, owner, *, classified_out: dict | None = None):
     return direct_mailbox_status_response(request, owner, classified_out=classified_out)
 
 
-def _invoke_route(req, memory, cached_intent=None):
-    if cached_intent is not None:
-        import inspect
-        try:
-            params = inspect.signature(route).parameters
-            if 'intent' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                return route(req, memory=memory, intent=cached_intent)
-        except (TypeError, ValueError):
-            pass
-    return route(req, memory=memory)
+def _coerce_intent(value):
+    from models.schemas import IntentType
+    if isinstance(value, IntentType):
+        return value
+    if isinstance(value, str):
+        return IntentType(value)
+    return value
+
+
+def _accepts_kwarg(fn, name: str) -> bool:
+    import inspect
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _active_route():
+    import agents.coordinator as coordinator_mod
+    if route is not _REAL_ROUTE:
+        return route
+    return coordinator_mod.route
+
+
+def _active_classify_intent():
+    import agents.coordinator as coordinator_mod
+    if classify_intent is not _REAL_CLASSIFY_INTENT:
+        return classify_intent
+    return coordinator_mod.classify_intent
+
+
+def _active_plan_query():
+    import agents.coordinator as coordinator_mod
+    if plan_query is not _REAL_PLAN_QUERY:
+        return plan_query
+    return coordinator_mod.plan_query
+
+
+def _call_classify_intent(fn, query, history):
+    raw = fn(query, history=history) if _accepts_kwarg(fn, 'history') else fn(query)
+    return _coerce_intent(raw)
+
+
+def _call_plan_query(fn, query, history, *, allow_filters: bool = True):
+    kwargs = {}
+    if _accepts_kwarg(fn, 'history'):
+        kwargs['history'] = history
+    if not allow_filters and _accepts_kwarg(fn, 'allow_filters'):
+        kwargs['allow_filters'] = False
+    return fn(query, **kwargs)
+
+
+def _resolve_cached_classification(classified, history, task_context):
+    """Apply context-consistency guard to pre-context classification from _direct_chat_reply().
+
+    Reuse full pre-context QueryPlan ONLY when neither conversation ``history``
+    nor ``task_context`` carries session material (``text`` or
+    ``required_omissions``). Otherwise keep only ``intent`` so downstream
+    retrieval extracts filters with the full session context.
+    """
+    if not isinstance(classified, dict):
+        return None, None
+    plan = classified.get('plan')
+    intent = classified.get('intent')
+    if plan is not None:
+        if intent is None:
+            intent = getattr(plan, 'intent', None)
+        has_context = bool(
+            history
+            or (
+                isinstance(task_context, dict)
+                and (task_context.get('text') or task_context.get('required_omissions'))
+            )
+        )
+        if has_context:
+            return intent, None
+        return intent, plan
+    return intent, None
+
+
+def _can_forward_plan_filters(pipeline_mod) -> bool:
+    return (
+        pipeline_mod.extract_filters is pipeline_mod._REAL_EXTRACT_FILTERS
+        and pipeline_mod.rewrite_query is pipeline_mod._REAL_REWRITE_QUERY
+    )
+
+
+def _specialist_plan_kwargs(plan, pipeline_mod, underlying_retrieve) -> dict:
+    if plan is None or not _can_forward_plan_filters(pipeline_mod):
+        return {}
+    kwargs = {}
+    if plan.filters is not None:
+        kwargs['filters'] = plan.filters
+    if plan.rewritten_query is not None and _accepts_kwarg(underlying_retrieve, 'rewritten_query'):
+        kwargs['rewritten_query'] = plan.rewritten_query
+    if plan.reference_time is not None and _accepts_kwarg(underlying_retrieve, 'reference_time'):
+        kwargs['reference_time'] = plan.reference_time
+    return kwargs
+
+
+def _start_specialist_stream(intent, request, memory, plan, pipeline_mod):
+    """Return an AgentStreamHandle for ANALYZE/SUMMARIZE/WRITE_REPLY when unpatched, else None."""
+    from models.schemas import IntentType
+    if _active_route() is not _REAL_ROUTE:
+        return None
+    if intent == IntentType.ANALYZE:
+        import agents.analyzer_agent as analyzer_mod
+        if getattr(analyzer_mod.AnalyzerAgent, 'run', None) is not analyzer_mod._REAL_RUN:
+            return None
+        return analyzer_mod.AnalyzerAgent().stream_run(request, memory=memory)
+    if intent == IntentType.SUMMARIZE:
+        import agents.summarizer_agent as summarizer_mod
+        if getattr(summarizer_mod.SummarizerAgent, 'run', None) is not summarizer_mod._REAL_RUN:
+            return None
+        kwargs = _specialist_plan_kwargs(plan, pipeline_mod, summarizer_mod.retrieve)
+        return summarizer_mod.SummarizerAgent().stream_run(request, memory=memory, **kwargs)
+    if intent == IntentType.WRITE_REPLY:
+        import agents.writer_agent as writer_mod
+        if (
+            getattr(writer_mod.WriterAgent, 'run', None) is not writer_mod._REAL_RUN
+            or writer_mod.draft_reply_for_email is not writer_mod._REAL_DRAFT_REPLY
+        ):
+            return None
+        kwargs = _specialist_plan_kwargs(plan, pipeline_mod, writer_mod.retrieve)
+        return writer_mod.WriterAgent().stream_run(request, memory=memory, **kwargs)
+    return None
+
+
+def _close_stream_iterator(stream_iter) -> None:
+    close = getattr(stream_iter, 'close', None)
+    if not close:
+        return
+    active_error = sys.exc_info()[0] is not None
+    try:
+        close()
+    except Exception as exc:
+        if not active_error:
+            raise
+        logger.warning('Stream iterator cleanup failed error_type=%s', type(exc).__name__)
+
+
+def _invoke_route(req, memory, cached_intent=None, cached_plan=None):
+    target = _active_route()
+    kwargs = {}
+    if cached_intent is not None and _accepts_kwarg(target, 'intent'):
+        kwargs['intent'] = cached_intent
+    if cached_plan is not None and _accepts_kwarg(target, 'plan'):
+        kwargs['plan'] = cached_plan
+    return target(req, memory=memory, **kwargs)
 
 
 def _chat_turn(request, identity, runner, *, context=None, admitted=False, classified_out=None):
@@ -594,10 +742,22 @@ def _chat_turn(request, identity, runner, *, context=None, admitted=False, class
 @app.post('/chat', response_model=AgentResponse)
 def chat(request: AgentRequest, identity: Identity = Depends(require_identity)):
     classified = {}
+
+    def _run_chat(req, memory):
+        import core.pipeline as pipeline_mod
+        from agents.runtime import current_run
+        run = current_run()
+        history = memory.to_messages() if memory is not None else None
+        task_context = getattr(run, 'task_context', None) if run is not None else None
+        cached_intent, cached_plan = _resolve_cached_classification(classified, history, task_context)
+        if cached_plan is not None and not _can_forward_plan_filters(pipeline_mod):
+            cached_plan = None
+        return _invoke_route(req, memory, cached_intent=cached_intent, cached_plan=cached_plan)
+
     return _chat_turn(
         request,
         identity,
-        lambda req, memory: _invoke_route(req, memory, classified.get('intent')),
+        _run_chat,
         classified_out=classified,
     )
 
@@ -622,10 +782,10 @@ def chat_graph(request: AgentRequest, identity: Identity = Depends(require_ident
 
 @app.post('/chat/stream')
 async def chat_stream(request: AgentRequest, identity: Identity = Depends(require_identity)):
-    """Bounded legacy RAG stream; a provider already running may finish after disconnect."""
+    """Bounded SSE chat stream; a provider already running may finish after disconnect."""
+    import core.pipeline as pipeline_mod
+    import agents.retriever_agent as retriever_mod
     from core.generator import stream_generate
-    from core.pipeline import retrieve
-    from agents.coordinator import classify_intent
     from models.schemas import IntentType
     session_id = request.session_id or (str(uuid.uuid5(uuid.NAMESPACE_URL,identity.owner_id+':'+request.operation_key))
         if request.operation_key else str(uuid.uuid4()))
@@ -652,23 +812,73 @@ async def chat_stream(request: AgentRequest, identity: Identity = Depends(requir
             with admission.slot(), use_execution_scope(scope), use_run_context(context), sessions.turn(identity.owner_id, session_id) as memory:
                 answer, sources, error = '', [], None
                 metadata = {'status':'incomplete','completion_status':'incomplete'}
+                active_base_metadata = {}
+                specialist_handle = None
+                specialist_completed = False
                 try:
                     remaining_timeout(cfg.LLM_TIMEOUT)
                     classified = {}
                     direct = _direct_chat_reply(request, identity.owner_id, classified_out=classified)
+                    plan = None
+                    history = None
                     if direct is None:
                         _prepare_session_context(identity.owner_id,session_id,request.query,memory,context,scope)
                         history = memory.to_messages()
                         remaining_timeout(cfg.LLM_TIMEOUT)
-                        intent = classified.get('intent')
+                        intent, plan = _resolve_cached_classification(classified, history, context.task_context)
                         if intent is None:
-                            intent = classify_intent(request.query, history=history)
+                            active_classify = _active_classify_intent()
+                            active_plan_query = _active_plan_query()
+                            use_planner = (
+                                bool(getattr(cfg, 'ENABLE_UNIFIED_QUERY_PLANNER', True))
+                                and active_classify is _REAL_CLASSIFY_INTENT
+                            )
+                            if use_planner:
+                                plan = _call_plan_query(
+                                    active_plan_query,
+                                    request.query,
+                                    history,
+                                    allow_filters=_can_forward_plan_filters(pipeline_mod),
+                                )
+                                intent = _coerce_intent(plan.intent)
+                            else:
+                                intent = _call_classify_intent(active_classify, request.query, history)
+                        else:
+                            intent = _coerce_intent(intent)
                     else:
-                        intent = direct.intent
+                        intent = _coerce_intent(direct.intent)
                     if not emit({'intent': intent.value, 'session_id': session_id}):
                         return
+                    if (
+                        direct is None
+                        and plan is not None
+                        and plan.filter_error
+                        and intent in _RETRIEVAL_INTENTS
+                    ):
+                        raise ValueError(plan.filter_error)
                     if intent == IntentType.RETRIEVE:
-                        contexts = retrieve(request.query, history=history)
+                        use_retriever_prepare = (
+                            plan is not None
+                            and (
+                                plan.filters is not None
+                                or plan.rewritten_query is not None
+                                or plan.reference_time is not None
+                            )
+                            and pipeline_mod.retrieve is pipeline_mod._REAL_RETRIEVE
+                            and _can_forward_plan_filters(pipeline_mod)
+                            and retriever_mod.retrieve is pipeline_mod._REAL_RETRIEVE
+                            and getattr(retriever_mod.RetrieverAgent, 'run', None) is retriever_mod._REAL_RUN
+                        )
+                        if use_retriever_prepare:
+                            contexts = retriever_mod.RetrieverAgent().prepare_contexts(
+                                request.query,
+                                filters=plan.filters,
+                                history=history,
+                                rewritten_query=plan.rewritten_query,
+                                reference_time=plan.reference_time,
+                            )
+                        else:
+                            contexts = pipeline_mod.retrieve(request.query, history=history)
                         sources = [item.model_dump() for item in contexts]
                         remaining_timeout(cfg.LLM_TIMEOUT)
                         stream = stream_generate(request.query, contexts, history=history)
@@ -678,27 +888,68 @@ async def chat_stream(request: AgentRequest, identity: Identity = Depends(requir
                                 if not emit({'token': token}):
                                     return
                         finally:
-                            close = getattr(stream,'close',None)
-                            if close:
-                                close()
+                            _close_stream_iterator(stream)
                         metadata = outcome_metadata(answer)
+                    elif direct is None and intent in (IntentType.ANALYZE, IntentType.SUMMARIZE, IntentType.WRITE_REPLY):
+                        remaining_timeout(cfg.LLM_TIMEOUT)
+                        specialist_handle = _start_specialist_stream(intent, request, memory, plan, pipeline_mod)
+                        if specialist_handle is not None:
+                            active_base_metadata = dict(specialist_handle.base_metadata or {})
+                            metadata = {**active_base_metadata, 'status': 'incomplete', 'completion_status': 'incomplete'}
+                            sources = [item.model_dump() for item in (specialist_handle.sources or [])]
+                            try:
+                                remaining_timeout(cfg.LLM_TIMEOUT)
+                                for token in specialist_handle.tokens:
+                                    answer += token
+                                    if not emit({'token': token}):
+                                        return
+                            finally:
+                                _close_stream_iterator(specialist_handle.tokens)
+                            response = finalize_response(specialist_handle.finish(answer))
+                            answer, metadata = response.answer, response.metadata
+                            sources = [item.model_dump() for item in response.sources]
+                            specialist_completed = True
+                        else:
+                            route_plan = plan if _can_forward_plan_filters(pipeline_mod) else None
+                            response = finalize_response(
+                                _invoke_route(request, memory, cached_intent=intent, cached_plan=route_plan)
+                            )
+                            answer, metadata = response.answer, response.metadata
+                            sources = [item.model_dump() for item in response.sources]
+                            if not emit({'token': answer}):
+                                return
                     else:
                         remaining_timeout(cfg.LLM_TIMEOUT)
-                        response = finalize_response(direct if direct is not None else route(request,memory=memory,intent=intent))
-                        answer, metadata = response.answer,response.metadata
+                        if direct is not None:
+                            response = finalize_response(direct)
+                        else:
+                            route_plan = plan if _can_forward_plan_filters(pipeline_mod) else None
+                            response = finalize_response(
+                                _invoke_route(request, memory, cached_intent=intent, cached_plan=route_plan)
+                            )
+                        answer, metadata = response.answer, response.metadata
                         sources = [item.model_dump() for item in response.sources]
-                        if not emit({'token':answer}):
-                                return
+                        if not emit({'token': answer}):
+                            return
                 except ModelOutputError as exc:
                     answer = str(exc.partial_text) or answer
-                    metadata, error = exc.metadata,str(exc)
+                    metadata = {**active_base_metadata, **exc.metadata}
+                    error = str(exc)
                 except Exception as exc:
-                    metadata = {'status':'cancelled' if isinstance(exc,RunCancelled) else 'error','completion_status':'error'}
+                    metadata = {
+                        **active_base_metadata,
+                        'status': 'cancelled' if isinstance(exc, RunCancelled) else 'error',
+                        'completion_status': 'error',
+                    }
                     error = _safe_error(exc).detail
                 finally:
                     if stopped.is_set() or time.monotonic() >= deadline:
                         metadata.update(status='incomplete',completion_status='incomplete',error_code='stream_interrupted')
-                    refs = _recorded_evidence(metadata,context,answer)
+                    if specialist_handle is not None and not specialist_completed:
+                        metadata.pop('model_visible_evidence', None)
+                        refs = []
+                    else:
+                        refs = _recorded_evidence(metadata,context,answer)
                     metadata.update(session_id=session_id,run_id=context.run_id)
                     metadata.update(context_metrics=dict(context.context_metrics),model_usage=model_metrics_snapshot(context))
                     metadata['session_context'] = {key:value for key,value in (context.task_context or {}).items() if key!='text'}
