@@ -294,6 +294,8 @@ def _clean_gpu_singletons(monkeypatch):
     monkeypatch.setattr(cfg, "CROSS_ENCODER_DEVICE", "cpu")
     monkeypatch.setattr(cfg, "EMBEDDING_DTYPE", "auto")
     monkeypatch.setattr(cfg, "CROSS_ENCODER_DTYPE", "auto")
+    monkeypatch.setattr(cfg, "EMBEDDING_MODEL_REVISION", None)
+    monkeypatch.setattr(cfg, "CROSS_ENCODER_MODEL_REVISION", None, raising=False)
     monkeypatch.setattr(cfg, "CROSS_ENCODER_BATCH_SIZE", None)
     monkeypatch.setattr(cfg, "EMBEDDING_BATCH_SIZE", 32)
     monkeypatch.setattr(cfg, "EMBEDDING_CPU_THREADS", 0)
@@ -758,6 +760,99 @@ def test_concurrent_single_query_gpu_rerank_and_bulk_embed_stress(monkeypatch):
     snap = gpu_runtime.gpu_coordinator.snapshot()
     assert snap["embedder"]["busy"] == 0 and snap["embedder"]["transitioning"] is False
     assert snap["reranker"]["busy"] == 0 and snap["reranker"]["transitioning"] is False
+    assert snap["embedder"]["pending_device"] is None
+    assert snap["reranker"]["pending_device"] is None
+
+
+def test_concurrent_cold_and_cpu_parked_cuda_transitions_never_coreside_on_4gb(monkeypatch):
+    """Regression for DEFECT-1: two CPU-parked or cold slots racing to CUDA on <=6 GiB GPU."""
+    env = FakeGPUEnvironment(total_mb=4096.0, base_free_mb=3305.0, model_footprint_mb=1150.0)
+    monkeypatch.setitem(sys.modules, "torch", env.make_torch_module())
+
+    class SlowTransitionEmbedModel(FakeTorchEmbedModel):
+        def to(self, device, dtype=None):
+            if str(device).lower().startswith("cuda"):
+                time.sleep(0.035)
+            return super().to(device, dtype=dtype)
+
+    class SlowTransitionCrossEncoder(FakeTorchCrossEncoder):
+        def to(self, device, dtype=None):
+            if str(device).lower().startswith("cuda"):
+                time.sleep(0.035)
+            return super().to(device, dtype=dtype)
+
+    embed_models: list[SlowTransitionEmbedModel] = []
+    ce_models: list[SlowTransitionCrossEncoder] = []
+
+    def make_st(name, **kw):
+        if str(kw.get("device", "")).lower().startswith("cuda"):
+            time.sleep(0.035)
+        m = SlowTransitionEmbedModel(env, name, encode_delay=0.015, **kw)
+        embed_models.append(m)
+        return m
+
+    def make_ce(name, **kw):
+        if str(kw.get("device", "")).lower().startswith("cuda"):
+            time.sleep(0.035)
+        m = SlowTransitionCrossEncoder(env, name, predict_delay=0.015, **kw)
+        ce_models.append(m)
+        return m
+
+    st_mod = ModuleType("sentence_transformers")
+    st_mod.SentenceTransformer = make_st
+    st_mod.CrossEncoder = make_ce
+    monkeypatch.setitem(sys.modules, "sentence_transformers", st_mod)
+
+    monkeypatch.setattr(cfg, "EMBEDDING_DEVICE", "cuda")
+    monkeypatch.setattr(cfg, "CROSS_ENCODER_DEVICE", "cuda")
+    monkeypatch.setattr(cfg, "ENABLE_RERANKER", True)
+    monkeypatch.setattr(cfg, "GPU_BULK_EMBED_THRESHOLD", 4)
+
+    candidates = [_search_result("a", "short"), _search_result("b", "longer candidate")]
+    bulk_texts = [f"bulk-{i}" for i in range(6)]
+
+    # Phase A: Cold-start race (both slots start with model=None, resident_device=None).
+    barrier_cold = threading.Barrier(2, timeout=5.0)
+
+    def race_rerank(bar):
+        bar.wait()
+        out = reranker.rerank("q", candidates, top_n=2)
+        assert [r.chunk_id for r in out] == ["b", "a"]
+
+    def race_bulk_embed(bar):
+        bar.wait()
+        vecs = embedder.embed_texts(bulk_texts)
+        assert len(vecs) == len(bulk_texts)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(race_rerank, barrier_cold)
+        f2 = pool.submit(race_bulk_embed, barrier_cold)
+        f1.result(timeout=10.0)
+        f2.result(timeout=10.0)
+
+    assert env.max_simultaneous_gpu_models == 1
+    assert len(embed_models) == 1 and len(ce_models) == 1
+
+    # Phase B: CPU-parked race (both models loaded, then release_all() parks both on CPU).
+    gpu_runtime.release_all()
+    assert embed_models[0].device == "cpu"
+    assert ce_models[0].device == "cpu"
+
+    for _ in range(3):
+        gpu_runtime.release_all()
+        barrier_parked = threading.Barrier(2, timeout=5.0)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(race_rerank, barrier_parked)
+            f2 = pool.submit(race_bulk_embed, barrier_parked)
+            f1.result(timeout=10.0)
+            f2.result(timeout=10.0)
+        assert env.max_simultaneous_gpu_models == 1
+
+    snap = gpu_runtime.gpu_coordinator.snapshot()
+    assert snap["embedder"]["busy"] == 0 and snap["embedder"]["transitioning"] is False
+    assert snap["embedder"]["pending_device"] is None
+    assert snap["reranker"]["busy"] == 0 and snap["reranker"]["transitioning"] is False
+    assert snap["reranker"]["pending_device"] is None
 
 
 # ── 7. FP16 activation saturation fix & FP32 L2 re-normalization ─────────────

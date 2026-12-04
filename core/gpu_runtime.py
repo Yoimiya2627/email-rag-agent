@@ -565,6 +565,7 @@ class _ModelSlot:
     resident_dtype: str | None = None
     busy: int = 0
     transitioning: bool = False
+    pending_device: str | None = None
     draining_waiters: int = 0
 
 
@@ -667,6 +668,7 @@ class GPUModelCoordinator:
                     "resident_dtype": slot.resident_dtype,
                     "busy": slot.busy,
                     "transitioning": slot.transitioning,
+                    "pending_device": slot.pending_device,
                     "priority": slot.priority,
                     "estimated_mb": slot.estimated_mb,
                 }
@@ -682,6 +684,7 @@ class GPUModelCoordinator:
                 slot.resident_dtype = None
                 slot.busy = 0
                 slot.transitioning = False
+                slot.pending_device = None
                 slot.draining_waiters = 0
             self._cond.notify_all()
 
@@ -698,6 +701,7 @@ class GPUModelCoordinator:
                     and is_torch_model(slot.model)
                 ):
                     slot.transitioning = True
+                    slot.pending_device = "cpu"
                     to_offload.append(slot)
 
         offloaded_any = False
@@ -713,6 +717,7 @@ class GPUModelCoordinator:
                         slot.resident_device = "cpu"
                         offloaded_any = True
                     slot.transitioning = False
+                    slot.pending_device = None
                     self._cond.notify_all()
 
         if offloaded_any or _cuda_is_available(_import_torch()):
@@ -727,6 +732,7 @@ class GPUModelCoordinator:
             while slot.transitioning or slot.busy > 0:
                 self._cond.wait(timeout=0.25)
             slot.transitioning = True
+            slot.pending_device = "cpu"
 
         try:
             if is_torch_model(model):
@@ -738,6 +744,7 @@ class GPUModelCoordinator:
                 slot.resident_device = "cpu"
                 slot.resident_dtype = "float32"
                 slot.transitioning = False
+                slot.pending_device = None
                 slot.busy += 1
                 self._cond.notify_all()
         return ("cpu", "float32")
@@ -771,6 +778,7 @@ class GPUModelCoordinator:
                     self._cond.wait(timeout=0.25)
                     continue
                 slot.transitioning = True
+                slot.pending_device = "cpu"
                 break
 
         try:
@@ -788,6 +796,7 @@ class GPUModelCoordinator:
         except BaseException:
             with self._cond:
                 slot.transitioning = False
+                slot.pending_device = None
                 self._cond.notify_all()
             raise
 
@@ -796,6 +805,7 @@ class GPUModelCoordinator:
             slot.resident_device = "cpu"
             slot.resident_dtype = "float32"
             slot.transitioning = False
+            slot.pending_device = None
             slot.busy += 1
             self._cond.notify_all()
         return (model, "cpu", "float32")
@@ -891,6 +901,31 @@ class GPUModelCoordinator:
                         self._cond.wait(timeout=min(remaining, 0.25))
                         continue
 
+                    # Serialize concurrent CUDA transitions so two CPU-parked or cold slots
+                    # cannot simultaneously evaluate `candidates == []` and co-load onto a <=6 GiB GPU
+                    # before the first slot updates `resident_device` and VRAM usage.
+                    if is_cuda_device(target_device):
+                        inflight_cuda = [
+                            other
+                            for other in self._slots.values()
+                            if other.name != slot_name
+                            and other.transitioning
+                            and is_cuda_device(other.pending_device)
+                        ]
+                        if inflight_cuda:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                logger.warning(
+                                    "Timed out waiting for in-flight CUDA transition on slot(s) %s "
+                                    "before loading %s; falling back to cpu float32",
+                                    [o.name for o in inflight_cuda],
+                                    slot_name,
+                                )
+                                fallback_cpu = True
+                                break
+                            self._cond.wait(timeout=min(remaining, 0.25))
+                            continue
+
                     # Determine whether co-residency is safe or another resident GPU slot must be evicted.
                     # On <= 6 GiB GPUs (e.g. RTX 3050 4GB under Windows WDDM where mem_get_info()
                     # reports WDDM process budget above raw nvidia-smi free), strictly enforce
@@ -925,6 +960,7 @@ class GPUModelCoordinator:
                             fallback_cpu = True
                             break
                         slot.transitioning = True
+                        slot.pending_device = target_device
                         to_evict = []
                         break
 
@@ -935,8 +971,10 @@ class GPUModelCoordinator:
 
                     if all(not other.transitioning and other.busy == 0 for other in candidates):
                         slot.transitioning = True
+                        slot.pending_device = target_device
                         for other in candidates:
                             other.transitioning = True
+                            other.pending_device = "cpu"
                         to_evict = list(candidates)
                         break
 
@@ -1000,6 +1038,7 @@ class GPUModelCoordinator:
                             if moved_ok:
                                 other.resident_device = "cpu"
                             other.transitioning = False
+                            other.pending_device = None
                             if other in remaining_evict:
                                 remaining_evict.remove(other)
                             self._cond.notify_all()
@@ -1069,7 +1108,9 @@ class GPUModelCoordinator:
             with self._cond:
                 for leftover in remaining_evict:
                     leftover.transitioning = False
+                    leftover.pending_device = None
                 slot.transitioning = False
+                slot.pending_device = None
                 self._cond.notify_all()
             raise
 
@@ -1078,6 +1119,7 @@ class GPUModelCoordinator:
             slot.resident_device = active_device
             slot.resident_dtype = active_dtype
             slot.transitioning = False
+            slot.pending_device = None
             slot.busy += 1
             self._cond.notify_all()
 
@@ -1100,6 +1142,7 @@ class GPUModelCoordinator:
                 and is_torch_model(slot.model)
             ):
                 slot.transitioning = True
+                slot.pending_device = "cpu"
                 offload_model = slot.model
             else:
                 self._cond.notify_all()
@@ -1120,6 +1163,7 @@ class GPUModelCoordinator:
                     if moved_ok:
                         slot.resident_device = "cpu"
                     slot.transitioning = False
+                    slot.pending_device = None
                     self._cond.notify_all()
 
 
