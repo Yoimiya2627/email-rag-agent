@@ -1,5 +1,7 @@
+import hashlib
 import json
 import os
+import re
 import sys
 import time
 
@@ -24,13 +26,16 @@ READ_CACHE_TTL_SECONDS = 5.0
 READ_CACHE_MAX_ENTRIES = 64
 SSE_FLUSH_INTERVAL_SECONDS = 0.06
 CHAT_HISTORY_RENDER_WINDOW = 40
+SIDEBAR_SESSIONS_LIMIT = 15
+SIDEBAR_SESSION_HISTORY_LIMIT = 100
 
 _HTTP_CACHE_KEY = "_http_read_cache"
 _HTTP_CACHE_REV_KEY = "_http_read_cache_rev"
-_CACHEABLE_EXACT_ENDPOINTS = frozenset({"/mailboxes", "/health", "/index/status"})
+_CACHEABLE_EXACT_ENDPOINTS = frozenset({"/mailboxes", "/health", "/index/status", "/chat/sessions"})
 _CACHEABLE_MAILBOX_SUFFIXES = frozenset({"/report", "/schedule", "/messages"})
 _NON_MUTATING_POST_ENDPOINTS = frozenset({"/chat", "/chat/graph", "/chat/stream"})
 _ACTIVE_JOB_STATUSES = frozenset({"queued", "running"})
+_SIDEBAR_MD_ESCAPE_RE = re.compile(r"([\\`*_[\]()!<>~$])")
 _UNSET = object()
 
 _FALLBACK_HTTP_SESSION: requests.Session | None = None
@@ -150,6 +155,26 @@ def invalidate_http_cache(session_state=None) -> int:
         return 0
 
 
+def invalidate_sessions_cache(session_state=None) -> int:
+    """Immediately evict cached /chat/sessions responses without clearing unrelated reads."""
+    state = st.session_state if session_state is None else session_state
+    if state is None:
+        return 0
+    try:
+        store = state.get(_HTTP_CACHE_KEY)
+        if not isinstance(store, dict):
+            return 0
+        stale_keys = [
+            key for key in store
+            if isinstance(key, tuple) and len(key) >= 3 and key[2] == "/chat/sessions"
+        ]
+        for key in stale_keys:
+            store.pop(key, None)
+        return len(stale_keys)
+    except Exception:
+        return 0
+
+
 class _StreamMarkdownThrottler:
     """Throttle SSE Markdown flushes (~60 ms) with guaranteed first-token and final flushes."""
 
@@ -259,11 +284,157 @@ def _restore_turns(rows, *, append=False):
     st.session_state['messages'] = messages
 
 
+def _sidebar_session_key_suffix(session_id: str) -> str:
+    return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
+
+
+def _format_sidebar_session_label(row: dict) -> tuple[str, str]:
+    """Return (markdown-safe button label, plain-text tooltip) for a saved session row."""
+    sid = str(row.get("session_id") or "")
+    raw_title = row.get("title")
+    title = " ".join(raw_title.split()) if isinstance(raw_title, str) else ""
+    display = title or sid[:12] or "未命名对话"
+    safe_label = _SIDEBAR_MD_ESCAPE_RE.sub(r"\\\1", display)
+    turn_count = row.get("turn_count")
+    if isinstance(turn_count, int) and turn_count >= 0:
+        tooltip = f"{display}（{turn_count} 轮）"
+    else:
+        tooltip = display
+    return safe_label, tooltip
+
+
+def _format_session_option(rows: list[dict], sid: str) -> str:
+    row = next((r for r in rows if r.get("session_id") == sid), None)
+    if not row:
+        return sid[:12]
+    raw_title = row.get("title")
+    title = " ".join(raw_title.split()) if isinstance(raw_title, str) else ""
+    preview = title or row["session_id"][:12]
+    return f"{preview} · {row.get('turn_count', 0)} 轮"
+
+
+def _clear_session_transient_state(session_state=None, *, deleted_sid: str | None = None) -> None:
+    state = st.session_state if session_state is None else session_state
+    if state is None:
+        return
+    state.pop("pending_query", None)
+    state.pop("_sidebar_session_error", None)
+    if deleted_sid:
+        pending = state.get("unconfirmed_submission")
+        if isinstance(pending, dict) and pending.get("session_id") == deleted_sid:
+            state.pop("unconfirmed_submission", None)
+        agent_jobs = state.get("agent_job_by_session")
+        if isinstance(agent_jobs, dict) and deleted_sid in agent_jobs:
+            updated_jobs = dict(agent_jobs)
+            updated_jobs.pop(deleted_sid, None)
+            state["agent_job_by_session"] = updated_jobs
+        state.pop("history-search-" + deleted_sid, None)
+        state.pop("fact_source_after_" + deleted_sid, None)
+        state.pop("show_all_history_" + deleted_sid, None)
+
+
+def _start_fresh_session(*, old_sid: str | None = None, open_chat: bool = False) -> str:
+    import uuid
+    new_sid = str(uuid.uuid4())
+    st.session_state.update(session_id=new_sid, messages=[], history_after=0, history_more=False)
+    _clear_session_transient_state(deleted_sid=old_sid)
+    if open_chat:
+        _open_chat_workspace()
+    return new_sid
+
+
+def _select_sidebar_session(session_id: str) -> bool:
+    if not isinstance(session_id, str) or not session_id.strip():
+        return False
+    page = _get("/chat/history", params={"session_id": session_id, "limit": SIDEBAR_SESSION_HISTORY_LIMIT})
+    if page is None or not isinstance(page, dict):
+        st.session_state["_sidebar_session_error"] = "无法加载该对话的历史记录，请稍后重试。"
+        return False
+    _clear_session_transient_state()
+    st.session_state.pop("show_all_history_" + session_id, None)
+    st.session_state.update(
+        session_id=session_id,
+        history_after=page.get("next_after", 0),
+        history_more=bool(page.get("has_more", False)),
+    )
+    _restore_turns(page.get("turns") or [])
+    _open_chat_workspace()
+    return True
+
+
+def _delete_sidebar_session(session_id: str) -> bool:
+    if not isinstance(session_id, str) or not session_id.strip():
+        return False
+    try:
+        _delete("/chat/history", params={"session_id": session_id}, timeout=5)
+    except Exception:
+        st.session_state["_sidebar_session_error"] = "删除失败，该对话可能仍有任务在执行或服务暂不可用。"
+        return False
+    invalidate_sessions_cache()
+    if st.session_state.get("session_id") == session_id:
+        _start_fresh_session(old_sid=session_id, open_chat=False)
+    else:
+        _clear_session_transient_state(deleted_sid=session_id)
+    return True
+
+
+def _render_sidebar_sessions() -> None:
+    st.caption("最近对话")
+    sidebar_error = st.session_state.pop("_sidebar_session_error", None)
+    if sidebar_error:
+        st.caption(f"⚠️ {sidebar_error}")
+    data = _get("/chat/sessions", params={"limit": SIDEBAR_SESSIONS_LIMIT, "offset": 0})
+    if data is None:
+        st.caption("暂时无法读取历史对话")
+        return
+    raw_rows = data.get("sessions") if isinstance(data, dict) else None
+    rows = []
+    seen_sids: set[str] = set()
+    for row in raw_rows or []:
+        if not isinstance(row, dict):
+            continue
+        sid = row.get("session_id")
+        if not isinstance(sid, str) or not sid.strip() or sid in seen_sids:
+            continue
+        seen_sids.add(sid)
+        rows.append(row)
+        if len(rows) >= SIDEBAR_SESSIONS_LIMIT:
+            break
+    if not rows:
+        st.caption("暂无历史对话")
+        return
+    active_sid = st.session_state.get("session_id")
+    with st.container(key="sidebar_sessions_list"):
+        for row in rows:
+            sid = row["session_id"]
+            suffix = _sidebar_session_key_suffix(sid)
+            label, tooltip = _format_sidebar_session_label(row)
+            is_active = bool(active_sid and sid == active_sid)
+            title_col, del_col = st.columns([0.82, 0.18], gap="small", vertical_alignment="center")
+            title_col.button(
+                label,
+                key=f"sidebar_session_open_{suffix}",
+                type="primary" if is_active else "secondary",
+                use_container_width=True,
+                help=tooltip,
+                on_click=_select_sidebar_session,
+                args=(sid,),
+            )
+            del_col.button(
+                "",
+                key=f"sidebar_session_del_{suffix}",
+                icon=":material/delete:",
+                type="tertiary",
+                help="删除对话",
+                on_click=_delete_sidebar_session,
+                args=(sid,),
+            )
+
+
 def _render_session_controls():
     st.subheader('会话记录')
     if st.button('新会话',use_container_width=True):
-        import uuid
-        st.session_state.update(session_id=str(uuid.uuid4()),messages=[],history_after=0,history_more=False)
+        _start_fresh_session(open_chat=False)
     if st.checkbox('查看已保存会话',key='show_saved_sessions'):
         offset = st.session_state.get('session_list_offset',0)
         data = _get('/chat/sessions',params={'limit':50,'offset':offset}) or {}
@@ -276,10 +447,11 @@ def _render_session_controls():
             st.rerun()
         if rows:
             chosen = st.selectbox('选择会话',[row['session_id'] for row in rows],
-                format_func=lambda sid:next(f"{r['session_id'][:12]} · {r['turn_count']} 轮" for r in rows if r['session_id']==sid))
+                format_func=lambda sid: _format_session_option(rows, sid))
             if st.button('恢复会话'):
                 page = _get('/chat/history',params={'session_id':chosen,'limit':50})
                 if page is not None:
+                    _clear_session_transient_state()
                     st.session_state.update(session_id=chosen,history_after=page['next_after'],history_more=page['has_more'])
                     _restore_turns(page['turns'])
             if st.session_state.get('history_more') and st.button('加载后续记录'):
@@ -698,9 +870,7 @@ def _open_workspace(page):
 
 
 def _new_conversation():
-    import uuid
-    st.session_state.update(session_id=str(uuid.uuid4()), messages=[], history_after=0, history_more=False)
-    _open_chat_workspace()
+    _start_fresh_session(open_chat=True)
 
 
 def _render_job_toggle():
@@ -818,9 +988,8 @@ def _render_chat_workspace(health=_UNSET):
             try:
                 if sid:
                     _delete("/chat/history", params={"session_id": sid}, timeout=5)
-                import uuid
-                st.session_state["session_id"] = str(uuid.uuid4())
-                st.session_state["messages"] = []
+                invalidate_sessions_cache()
+                _start_fresh_session(old_sid=sid, open_chat=False)
             except Exception:
                 st.error('清空失败，可能仍有任务在执行；保留当前对话，请稍后重试。')
 
@@ -924,8 +1093,6 @@ def _render_conversation(mode, use_stream, *, embedded=False):
                 intent_caption = st.empty()
                 answer_placeholder = st.empty()
                 intent_value = ""
-                streamed_sources = []
-                stream_done = False
                 accumulator = StreamAccumulator()
                 throttler = _StreamMarkdownThrottler(
                     answer_placeholder.markdown,
@@ -944,13 +1111,10 @@ def _render_conversation(mode, use_stream, *, embedded=False):
                         client_sse = sseclient.SSEClient(resp)
                         for event in client_sse.events():
                             if event.data == "[DONE]":
-                                stream_done = True
                                 accumulator.feed('[DONE]')
                                 break
                             token_data = json.loads(event.data)
                             accumulator.feed(token_data)
-                            if "sources" in token_data:
-                                streamed_sources = token_data['sources']
                             if "intent" in token_data:
                                 intent_value = token_data["intent"]
                                 label = INTENT_LABELS.get(intent_value, intent_value)
@@ -961,10 +1125,12 @@ def _render_conversation(mode, use_stream, *, embedded=False):
                     throttler.finish()
                     # 标记 _streamed，让下方通用渲染分支跳过重复渲染
                     result = accumulator.result()
-                except Exception as exc:
+                except Exception:
                     accumulator.error = '流式请求失败，请先检查会话状态。'
                     result = accumulator.result()
                     throttler.finish(accumulator.answer)
+                finally:
+                    invalidate_sessions_cache()
             else:
                 with st.spinner("思考中…"):
                     if mode.startswith('Agent'):
@@ -979,6 +1145,7 @@ def _render_conversation(mode, use_stream, *, embedded=False):
                             result = {'_queued':True}
                     else:
                         result = _post(endpoint, payload)
+                        invalidate_sessions_cache()
 
             if result.get('warning'):
                 st.warning(result['warning'])
@@ -1040,6 +1207,7 @@ def _run_app():
             workspace_page = st.radio('工作区',['问答工作台','我的邮箱','同步与设置'],
                 format_func={'问答工作台':'助手对话','我的邮箱':'查看邮件','同步与设置':'邮箱设置'}.get,
                 key='workspace_page',label_visibility='collapsed')
+        sidebar_sessions_slot = st.container(key='sidebar_sessions')
         with st.container(key='sidebar_account'):
             st.caption('我的邮箱')
             if mail_accounts:
@@ -1091,6 +1259,11 @@ def _run_app():
                 _render_job_toggle()
                 _render_jobs()
                 st.button('打开高级工具', on_click=_open_advanced_chat)
+
+    # Render recent conversations after main content so newly completed turns
+    # appear immediately in the left sidebar without an extra rerun.
+    with sidebar_sessions_slot:
+        _render_sidebar_sessions()
 
 
 if __name__ == "__main__" or _in_streamlit_runtime():
