@@ -1,31 +1,51 @@
 from __future__ import annotations
 
+import atexit
+import contextvars
+import heapq
 import logging
 import re
 import threading
-import heapq
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional, Tuple
 
 from models.schemas import SearchResult
-from core.embedder import search_similar, get_all_chunks, get_collection_count, get_corpus_revision, get_filtered_chunks
+from core.embedder import (
+    search_similar,
+    get_all_chunks,
+    get_collection_count,
+    get_corpus_revision,
+    get_filtered_chunks,
+    search_sidecar_fts,
+    invalidate_sidecar_caches,
+)
 from core.filters import FilterSpec, FilterCoverageError
 import config.settings as cfg
 
 logger = logging.getLogger(__name__)
 
+_TOKEN_RE = re.compile(r"[一-鿿]|[a-zA-Z0-9]+")
+
+_ORIG_GET_ALL_CHUNKS = get_all_chunks
+_ORIG_GET_COLLECTION_COUNT = get_collection_count
+_ORIG_GET_CORPUS_REVISION = get_corpus_revision
+_ORIG_GET_FILTERED_CHUNKS = get_filtered_chunks
+
+_hybrid_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="hybrid-search")
+atexit.register(_hybrid_executor.shutdown, False)
+
 
 def _tokenize(text: str) -> List[str]:
     # Handle both Chinese characters and English words/numbers
-    return re.findall(r"[一-鿿]|[a-zA-Z0-9]+", text.lower())
+    return _TOKEN_RE.findall(text.lower())
 
 
-# BM25 index cache. With 5000 emails, rebuilding the index from scratch on
-# every query (ChromaDB full read + tokenize all chunks + Okapi build) is the
-# dominant retrieval cost. Cache the index and invalidate when the persisted
-# corpus revision or chunk count changes, including same-count updates.
+# BM25 index cache. Used when persistent generation FTS5 sidecar is unavailable
+# (e.g., legacy/unversioned collections or monkeypatched unit test doubles).
 _bm25_lock = threading.Lock()
 _bm25_cache = None
 _filtered_bm25_cache = None
+_filtered_bm25_token_sets = None
 # tuple: ((corpus_revision, chunk_count), bm25_index, all_chunks, corpus_texts)
 
 
@@ -58,16 +78,18 @@ def _get_bm25_index() -> Optional[Tuple[BM25Okapi, List[dict], List[str]]]:
 
 
 def invalidate_bm25_cache() -> None:
-    """Call after re-indexing emails so the next query rebuilds BM25."""
-    global _bm25_cache, _filtered_bm25_cache
+    """Call after re-indexing emails so the next query rebuilds BM25/sidecar caches."""
+    global _bm25_cache, _filtered_bm25_cache, _filtered_bm25_token_sets
     with _bm25_lock:
         _bm25_cache = None
         _filtered_bm25_cache = None
+        _filtered_bm25_token_sets = None
+    invalidate_sidecar_caches()
 
 
 def _get_filtered_bm25_index(scope: FilterSpec):
     """One bounded scope cache; filtered requests do not load the whole corpus."""
-    global _filtered_bm25_cache
+    global _filtered_bm25_cache, _filtered_bm25_token_sets
     version = (get_corpus_revision(), get_collection_count(), scope,
                getattr(cfg, "FILTER_LEXICAL_MAX_CHUNKS", 10_000),
                getattr(cfg, "FILTER_LEXICAL_CHAR_LIMIT", 10_000_000),
@@ -87,7 +109,28 @@ def _get_filtered_bm25_index(scope: FilterSpec):
         if get_corpus_revision() != version[0]:
             raise FilterCoverageError("Index changed while building lexical scope; retry the search")
         _filtered_bm25_cache = (version, index, chunks, corpus)
+        _filtered_bm25_token_sets = (id(index), [frozenset(tokens) for tokens in tokenized])
         return index, chunks, corpus
+
+
+_ORIG_GET_BM25_INDEX = _get_bm25_index
+_ORIG_GET_FILTERED_BM25_INDEX = _get_filtered_bm25_index
+
+
+def _can_use_sidecar_fts(filters: FilterSpec | None) -> bool:
+    if get_collection_count is not _ORIG_GET_COLLECTION_COUNT:
+        return False
+    if get_corpus_revision is not _ORIG_GET_CORPUS_REVISION:
+        return False
+    if filters and filters.active:
+        return (
+            get_filtered_chunks is _ORIG_GET_FILTERED_CHUNKS
+            and _get_filtered_bm25_index is _ORIG_GET_FILTERED_BM25_INDEX
+        )
+    return (
+        get_all_chunks is _ORIG_GET_ALL_CHUNKS
+        and _get_bm25_index is _ORIG_GET_BM25_INDEX
+    )
 
 
 def vector_search(query: str, top_k: int = None, *, filters: FilterSpec | None = None) -> List[SearchResult]:
@@ -107,16 +150,49 @@ def vector_search(query: str, top_k: int = None, *, filters: FilterSpec | None =
 
 def bm25_search(query: str, top_k: int = None, *, filters: FilterSpec | None = None) -> List[SearchResult]:
     top_k = top_k or cfg.TOP_K
+    if _can_use_sidecar_fts(filters):
+        fts_hits = search_sidecar_fts(
+            query,
+            top_k=top_k,
+            **({"filters": filters} if filters and filters.active else {}),
+        )
+        if fts_hits is not None:
+            return [
+                SearchResult(
+                    chunk_id=item["chunk_id"],
+                    email_id=item["email_id"],
+                    content=item["content"],
+                    score=item["score"],
+                    metadata=item["metadata"],
+                )
+                for item in fts_hits
+            ]
     cached = _get_filtered_bm25_index(filters) if filters and filters.active else _get_bm25_index()
     if cached is None:
         return []
     bm25, all_chunks, corpus = cached
-    scores = bm25.get_scores(_tokenize(query))
+    query_toks = _tokenize(query)
+    scores = bm25.get_scores(query_toks)
 
-    query_tokens = set(_tokenize(query))
-    candidates = (i for i in range(len(scores))
-                  if (filters is None or filters.matches(all_chunks[i]["metadata"]))
-                  and (not filters or not filters.active or query_tokens.intersection(_tokenize(corpus[i]))))
+    query_tokens = set(query_toks)
+    cached_token_sets = None
+    if filters and filters.active:
+        with _bm25_lock:
+            if _filtered_bm25_token_sets is not None and _filtered_bm25_token_sets[0] == id(bm25):
+                cached_token_sets = _filtered_bm25_token_sets[1]
+    candidates = (
+        i for i in range(len(scores))
+        if (filters is None or filters.matches(all_chunks[i]["metadata"]))
+        and (
+            not filters
+            or not filters.active
+            or (
+                bool(query_tokens.intersection(cached_token_sets[i]))
+                if cached_token_sets is not None
+                else bool(query_tokens.intersection(_tokenize(corpus[i])))
+            )
+        )
+    )
     top_indices = heapq.nlargest(top_k, candidates, key=lambda i: scores[i])
     results = []
     for idx in top_indices:
@@ -142,12 +218,25 @@ def hybrid_search(query: str, top_k: int = None, *, filters: FilterSpec | None =
     top_k = top_k or cfg.TOP_K
     options = {"filters": filters} if filters and filters.active else {}
     revision = get_corpus_revision() if options else None
-    vec_results = vector_search(query, top_k=top_k, **options)
 
     if not cfg.ENABLE_BM25:
+        vec_results = vector_search(query, top_k=top_k, **options)
         return vec_results[:top_k]
 
-    bm25_results = bm25_search(query, top_k=top_k, **options)
+    # Run lexical search concurrently with vector search while propagating contextvars
+    # (index_snapshot, run deadline/cancellation, reference clock).
+    ctx = contextvars.copy_context()
+    bm25_future = _hybrid_executor.submit(ctx.run, lambda: bm25_search(query, top_k=top_k, **options))
+    try:
+        vec_results = vector_search(query, top_k=top_k, **options)
+    except BaseException:
+        try:
+            bm25_future.result()
+        except BaseException:
+            pass
+        raise
+    bm25_results = bm25_future.result()
+
     if revision is not None and get_corpus_revision() != revision:
         raise FilterCoverageError("Index changed between retrieval branches; retry the search")
 

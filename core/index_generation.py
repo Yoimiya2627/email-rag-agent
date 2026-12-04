@@ -9,12 +9,21 @@ import uuid
 from pathlib import Path
 from contextlib import nullcontext
 
+import numpy as np
+
 from core import index_manifest as manifests
 from models.schemas import EmailChunk
 from agents.runtime import current_run, remaining_timeout
 from core.index_delta import verified_reuse_lookup
 from core.index_metrics import (add_count, current_metrics, index_operation,
                                measure_stage, set_outcome, timed_stage)
+
+_VALID_SCALAR_TYPES = frozenset({
+    int, float,
+    np.float16, np.float32, np.float64,
+    np.int8, np.int16, np.int32, np.int64,
+    np.uint8, np.uint16, np.uint32, np.uint64,
+})
 
 
 def _backend():
@@ -66,20 +75,63 @@ def _record_digest(cid, document, metadata):
     return hashlib.sha256(manifests.canonical_bytes([cid, document, clean])).digest()
 
 
-def _validated_vectors(vectors, expected_count, dimension=None):
+def _validate_vectors_numpy(vectors, expected_count, dimension=None):
+    """Vectorized NumPy validation rejecting bools, NaN/Inf, empty, or wrong shapes."""
     if len(vectors) != expected_count:
         raise ValueError("Embedding count does not match chunk count")
-    output = []
-    for vector in vectors:
-        values = vector.tolist() if hasattr(vector, "tolist") else vector
-        if not isinstance(values, (list, tuple)) or not values:
+    if expected_count == 0:
+        return np.empty((0, dimension or 0), dtype=np.float64), dimension
+    if isinstance(vectors, np.ndarray):
+        if vectors.ndim != 2 or vectors.shape[1] == 0:
             raise ValueError("Embedding vectors must be nonempty")
-        if dimension is None:
-            dimension = len(values)
-        if len(values) != dimension or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in values):
+        if vectors.dtype.kind not in ("i", "u", "f"):
             raise ValueError("Embedding dimension or numeric values are invalid")
-        output.append([float(value) for value in values])
-    return output, dimension
+        if dimension is None:
+            dimension = int(vectors.shape[1])
+        elif int(vectors.shape[1]) != dimension:
+            raise ValueError("Embedding dimension or numeric values are invalid")
+        if not bool(np.isfinite(vectors).all()):
+            raise ValueError("Embedding dimension or numeric values are invalid")
+        return vectors, dimension
+    rows = []
+    all_ndarrays = True
+    for vector in vectors:
+        if isinstance(vector, np.ndarray):
+            if vector.ndim != 1 or vector.size == 0:
+                raise ValueError("Embedding vectors must be nonempty")
+            if vector.dtype.kind not in ("i", "u", "f"):
+                raise ValueError("Embedding dimension or numeric values are invalid")
+            if dimension is None:
+                dimension = int(vector.size)
+            elif int(vector.size) != dimension:
+                raise ValueError("Embedding dimension or numeric values are invalid")
+            rows.append(vector)
+        else:
+            all_ndarrays = False
+            values = vector.tolist() if hasattr(vector, "tolist") else vector
+            if not isinstance(values, (list, tuple)) or not values:
+                raise ValueError("Embedding vectors must be nonempty")
+            if dimension is None:
+                dimension = len(values)
+            elif len(values) != dimension:
+                raise ValueError("Embedding dimension or numeric values are invalid")
+            if not set(map(type, values)) <= _VALID_SCALAR_TYPES:
+                raise ValueError("Embedding dimension or numeric values are invalid")
+            rows.append(values)
+    try:
+        arr = np.stack(rows) if all_ndarrays else np.asarray(rows, dtype=np.float64)
+    except (ValueError, TypeError):
+        raise ValueError("Embedding dimension or numeric values are invalid") from None
+    if arr.ndim != 2 or arr.shape != (expected_count, dimension) or not bool(np.isfinite(arr).all()):
+        raise ValueError("Embedding dimension or numeric values are invalid")
+    return arr, dimension
+
+
+def _validated_vectors(vectors, expected_count, dimension=None):
+    arr, dimension = _validate_vectors_numpy(vectors, expected_count, dimension)
+    if expected_count == 0:
+        return [], dimension
+    return arr.astype(np.float64, copy=False).tolist(), dimension
 
 
 def _collection(name):
@@ -119,7 +171,7 @@ def _batch_vectors(batch, state, reuse):
 
 
 @timed_stage("verify")
-def verify_generation(state, *, batch_size=256):
+def verify_generation(state, *, batch_size=512, sidecar_builder=None):
     """Verify full stored coverage in bounded pages before publication/rollback."""
     collection = _collection(state["collection"])
     count = collection.count()
@@ -127,26 +179,29 @@ def verify_generation(state, *, batch_size=256):
     digest_sum = 0
     characters = 0
     offset = 0
+    page_size = max(int(batch_size), 512)
     while offset < count:
         remaining_timeout(60)
-        page = collection.get(include=["documents", "metadatas", "embeddings"], limit=min(batch_size, count - offset), offset=offset)
+        page = collection.get(include=["documents", "metadatas", "embeddings"], limit=min(page_size, count - offset), offset=offset)
         ids, docs, metas = page["ids"], page["documents"], page["metadatas"]
         if not ids or len(ids) != len(docs) or len(ids) != len(metas):
             raise ValueError("Generation verification could not enumerate all chunks")
-        _validated_vectors(page["embeddings"], len(ids), state["embedding_dimension"])
+        _validate_vectors_numpy(page["embeddings"], len(ids), state["embedding_dimension"])
         for cid, doc, meta in zip(ids, docs, metas):
             if meta.get("index_generation") != state["generation"]:
                 raise ValueError("Generation contains chunks from another build")
             email_ids.add(meta["email_id"])
             characters += len(doc)
             digest_sum = (digest_sum + int.from_bytes(_record_digest(cid, doc, meta), "big")) % (1 << 256)
+        if sidecar_builder is not None:
+            sidecar_builder.add_batch(ids, docs, metas)
         offset += len(ids)
     return {"chunk_count": count, "email_count": len(email_ids), "character_count": characters,
             "corpus_sha256": hashlib.sha256(manifests.canonical_bytes([count, f"{digest_sum:064x}"])).hexdigest()}
 
 
 @index_operation
-def build_index(chunks, batch_size=64, *, replace=False, force_reembed=False, allow_empty=False,
+def build_index(chunks, batch_size=512, *, replace=False, force_reembed=False, allow_empty=False,
                 on_complete=None):
     if type(allow_empty) is not bool or (allow_empty and not replace):
         raise ValueError("allow_empty requires a replacement snapshot")
@@ -331,6 +386,7 @@ def _resume_body(state, reuse):
                 raise ValueError("Ready generation verification failed")
             with measure_stage("publish"):
                 manifests.activate(state, expected_generation=state["base_generation"])
+            backend.invalidate_sidecar_caches()
             set_outcome("published")
             return state["source_chunk_count"]
         state["status"] = "building"
@@ -395,12 +451,19 @@ def _resume_body(state, reuse):
             state["phase"] = "verify"
             _save(state)
         if state["phase"] == "verify":
-            metrics = verify_generation(state, batch_size=batch_size)
-            expected_count = state["copied_chunks"] + state["source_chunk_count"]
-            expected_hash = hashlib.sha256(manifests.canonical_bytes([expected_count,
-                            f'{int(state["expected_digest_sum"]):064x}'])).hexdigest()
-            if metrics["chunk_count"] != expected_count or metrics["corpus_sha256"] != expected_hash:
-                raise ValueError("Staging generation is incomplete; activation refused")
+            sidecar_target = manifests.sidecar_path(state["generation"])
+            builder = backend.SidecarBuilder(sidecar_target, state["generation"], state["collection"])
+            try:
+                metrics = verify_generation(state, batch_size=batch_size, sidecar_builder=builder)
+                expected_count = state["copied_chunks"] + state["source_chunk_count"]
+                expected_hash = hashlib.sha256(manifests.canonical_bytes([expected_count,
+                                f'{int(state["expected_digest_sum"]):064x}'])).hexdigest()
+                if metrics["chunk_count"] != expected_count or metrics["corpus_sha256"] != expected_hash:
+                    raise ValueError("Staging generation is incomplete; activation refused")
+                builder.finalize()
+            except BaseException:
+                builder.abort()
+                raise
             state.update(metrics)
             state["status"] = "ready"
             state["phase"] = "complete"
@@ -409,6 +472,7 @@ def _resume_body(state, reuse):
             remaining_timeout(60)
             with measure_stage("publish"):
                 manifests.activate(state, expected_generation=state["base_generation"])
+            backend.invalidate_sidecar_caches()
             set_outcome("published")
             run = current_run()
             if run:
@@ -443,4 +507,5 @@ def rollback_generation(generation: str) -> dict:
             raise ValueError("Generation verification failed; rollback refused")
         current = manifests.read_active_manifest(validate_compatibility=False)
         manifests.activate(state, expected_generation=(current or {}).get("generation"))
+        _backend().invalidate_sidecar_caches()
         return {"generation": generation, **metrics}
