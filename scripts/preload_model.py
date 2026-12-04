@@ -15,10 +15,12 @@ logger = logging.getLogger(__name__)
 
 
 def _resolve_preload_device(configured_device):
+    import importlib
     try:
-        from core.gpu_runtime import resolve_preload_device
+        gpu_runtime = importlib.import_module("core.gpu_runtime")
     except ImportError:
-        resolve_preload_device = None
+        gpu_runtime = None
+    resolve_preload_device = getattr(gpu_runtime, "resolve_preload_device", None)
     if callable(resolve_preload_device):
         return resolve_preload_device(configured_device)
     if not isinstance(configured_device, str):

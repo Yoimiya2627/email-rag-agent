@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import contextmanager
 import json
 import sys
 from datetime import datetime, timezone
@@ -173,10 +174,12 @@ def test_warm_components_runs_one_pair_kernel_warmup_for_gpu_reranker(monkeypatc
     assert result["reranker"] == "initialized"
     assert predict_calls == [([("warmup", "warmup")], 1, False)]
 
-    # Minimal 1-arg predict stub detected via gpu_runtime.get_runtime_status() also works.
+    # Minimal 1-arg predict stub detected via real snapshot() resident_device schema also works.
     minimal_calls = []
     fake_runtime = ModuleType("core.gpu_runtime")
-    fake_runtime.get_runtime_status = lambda: {"slots": {"reranker": {"device": "cuda:0"}}}
+    fake_runtime.get_runtime_status = lambda: {
+        "slots": {"reranker": {"loaded": True, "resident_device": "cuda:0", "resident_dtype": "float16"}}
+    }
     monkeypatch.setitem(sys.modules, "core.gpu_runtime", fake_runtime)
     monkeypatch.setattr(
         "core.reranker._get_cross_encoder",
@@ -191,6 +194,117 @@ def test_warm_components_runs_one_pair_kernel_warmup_for_gpu_reranker(monkeypatc
         lambda: SimpleNamespace(device="cuda:0", predict=Mock(side_effect=RuntimeError("transient"))),
     )
     assert api._warm_components()["reranker"] == "initialized"
+
+
+def test_warm_cross_encoder_kernel_leases_gpu_coordinator_for_torch_model(monkeypatch):
+    monkeypatch.setattr(cfg, "CROSS_ENCODER_DEVICE", "auto", raising=False)
+    monkeypatch.setattr(cfg, "CROSS_ENCODER_DTYPE", "auto", raising=False)
+
+    state = {"in_lease": False, "lease_calls": [], "predict_calls": [], "lease_device": "cuda:0"}
+
+    class FakeTorchCrossEncoder:
+        def to(self, *args, **kwargs):
+            return self
+
+        def parameters(self):
+            return iter(())
+
+        def predict(self, pairs, batch_size=32, show_progress_bar=None):
+            state["predict_calls"].append((list(pairs), batch_size, show_progress_bar, state["in_lease"]))
+            return [0.2]
+
+    ce = FakeTorchCrossEncoder()
+
+    @contextmanager
+    def fake_lease(slot_name, **kwargs):
+        state["lease_calls"].append((slot_name, kwargs))
+        assert kwargs["load_model"]("cuda:0", "float16") is ce
+        assert kwargs["current_model_fn"]("cuda:0", "float16") is ce
+        state["in_lease"] = True
+        try:
+            yield SimpleNamespace(model=ce, device=state["lease_device"], dtype="float16")
+        finally:
+            state["in_lease"] = False
+
+    fake_runtime = ModuleType("core.gpu_runtime")
+    fake_runtime.is_torch_model = lambda m: callable(getattr(m, "to", None)) and callable(getattr(m, "parameters", None))
+    fake_runtime.gpu_coordinator = SimpleNamespace(lease=fake_lease)
+    monkeypatch.setitem(sys.modules, "core.gpu_runtime", fake_runtime)
+
+    assert api._warm_cross_encoder_kernel(ce) is True
+    assert state["in_lease"] is False
+    assert len(state["lease_calls"]) == 1
+    slot_name, kwargs = state["lease_calls"][0]
+    assert slot_name == "reranker"
+    assert kwargs["configured_device"] == "auto"
+    assert kwargs["configured_dtype"] == "auto"
+    assert kwargs["priority"] == 2
+    assert kwargs["release_to_cpu_on_exit"] is False
+    assert state["predict_calls"] == [([("warmup", "warmup")], 1, False, True)]
+
+    # If the coordinator lease resolves to CPU (e.g. low VRAM or CPU mode), skip predict.
+    state["lease_calls"].clear()
+    state["predict_calls"].clear()
+    state["lease_device"] = "cpu"
+    assert api._warm_cross_encoder_kernel(ce) is False
+    assert len(state["lease_calls"]) == 1
+    assert state["predict_calls"] == []
+
+    # Non-torch mocks bypass coordinator lease cleanly.
+    state["lease_calls"].clear()
+    mock_predict = Mock(return_value=[0.0])
+    assert api._warm_cross_encoder_kernel(SimpleNamespace(device="cuda:0", predict=mock_predict)) is True
+    assert state["lease_calls"] == []
+    assert mock_predict.call_count == 1
+
+
+def test_sys_modules_override_and_none_work_when_core_attribute_already_bound(monkeypatch):
+    import core as core_pkg
+
+    stale = ModuleType("core.gpu_runtime")
+    stale.release_all = Mock(side_effect=AssertionError("stale core.gpu_runtime attribute must not be used"))
+    stale.resolve_preload_device = Mock(side_effect=AssertionError("stale core.gpu_runtime attribute must not be used"))
+    stale.get_runtime_status = Mock(side_effect=AssertionError("stale core.gpu_runtime attribute must not be used"))
+    monkeypatch.setattr(core_pkg, "gpu_runtime", stale, raising=False)
+
+    override_calls = []
+    override = ModuleType("core.gpu_runtime")
+    override.release_all = lambda: override_calls.append("release")
+    override.resolve_preload_device = lambda dev: override_calls.append(("preload", dev)) or "cpu"
+    override.get_runtime_status = lambda: {
+        "cuda_available": True,
+        "slots": {"reranker": {"loaded": True, "resident_device": "cuda:0", "resident_dtype": "float16"}},
+    }
+    monkeypatch.setitem(sys.modules, "core.gpu_runtime", override)
+
+    # All three consumers must read sys.modules["core.gpu_runtime"] via importlib, never core.gpu_runtime attr.
+    assert api._gpu_runtime_module() is override
+    api._release_gpu_runtime()
+    assert api._reranker_target_device(SimpleNamespace()) == "cuda:0"
+    assert preload_model._resolve_preload_device("auto") == "cpu"
+    status = bench_mod._gpu_runtime_status()
+    assert status["slots"]["reranker"]["resident_device"] == "cuda:0"
+    assert override_calls == ["release", ("preload", "auto")]
+
+    # Real snapshot() resident_device / resident_dtype schema populates measure_reranker_latency metadata
+    # even when the model stub has no .device / .dtype attributes.
+    monkeypatch.setattr(cfg, "CROSS_ENCODER_DEVICE", "auto", raising=False)
+    monkeypatch.setattr(cfg, "CROSS_ENCODER_DTYPE", "auto", raising=False)
+    monkeypatch.setattr(cfg, "CROSS_ENCODER_BATCH_SIZE", None, raising=False)
+    rt = bench_mod._collect_runtime_metadata(
+        SimpleNamespace(_cross_encoder=SimpleNamespace(), _cross_encoder_batch_size=lambda device=None: 8 if device != "cpu" else 4),
+        mock_cross_encoder=False,
+    )
+    assert rt["device"] == "cuda:0"
+    assert rt["dtype"] == "float16"
+    assert rt["batch_size"] == 8
+
+    # Setting sys.modules["core.gpu_runtime"] = None must behave like ImportError even when core.gpu_runtime attr exists.
+    monkeypatch.setitem(sys.modules, "core.gpu_runtime", None)
+    assert api._gpu_runtime_module() is None
+    api._release_gpu_runtime()
+    assert preload_model._resolve_preload_device("auto") == "cpu"
+    assert bench_mod._gpu_runtime_status() is None
 
 
 def test_lifespan_shutdown_releases_gpu_runtime_safely(monkeypatch):
@@ -350,11 +464,11 @@ def test_measure_reranker_latency_records_runtime_metadata_for_mock_and_gpu(monk
         assert isinstance(report["runtime"]["batch_size"], int) and report["runtime"]["batch_size"] >= 1
         json.dumps(report, allow_nan=False)
 
-        # 2. GPU runtime metadata path (no extra _get_cross_encoder calls).
+        # 2. GPU runtime metadata path (real snapshot() resident_device/resident_dtype schema, no extra _get_cross_encoder calls).
         fake_runtime = ModuleType("core.gpu_runtime")
         fake_runtime.get_runtime_status = lambda: {
             "cuda_available": True,
-            "slots": {"reranker": {"device": "cuda:0", "dtype": "float16"}},
+            "slots": {"reranker": {"loaded": True, "resident_device": "cuda:0", "resident_dtype": "float16"}},
         }
         monkeypatch.setitem(sys.modules, "core.gpu_runtime", fake_runtime)
         monkeypatch.setattr(cfg, "CROSS_ENCODER_DEVICE", "auto", raising=False)
