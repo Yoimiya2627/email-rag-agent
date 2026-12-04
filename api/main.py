@@ -128,9 +128,9 @@ def health():
 
 
 def _gpu_runtime_module():
+    import importlib
     try:
-        import core.gpu_runtime as gpu_runtime
-        return gpu_runtime
+        return importlib.import_module('core.gpu_runtime')
     except ImportError:
         return None
 
@@ -177,9 +177,10 @@ def _reranker_target_device(ce) -> str:
                 slots = status.get('slots') if isinstance(status.get('slots'), dict) else status
                 reranker_slot = slots.get('reranker') if isinstance(slots, dict) else None
                 if isinstance(reranker_slot, dict):
-                    label = _normalize_device_label(reranker_slot.get('device'))
-                    if label is not None:
-                        return label
+                    for key in ('resident_device', 'device', 'resolved_device'):
+                        label = _normalize_device_label(reranker_slot.get(key))
+                        if label is not None:
+                            return label
         except Exception:
             pass
     configured = str(getattr(cfg, 'CROSS_ENCODER_DEVICE', 'cpu') or 'cpu').strip().lower()
@@ -188,13 +189,9 @@ def _reranker_target_device(ce) -> str:
     return configured
 
 
-def _warm_cross_encoder_kernel(ce) -> bool:
-    """Run a tiny 1-pair kernel warmup only for non-CPU cross-encoders."""
+def _run_warmup_predict(ce) -> bool:
     predict = getattr(ce, 'predict', None)
     if ce is None or not callable(predict):
-        return False
-    device = _reranker_target_device(ce)
-    if not device or device == 'cpu' or device.startswith('cpu:'):
         return False
     pairs = [('warmup', 'warmup')]
     kwargs = {}
@@ -208,15 +205,48 @@ def _warm_cross_encoder_kernel(ce) -> bool:
             kwargs['show_progress_bar'] = False
     except (TypeError, ValueError):
         kwargs = {}
+    if kwargs:
+        try:
+            predict(pairs, **kwargs)
+            return True
+        except TypeError:
+            pass
+    predict(pairs)
+    return True
+
+
+def _warm_cross_encoder_kernel(ce) -> bool:
+    """Run a tiny 1-pair kernel warmup only for non-CPU cross-encoders."""
+    predict = getattr(ce, 'predict', None)
+    if ce is None or not callable(predict):
+        return False
+    gpu_runtime = _gpu_runtime_module()
+    coordinator = getattr(gpu_runtime, 'gpu_coordinator', None)
+    lease_fn = getattr(coordinator, 'lease', None)
+    is_torch_fn = getattr(gpu_runtime, 'is_torch_model', None)
+    if callable(lease_fn) and callable(is_torch_fn) and is_torch_fn(ce):
+        try:
+            with lease_fn(
+                'reranker',
+                configured_device=getattr(cfg, 'CROSS_ENCODER_DEVICE', 'cpu'),
+                configured_dtype=getattr(cfg, 'CROSS_ENCODER_DTYPE', 'auto'),
+                load_model=lambda dev, dt: ce,
+                current_model_fn=lambda dev, dt: ce,
+                priority=2,
+                release_to_cpu_on_exit=False,
+            ) as lease:
+                lease_device = _normalize_device_label(getattr(lease, 'device', None)) or 'cpu'
+                if lease_device == 'cpu' or lease_device.startswith('cpu:'):
+                    return False
+                return _run_warmup_predict(getattr(lease, 'model', ce))
+        except Exception as exc:
+            logger.warning('Warmup reranker kernel skipped error_type=%s', type(exc).__name__)
+            return False
+    device = _reranker_target_device(ce)
+    if not device or device == 'cpu' or device.startswith('cpu:'):
+        return False
     try:
-        if kwargs:
-            try:
-                predict(pairs, **kwargs)
-            except TypeError:
-                predict(pairs)
-        else:
-            predict(pairs)
-        return True
+        return _run_warmup_predict(ce)
     except Exception as exc:
         logger.warning('Warmup reranker kernel skipped error_type=%s', type(exc).__name__)
         return False

@@ -142,8 +142,9 @@ def _sanitize_json_value(value):
 
 
 def _gpu_runtime_status() -> dict | None:
+    import importlib
     try:
-        import core.gpu_runtime as gpu_runtime
+        gpu_runtime = importlib.import_module("core.gpu_runtime")
     except ImportError:
         return None
     getter = getattr(gpu_runtime, "get_runtime_status", None)
@@ -215,9 +216,10 @@ def _collect_runtime_metadata(reranker_mod=None, *, mock_cross_encoder: bool = F
                 if resolved_device is not None:
                     break
         if resolved_device is None and reranker_slot is not None:
-            resolved_device = _normalize_device_label(
-                reranker_slot.get("device") or reranker_slot.get("resolved_device")
-            )
+            for key in ("resident_device", "device", "resolved_device"):
+                resolved_device = _normalize_device_label(reranker_slot.get(key))
+                if resolved_device is not None:
+                    break
         if resolved_device is None:
             low_dev = configured_device.lower()
             resolved_device = "cpu" if low_dev in ("", "auto") else low_dev
@@ -232,7 +234,10 @@ def _collect_runtime_metadata(reranker_mod=None, *, mock_cross_encoder: bool = F
                 if resolved_dtype is not None:
                     break
         if resolved_dtype is None and reranker_slot is not None:
-            resolved_dtype = _normalize_dtype_label(reranker_slot.get("dtype"))
+            for key in ("resident_dtype", "dtype"):
+                resolved_dtype = _normalize_dtype_label(reranker_slot.get(key))
+                if resolved_dtype is not None:
+                    break
         if resolved_dtype is None:
             if configured_dtype in ("", "auto"):
                 resolved_dtype = "float16" if resolved_device.startswith("cuda") else "float32"
