@@ -1,7 +1,23 @@
 """Evidence display is independent of chat submission and approval controls."""
+from functools import lru_cache
 import hashlib
 import json
 from urllib.parse import urlencode
+
+from core.evidence import source_coverage
+
+
+@lru_cache(maxsize=512)
+def _ref_digest_from_items(items: tuple) -> str:
+    return hashlib.sha256(json.dumps(dict(items), sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _ref_digest(ref: dict) -> str:
+    try:
+        items = tuple(sorted(ref.items()))
+        return _ref_digest_from_items(items)
+    except TypeError:
+        return hashlib.sha256(json.dumps(ref, sort_keys=True).encode()).hexdigest()[:16]
 
 
 def _coverage_caption(st, coverage):
@@ -20,7 +36,6 @@ def _coverage_caption(st, coverage):
 def render_evidence(st,sources,metadata,get,post,key):
     refs = metadata.get('model_visible_evidence') or []
     cited = metadata.get('cited_evidence') or []
-    candidates = {(s['email_id'],s['chunk_id']):s for s in sources}
     entries = refs or [{'email_id':s['email_id'],'chunk_id':s['chunk_id']} for s in sources]
     if not entries:
         return
@@ -29,14 +44,17 @@ def render_evidence(st,sources,metadata,get,post,key):
         ordinal = st.selectbox('选择来源范围',list(range(len(entries))),key=key+'-source',
             format_func=lambda i:f"{entries[i]['email_id']}#{entries[i]['chunk_id']} · {entries[i].get('visible_start','?')}–{entries[i].get('visible_end','?')}")
         ref = entries[ordinal]
-        source = candidates.get((ref['email_id'],ref['chunk_id']),{})
+        target_email, target_chunk = ref['email_id'], ref['chunk_id']
+        source = next(
+            (s for s in reversed(sources) if s['email_id'] == target_email and s['chunk_id'] == target_chunk),
+            {},
+        )
         details = source.get('metadata') or {}
-        from core.evidence import source_coverage
         coverage = source_coverage(details)
         _coverage_caption(st,coverage)
         st.text(' · '.join(str(details.get(field,'')) for field in ('sender','date','subject')))
         st.caption('回答引用了此范围。' if ref in cited else '此条没有经过回答引用匹配；请核对正文。')
-        token = key+'-'+hashlib.sha256(json.dumps(ref,sort_keys=True).encode()).hexdigest()[:16]
+        token = key+'-'+_ref_digest(ref)
         valid = all(ref.get(field) is not None for field in ('source_version','visible_start','visible_end','visible_hash'))
         if not valid:
             st.caption('这条记录没有可验证的可见范围，以下仅为检索预览。')
