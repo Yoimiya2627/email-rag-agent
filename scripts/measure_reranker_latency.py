@@ -14,6 +14,7 @@ numbers as real latency.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import math
 import statistics
@@ -128,6 +129,147 @@ def summarize_timings(timings: Iterable[float]) -> dict:
     }
 
 
+def _sanitize_json_value(value):
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(v) for v in value]
+    return str(value)
+
+
+def _gpu_runtime_status() -> dict | None:
+    try:
+        import core.gpu_runtime as gpu_runtime
+    except ImportError:
+        return None
+    getter = getattr(gpu_runtime, "get_runtime_status", None)
+    if not callable(getter):
+        return None
+    try:
+        status = getter()
+        return _sanitize_json_value(status) if isinstance(status, dict) else None
+    except Exception:
+        return None
+
+
+def _normalize_device_label(value) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        label = value.strip().lower()
+    elif type(value).__name__ == "device" or isinstance(getattr(value, "type", None), str):
+        label = str(value).strip().lower()
+    else:
+        return None
+    if label.startswith(("cpu", "cuda", "mps", "xpu", "rocm")):
+        return label
+    return None
+
+
+def _normalize_dtype_label(value) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        label = value.strip().lower()
+    elif type(value).__name__ == "dtype":
+        label = str(value).strip().lower()
+    else:
+        return None
+    if label.startswith("torch."):
+        label = label[len("torch."):]
+    if label in ("float32", "fp32", "float", "float16", "fp16", "half", "bfloat16", "bf16", "auto"):
+        return label
+    return None
+
+
+def _collect_runtime_metadata(reranker_mod=None, *, mock_cross_encoder: bool = False) -> dict:
+    """Capture active device, dtype, and batch_size without triggering model loads."""
+    configured_device = str(getattr(cfg, "CROSS_ENCODER_DEVICE", "cpu") or "cpu").strip()
+    configured_dtype = str(getattr(cfg, "CROSS_ENCODER_DTYPE", "auto") or "auto").strip().lower()
+    configured_batch_size = getattr(cfg, "CROSS_ENCODER_BATCH_SIZE", None)
+    gpu_status = _gpu_runtime_status()
+
+    reranker_slot = None
+    if isinstance(gpu_status, dict):
+        slots = gpu_status.get("slots") if isinstance(gpu_status.get("slots"), dict) else gpu_status
+        if isinstance(slots, dict) and isinstance(slots.get("reranker"), dict):
+            reranker_slot = slots["reranker"]
+
+    model = getattr(reranker_mod, "_cross_encoder", None) if reranker_mod is not None else None
+    if mock_cross_encoder:
+        resolved_device = "mock"
+        resolved_dtype = "mock"
+    else:
+        resolved_device = None
+        if model is not None:
+            for candidate in (
+                getattr(model, "device", None),
+                getattr(model, "_target_device", None),
+                getattr(getattr(model, "model", None), "device", None),
+            ):
+                resolved_device = _normalize_device_label(candidate)
+                if resolved_device is not None:
+                    break
+        if resolved_device is None and reranker_slot is not None:
+            resolved_device = _normalize_device_label(
+                reranker_slot.get("device") or reranker_slot.get("resolved_device")
+            )
+        if resolved_device is None:
+            low_dev = configured_device.lower()
+            resolved_device = "cpu" if low_dev in ("", "auto") else low_dev
+
+        resolved_dtype = None
+        if model is not None:
+            for candidate in (
+                getattr(model, "dtype", None),
+                getattr(getattr(model, "model", None), "dtype", None),
+            ):
+                resolved_dtype = _normalize_dtype_label(candidate)
+                if resolved_dtype is not None:
+                    break
+        if resolved_dtype is None and reranker_slot is not None:
+            resolved_dtype = _normalize_dtype_label(reranker_slot.get("dtype"))
+        if resolved_dtype is None:
+            if configured_dtype in ("", "auto"):
+                resolved_dtype = "float16" if resolved_device.startswith("cuda") else "float32"
+            elif resolved_device.startswith("cpu") and configured_dtype in ("float16", "fp16", "half", "bfloat16", "bf16"):
+                resolved_dtype = "float32"
+            else:
+                resolved_dtype = configured_dtype
+
+    resolved_batch_size = None
+    batch_fn = getattr(reranker_mod, "_cross_encoder_batch_size", None) if reranker_mod is not None else None
+    if callable(batch_fn):
+        try:
+            params = inspect.signature(batch_fn).parameters
+            if "device" in params and resolved_device != "mock":
+                resolved_batch_size = batch_fn(device=resolved_device)
+            else:
+                resolved_batch_size = batch_fn()
+        except Exception:
+            resolved_batch_size = None
+    if resolved_batch_size is None:
+        if isinstance(configured_batch_size, int) and not isinstance(configured_batch_size, bool) and configured_batch_size >= 1:
+            resolved_batch_size = configured_batch_size
+        else:
+            resolved_batch_size = 4 if resolved_device.startswith("cpu") else 8
+
+    return {
+        "device": resolved_device,
+        "dtype": resolved_dtype,
+        "batch_size": resolved_batch_size,
+        "configured_device": configured_device,
+        "configured_dtype": configured_dtype,
+        "configured_batch_size": configured_batch_size,
+        "mock_cross_encoder": bool(mock_cross_encoder),
+        "gpu_runtime": gpu_status,
+    }
+
+
 def _apply_target(target: RerankerBenchmarkTarget) -> None:
     cfg.ENABLE_RERANKER = target.enable_reranker
     if target.backend != "none":
@@ -144,8 +286,11 @@ def measure_target(
 
     _apply_target(target)
     reranker_mod.reset_circuit_breaker()
-    if mock_cross_encoder and target.backend == "cross_encoder":
+    use_mock = bool(mock_cross_encoder and target.backend == "cross_encoder")
+    if use_mock:
         reranker_mod._cross_encoder = _MockCrossEncoder()
+        if hasattr(reranker_mod, "_cross_encoder_key"):
+            reranker_mod._cross_encoder_key = None
 
     timings, attempts = [], []
     for _ in range(runs):
@@ -162,6 +307,7 @@ def measure_target(
                 timings.append(elapsed)
 
     summary = summarize_timings(timings)
+    runtime_meta = _collect_runtime_metadata(reranker_mod, mock_cross_encoder=use_mock)
     return {
         "version": target.version,
         "enable_reranker": target.enable_reranker,
@@ -173,6 +319,7 @@ def measure_target(
         "disabled": sum(item['status']=='disabled' for item in attempts),
         "attempts": attempts,
         "latency_population": "successful_reranks_only" if target.enable_reranker else "disabled_baseline_only",
+        "runtime": runtime_meta,
         **summary,
     }
 
@@ -182,7 +329,7 @@ def load_testset(path: Path) -> list:
         return json.load(f)
 
 
-def main() -> None:
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--versions", default="V2,V7")
     parser.add_argument("--limit", type=int, default=10)
@@ -190,7 +337,7 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--output", default=str(OUTPUT_PATH))
     parser.add_argument("--mock-cross-encoder", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     targets = parse_versions(args.versions)
     testset = load_testset(TESTSET_PATH)
@@ -211,12 +358,17 @@ def main() -> None:
         "precision_deterministic": asdict(choose_reranker_policy("precision", allow_llm_reranker=False)),
         "precision_llm_reference": asdict(choose_reranker_policy("precision", allow_llm_reranker=True)),
     }
+    runtime_meta = _collect_runtime_metadata(
+        sys.modules.get("core.reranker"),
+        mock_cross_encoder=args.mock_cross_encoder,
+    )
     payload = {
         "benchmark": "reranker_latency",
         "mock_cross_encoder": args.mock_cross_encoder,
         "limit": args.limit,
         "candidate_count": args.candidate_count,
         "runs": args.runs,
+        "runtime": runtime_meta,
         "results": results,
         "policy": policy,
     }

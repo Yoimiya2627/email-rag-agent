@@ -77,6 +77,7 @@ async def lifespan(app):
             from agents.agent_loop import close_mcp_backend
             close_model_clients()
             close_mcp_backend()
+            _release_gpu_runtime()
 
 
 app = FastAPI(title='Email RAG API', version='1.1.0', lifespan=lifespan)
@@ -126,6 +127,101 @@ def health():
     return {'status': 'ok'}
 
 
+def _gpu_runtime_module():
+    try:
+        import core.gpu_runtime as gpu_runtime
+        return gpu_runtime
+    except ImportError:
+        return None
+
+
+def _release_gpu_runtime():
+    gpu_runtime = _gpu_runtime_module()
+    release = getattr(gpu_runtime, 'release_all', None)
+    if callable(release):
+        try:
+            release()
+        except Exception as exc:
+            logger.warning('GPU runtime release failed error_type=%s', type(exc).__name__)
+
+
+def _normalize_device_label(value) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        label = value.strip().lower()
+    elif type(value).__name__ == 'device' or isinstance(getattr(value, 'type', None), str):
+        label = str(value).strip().lower()
+    else:
+        return None
+    if label.startswith(('cpu', 'cuda', 'mps', 'xpu', 'rocm')):
+        return label
+    return None
+
+
+def _reranker_target_device(ce) -> str:
+    for candidate in (
+        getattr(ce, 'device', None),
+        getattr(ce, '_target_device', None),
+        getattr(getattr(ce, 'model', None), 'device', None),
+    ):
+        label = _normalize_device_label(candidate)
+        if label is not None:
+            return label
+    gpu_runtime = _gpu_runtime_module()
+    get_status = getattr(gpu_runtime, 'get_runtime_status', None)
+    if callable(get_status):
+        try:
+            status = get_status()
+            if isinstance(status, dict):
+                slots = status.get('slots') if isinstance(status.get('slots'), dict) else status
+                reranker_slot = slots.get('reranker') if isinstance(slots, dict) else None
+                if isinstance(reranker_slot, dict):
+                    label = _normalize_device_label(reranker_slot.get('device'))
+                    if label is not None:
+                        return label
+        except Exception:
+            pass
+    configured = str(getattr(cfg, 'CROSS_ENCODER_DEVICE', 'cpu') or 'cpu').strip().lower()
+    if configured in ('', 'cpu', 'auto') or configured.startswith('cpu:'):
+        return 'cpu'
+    return configured
+
+
+def _warm_cross_encoder_kernel(ce) -> bool:
+    """Run a tiny 1-pair kernel warmup only for non-CPU cross-encoders."""
+    predict = getattr(ce, 'predict', None)
+    if ce is None or not callable(predict):
+        return False
+    device = _reranker_target_device(ce)
+    if not device or device == 'cpu' or device.startswith('cpu:'):
+        return False
+    pairs = [('warmup', 'warmup')]
+    kwargs = {}
+    try:
+        import inspect
+        params = inspect.signature(predict).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if has_var_kw or 'batch_size' in params:
+            kwargs['batch_size'] = 1
+        if has_var_kw or 'show_progress_bar' in params:
+            kwargs['show_progress_bar'] = False
+    except (TypeError, ValueError):
+        kwargs = {}
+    try:
+        if kwargs:
+            try:
+                predict(pairs, **kwargs)
+            except TypeError:
+                predict(pairs)
+        else:
+            predict(pairs)
+        return True
+    except Exception as exc:
+        logger.warning('Warmup reranker kernel skipped error_type=%s', type(exc).__name__)
+        return False
+
+
 def _warm_components():
     # Explicit warmup may load local/downloaded embedding/reranker weights; it does not
     # send prompts to the model provider or open an OAuth authorization flow.
@@ -139,7 +235,8 @@ def _warm_components():
         if (getattr(cfg, 'ENABLE_RERANKER', False)
                 and str(getattr(cfg, 'RERANKER_BACKEND', 'cross_encoder')).lower() == 'cross_encoder'):
             from core.reranker import _get_cross_encoder
-            _get_cross_encoder()
+            ce = _get_cross_encoder()
+            _warm_cross_encoder_kernel(ce)
             components['reranker'] = 'initialized'
         if getattr(cfg, 'ENABLE_BM25', False):
             import core.retriever as retriever_mod

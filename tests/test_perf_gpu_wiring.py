@@ -1,0 +1,445 @@
+"""Phase 2 GPU wiring, preload safety, lifespan cleanup, provenance & config tests."""
+from __future__ import annotations
+
+import ast
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from fastapi.testclient import TestClient
+
+import api.main as api
+import config.settings as cfg
+from agents.eval_contract import SAFE_CONFIG_FIELDS, effective_config
+from scripts import evaluate_context_recall as recall_mod
+from scripts import measure_reranker_latency as bench_mod
+from scripts import paired_acceptance as paired_mod
+from scripts import preload_model
+
+ROOT = Path(__file__).resolve().parents[1]
+
+GPU_PROVENANCE_KEYS = (
+    "CROSS_ENCODER_BATCH_SIZE",
+    "EMBEDDING_DTYPE",
+    "CROSS_ENCODER_DTYPE",
+    "GPU_VRAM_HEADROOM_MB",
+    "GPU_BULK_EMBED_THRESHOLD",
+    "GPU_EMBEDDING_BATCH_SIZE",
+)
+
+
+class _FakeTorchDevice:
+    def __init__(self, spec: str):
+        self._spec = spec
+        self.type = spec.split(":", 1)[0]
+
+    def __str__(self) -> str:
+        return self._spec
+
+
+class _FakeDtype:
+    def __init__(self, name: str):
+        self._name = name
+
+    def __str__(self) -> str:
+        return self._name
+
+
+_FakeDtype.__name__ = "dtype"
+
+
+# ── 1. scripts/preload_model.py ─────────────────────────────────────────────
+
+
+def test_preload_model_resolves_auto_to_cpu_without_gpu_runtime(monkeypatch):
+    calls = []
+    fake_st = SimpleNamespace(
+        SentenceTransformer=lambda name, **kwargs: (
+            calls.append((name, dict(kwargs)))
+            or SimpleNamespace(encode=lambda *a, **k: None)
+        )
+    )
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_st)
+    monkeypatch.setitem(sys.modules, "core.gpu_runtime", None)
+    monkeypatch.setattr(preload_model.cfg, "EMBEDDING_MODEL", "fixture/bge-m3")
+    monkeypatch.setattr(preload_model.cfg, "EMBEDDING_MODEL_REVISION", None, raising=False)
+    monkeypatch.setattr(preload_model.cfg, "EMBEDDING_DEVICE", "auto")
+
+    preload_model.main()
+    assert calls == [("fixture/bge-m3", {"device": "cpu"})]
+    assert calls[0][1]["device"] != "auto"
+
+
+def test_preload_model_preserves_exact_cpu_kwargs_and_delegates_to_gpu_runtime(monkeypatch):
+    calls = []
+    fake_st = SimpleNamespace(
+        SentenceTransformer=lambda name, **kwargs: (
+            calls.append((name, dict(kwargs)))
+            or SimpleNamespace(encode=lambda *a, **k: None)
+        )
+    )
+    runtime_calls = []
+    fake_runtime = ModuleType("core.gpu_runtime")
+    fake_runtime.resolve_preload_device = lambda dev: (
+        runtime_calls.append(dev) or ("cpu" if str(dev).lower() in ("", "cpu", "auto") else "cuda:0")
+    )
+
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_st)
+    monkeypatch.setitem(sys.modules, "core.gpu_runtime", fake_runtime)
+    monkeypatch.setattr(preload_model.cfg, "EMBEDDING_MODEL", "fixture/model")
+    monkeypatch.setattr(preload_model.cfg, "EMBEDDING_MODEL_REVISION", "rev-abc")
+    monkeypatch.setattr(preload_model.cfg, "EMBEDDING_DEVICE", "cpu")
+
+    preload_model.main()
+    assert runtime_calls == ["cpu"]
+    assert calls == [("fixture/model", {"device": "cpu", "revision": "rev-abc"})]
+
+    # When configured as "auto", gpu_runtime.resolve_preload_device still resolves to "cpu".
+    calls.clear()
+    runtime_calls.clear()
+    monkeypatch.setattr(preload_model.cfg, "EMBEDDING_DEVICE", "auto")
+    preload_model.main()
+    assert runtime_calls == ["auto"]
+    assert calls == [("fixture/model", {"device": "cpu", "revision": "rev-abc"})]
+
+
+# ── 2. api/main.py warmup & lifespan GPU release ────────────────────────────
+
+
+def test_warm_components_preserves_order_and_skips_cpu_or_object_predict(monkeypatch):
+    monkeypatch.setattr(cfg, "ENABLE_RERANKER", True)
+    monkeypatch.setattr(cfg, "RERANKER_BACKEND", "cross_encoder", raising=False)
+    monkeypatch.setattr(cfg, "CROSS_ENCODER_DEVICE", "cpu", raising=False)
+    monkeypatch.setattr(cfg, "ENABLE_BM25", True)
+
+    calls = []
+    cpu_predict = Mock(return_value=[0.5])
+    cpu_encoder = SimpleNamespace(device=_FakeTorchDevice("cpu"), predict=cpu_predict)
+
+    monkeypatch.setattr(api, "verify_collection_readiness", lambda: calls.append("verify") or {"chunk_count": 3})
+    monkeypatch.setattr("core.embedder.embed_texts", lambda texts: calls.append("embed") or [[0.0]])
+    monkeypatch.setattr("core.generator._get_client", lambda: calls.append("client") or object())
+    monkeypatch.setattr("core.reranker._get_cross_encoder", lambda: calls.append("reranker") or cpu_encoder)
+    monkeypatch.setattr("core.retriever._get_bm25_index", lambda: calls.append("bm25") or ("idx", [], []))
+
+    result = api._warm_components()
+    assert calls == ["verify", "embed", "client", "reranker", "bm25"]
+    assert result["reranker"] == "initialized"
+    assert result["lexical_index"] == "initialized"
+    cpu_predict.assert_not_called()
+
+    # Even when configured as "auto", a cross-encoder that fell back to CPU must not run kernel warmup.
+    calls.clear()
+    monkeypatch.setattr(cfg, "CROSS_ENCODER_DEVICE", "auto", raising=False)
+    api._warm_components()
+    assert calls == ["verify", "embed", "client", "reranker", "bm25"]
+    cpu_predict.assert_not_called()
+
+    # Bare object() mock without .predict also succeeds cleanly.
+    calls.clear()
+    monkeypatch.setattr("core.reranker._get_cross_encoder", lambda: calls.append("reranker") or object())
+    assert api._warm_components()["reranker"] == "initialized"
+    assert calls == ["verify", "embed", "client", "reranker", "bm25"]
+
+
+def test_warm_components_runs_one_pair_kernel_warmup_for_gpu_reranker(monkeypatch):
+    monkeypatch.setattr(cfg, "ENABLE_RERANKER", True)
+    monkeypatch.setattr(cfg, "RERANKER_BACKEND", "cross_encoder", raising=False)
+    monkeypatch.setattr(cfg, "CROSS_ENCODER_DEVICE", "auto", raising=False)
+    monkeypatch.setattr(cfg, "ENABLE_BM25", True)
+
+    calls = []
+    predict_calls = []
+
+    class GpuCrossEncoder:
+        device = _FakeTorchDevice("cuda:0")
+
+        def predict(self, pairs, batch_size=32, show_progress_bar=None):
+            predict_calls.append((list(pairs), batch_size, show_progress_bar))
+            return [0.1]
+
+    monkeypatch.setattr(api, "verify_collection_readiness", lambda: calls.append("verify") or {"chunk_count": 3})
+    monkeypatch.setattr("core.embedder.embed_texts", lambda texts: calls.append("embed") or [[0.0]])
+    monkeypatch.setattr("core.generator._get_client", lambda: calls.append("client") or object())
+    monkeypatch.setattr("core.reranker._get_cross_encoder", lambda: calls.append("reranker") or GpuCrossEncoder())
+    monkeypatch.setattr("core.retriever._get_bm25_index", lambda: calls.append("bm25") or ("idx", [], []))
+
+    result = api._warm_components()
+    assert calls == ["verify", "embed", "client", "reranker", "bm25"]
+    assert result["reranker"] == "initialized"
+    assert predict_calls == [([("warmup", "warmup")], 1, False)]
+
+    # Minimal 1-arg predict stub detected via gpu_runtime.get_runtime_status() also works.
+    minimal_calls = []
+    fake_runtime = ModuleType("core.gpu_runtime")
+    fake_runtime.get_runtime_status = lambda: {"slots": {"reranker": {"device": "cuda:0"}}}
+    monkeypatch.setitem(sys.modules, "core.gpu_runtime", fake_runtime)
+    monkeypatch.setattr(
+        "core.reranker._get_cross_encoder",
+        lambda: SimpleNamespace(predict=lambda pairs: minimal_calls.append(list(pairs)) or [0.0]),
+    )
+    assert api._warm_components()["reranker"] == "initialized"
+    assert minimal_calls == [[("warmup", "warmup")]]
+
+    # Kernel warmup failure is logged and swallowed rather than breaking startup.
+    monkeypatch.setattr(
+        "core.reranker._get_cross_encoder",
+        lambda: SimpleNamespace(device="cuda:0", predict=Mock(side_effect=RuntimeError("transient"))),
+    )
+    assert api._warm_components()["reranker"] == "initialized"
+
+
+def test_lifespan_shutdown_releases_gpu_runtime_safely(monkeypatch):
+    released = []
+    fake_runtime = ModuleType("core.gpu_runtime")
+    fake_runtime.release_all = lambda: released.append("released")
+
+    monkeypatch.setitem(sys.modules, "core.gpu_runtime", fake_runtime)
+    monkeypatch.setattr(cfg, "WARMUP_ON_START", False)
+    monkeypatch.setattr(cfg, "MAIL_SCHEDULER_ENABLED", False)
+    monkeypatch.setattr(api, "_jobs", None)
+    monkeypatch.setattr(api, "validate_chroma_path", lambda path: path)
+    monkeypatch.setattr("core.model_clients.close_model_clients", lambda: None)
+    monkeypatch.setattr("agents.agent_loop.close_mcp_backend", lambda: None)
+
+    with TestClient(api.app) as client:
+        assert client.get("/health").status_code == 200
+        assert released == []
+    assert released == ["released"]
+
+    # Missing core.gpu_runtime (ImportError) must shut down cleanly without raising.
+    monkeypatch.setitem(sys.modules, "core.gpu_runtime", None)
+    with TestClient(api.app) as client:
+        assert client.get("/health").status_code == 200
+
+    # Active requests guard: do not release while admission.active > 0.
+    released.clear()
+    monkeypatch.setitem(sys.modules, "core.gpu_runtime", fake_runtime)
+    with api.admission.slot():
+        with TestClient(api.app) as client:
+            assert client.get("/health").status_code == 200
+    assert released == []
+
+
+# ── 3. Provenance & Benchmark Scripts ───────────────────────────────────────
+
+
+def test_eval_contract_allowlists_gpu_and_batch_settings_without_secrets():
+    for key in GPU_PROVENANCE_KEYS:
+        assert key in SAFE_CONFIG_FIELDS
+
+    settings = SimpleNamespace(
+        EMBEDDING_DEVICE="auto",
+        CROSS_ENCODER_DEVICE="auto",
+        CROSS_ENCODER_BATCH_SIZE=8,
+        EMBEDDING_DTYPE="auto",
+        CROSS_ENCODER_DTYPE="float16",
+        GPU_VRAM_HEADROOM_MB=256,
+        GPU_BULK_EMBED_THRESHOLD=16,
+        GPU_EMBEDDING_BATCH_SIZE=16,
+        DEEPSEEK_API_KEY="SECRET-VALUE",
+    )
+    out = effective_config(settings)
+    assert out["CROSS_ENCODER_BATCH_SIZE"] == 8
+    assert out["EMBEDDING_DTYPE"] == "auto"
+    assert out["CROSS_ENCODER_DTYPE"] == "float16"
+    assert out["GPU_VRAM_HEADROOM_MB"] == 256
+    assert out["GPU_BULK_EMBED_THRESHOLD"] == 16
+    assert out["GPU_EMBEDDING_BATCH_SIZE"] == 16
+    assert "SECRET-VALUE" not in json.dumps(out)
+
+    # Works when new attributes are absent on legacy settings objects.
+    minimal = effective_config(SimpleNamespace(EMBEDDING_DEVICE="cpu"))
+    assert minimal["EMBEDDING_DEVICE"] == "cpu"
+    assert "CROSS_ENCODER_BATCH_SIZE" not in minimal
+
+
+def test_paired_acceptance_setting_names_include_gpu_fields(monkeypatch, tmp_path):
+    for key in GPU_PROVENANCE_KEYS:
+        assert key in paired_mod.SETTING_NAMES
+
+    corpus = tmp_path / "emails.json"
+    corpus.write_text("[]", encoding="utf-8")
+    gold = tmp_path / "gold.json"
+    gold.write_text('[{"id":"a","question":"q","gold_chunk_ids":["c1"]}]', encoding="utf-8")
+
+    fake_cfg = SimpleNamespace(
+        DEEPSEEK_BASE_URL="https://example.test/v1",
+        EMBEDDING_DEVICE="auto",
+        EMBEDDING_DTYPE="auto",
+        CROSS_ENCODER_DEVICE="auto",
+        CROSS_ENCODER_DTYPE="float16",
+        CROSS_ENCODER_BATCH_SIZE=8,
+        GPU_VRAM_HEADROOM_MB=256,
+        GPU_BULK_EMBED_THRESHOLD=16,
+        GPU_EMBEDDING_BATCH_SIZE=16,
+    )
+    fake_rt = SimpleNamespace(
+        cfg=fake_cfg,
+        corpus_path=corpus,
+        current_index_manifest=lambda: None,
+        get_corpus_revision=lambda: "rev-1",
+    )
+    monkeypatch.setattr(paired_mod, "_source_hashes", lambda _root: {"a.py": "0" * 64})
+    monkeypatch.setattr(
+        paired_mod.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(stdout="deadbeef\n"),
+    )
+    meta = paired_mod._metadata(tmp_path, gold, fake_rt, datetime(2026, 11, 2, 12, tzinfo=timezone.utc))
+    snapshot = meta["settings"]
+    assert snapshot["CROSS_ENCODER_BATCH_SIZE"] == 8
+    assert snapshot["EMBEDDING_DTYPE"] == "auto"
+    assert snapshot["CROSS_ENCODER_DTYPE"] == "float16"
+    assert snapshot["GPU_VRAM_HEADROOM_MB"] == 256
+    assert snapshot["GPU_BULK_EMBED_THRESHOLD"] == 16
+    assert snapshot["GPU_EMBEDDING_BATCH_SIZE"] == 16
+
+    # Missing GPU attributes degrade safely to None.
+    fake_rt.cfg = SimpleNamespace(DEEPSEEK_BASE_URL="https://example.test/v1", EMBEDDING_DEVICE="cpu")
+    legacy_snapshot = paired_mod._metadata(tmp_path, gold, fake_rt, datetime(2026, 11, 2, 12, tzinfo=timezone.utc))["settings"]
+    assert legacy_snapshot["EMBEDDING_DEVICE"] == "cpu"
+    assert legacy_snapshot["CROSS_ENCODER_BATCH_SIZE"] is None
+
+
+def test_evaluate_context_recall_run_metadata_includes_gpu_settings(monkeypatch, tmp_path):
+    gold = tmp_path / "gold.json"
+    gold.write_text('[{"question":"q","gold_chunk_ids":["c1"]}]', encoding="utf-8")
+
+    monkeypatch.setattr(cfg, "EMBEDDING_DEVICE", "auto", raising=False)
+    monkeypatch.setattr(cfg, "CROSS_ENCODER_DEVICE", "auto", raising=False)
+    monkeypatch.setattr(cfg, "CROSS_ENCODER_BATCH_SIZE", 8, raising=False)
+    monkeypatch.setattr(cfg, "EMBEDDING_DTYPE", "auto", raising=False)
+    monkeypatch.setattr(cfg, "CROSS_ENCODER_DTYPE", "float16", raising=False)
+
+    meta = recall_mod._run_metadata(datetime(2026, 11, 2, 12, tzinfo=timezone.utc), gold)
+    settings = meta["settings"]
+    assert settings["EMBEDDING_DEVICE"] == "auto"
+    assert settings["CROSS_ENCODER_DEVICE"] == "auto"
+    assert settings["CROSS_ENCODER_BATCH_SIZE"] == 8
+    assert settings["EMBEDDING_DTYPE"] == "auto"
+    assert settings["CROSS_ENCODER_DTYPE"] == "float16"
+    assert "API_KEY" not in json.dumps(meta)
+
+
+def test_measure_reranker_latency_records_runtime_metadata_for_mock_and_gpu(monkeypatch, tmp_path):
+    import core.reranker as reranker_mod
+
+    cases = bench_mod.build_cases([{"question": "budget?", "ground_truth": "Q3 budget approved"}], limit=1, candidate_count=2)
+
+    # 1. Mock cross-encoder path stays compatible and JSON-serializable.
+    monkeypatch.setattr(cfg, "ENABLE_RERANKER", getattr(cfg, "ENABLE_RERANKER", False))
+    monkeypatch.setattr(cfg, "RERANKER_BACKEND", getattr(cfg, "RERANKER_BACKEND", "cross_encoder"))
+    orig_ce = getattr(reranker_mod, "_cross_encoder", None)
+    orig_key = getattr(reranker_mod, "_cross_encoder_key", None)
+    try:
+        monkeypatch.setattr(cfg, "CROSS_ENCODER_DEVICE", "cpu", raising=False)
+        monkeypatch.setattr(cfg, "CROSS_ENCODER_DTYPE", "auto", raising=False)
+        monkeypatch.setattr(cfg, "CROSS_ENCODER_BATCH_SIZE", None, raising=False)
+        report = bench_mod.measure_target(
+            bench_mod.RERANKER_TARGETS["V7"], cases, runs=1, mock_cross_encoder=True
+        )
+        assert report["succeeded"] == 1
+        assert report["runtime"]["device"] == "mock"
+        assert report["runtime"]["dtype"] == "mock"
+        assert report["runtime"]["mock_cross_encoder"] is True
+        assert isinstance(report["runtime"]["batch_size"], int) and report["runtime"]["batch_size"] >= 1
+        json.dumps(report, allow_nan=False)
+
+        # 2. GPU runtime metadata path (no extra _get_cross_encoder calls).
+        fake_runtime = ModuleType("core.gpu_runtime")
+        fake_runtime.get_runtime_status = lambda: {
+            "cuda_available": True,
+            "slots": {"reranker": {"device": "cuda:0", "dtype": "float16"}},
+        }
+        monkeypatch.setitem(sys.modules, "core.gpu_runtime", fake_runtime)
+        monkeypatch.setattr(cfg, "CROSS_ENCODER_DEVICE", "auto", raising=False)
+        monkeypatch.setattr(cfg, "CROSS_ENCODER_DTYPE", "auto", raising=False)
+        monkeypatch.setattr(cfg, "CROSS_ENCODER_BATCH_SIZE", 8, raising=False)
+
+        gpu_model = SimpleNamespace(
+            device=_FakeTorchDevice("cuda:0"),
+            model=SimpleNamespace(device=_FakeTorchDevice("cuda:0"), dtype=_FakeDtype("torch.float16")),
+            predict=lambda pairs, **kw: [float(i) for i in range(len(pairs))],
+        )
+        reranker_mod._cross_encoder = gpu_model
+        monkeypatch.setattr(reranker_mod, "_get_cross_encoder", lambda: gpu_model)
+
+        gpu_report = bench_mod.measure_target(
+            bench_mod.RERANKER_TARGETS["V7"], cases, runs=1, mock_cross_encoder=False
+        )
+        assert gpu_report["succeeded"] == 1
+        rt = gpu_report["runtime"]
+        assert rt["device"] == "cuda:0"
+        assert rt["dtype"] == "float16"
+        assert rt["batch_size"] == 8
+        assert rt["configured_device"] == "auto"
+        assert rt["configured_dtype"] == "auto"
+        assert rt["configured_batch_size"] == 8
+        assert rt["mock_cross_encoder"] is False
+        assert rt["gpu_runtime"]["cuda_available"] is True
+        json.dumps(gpu_report, allow_nan=False)
+
+        # 3. main() writes top-level and per-target runtime metadata cleanly.
+        output = tmp_path / "reranker_latency.json"
+        monkeypatch.setattr(
+            bench_mod,
+            "load_testset",
+            lambda _path: [{"question": "budget?", "ground_truth": "Q3 budget approved"}],
+        )
+        bench_mod.main(
+            ["--versions", "V2,V7", "--limit", "1", "--candidate-count", "2", "--runs", "1",
+             "--mock-cross-encoder", "--output", str(output)]
+        )
+        saved = json.loads(output.read_text(encoding="utf-8"))
+        assert saved["runtime"]["device"] == "mock"
+        assert saved["runtime"]["dtype"] == "mock"
+        assert len(saved["results"]) == 2
+        assert "runtime" in saved["results"][1]
+    finally:
+        reranker_mod._cross_encoder = orig_ce
+        if hasattr(reranker_mod, "_cross_encoder_key"):
+            reranker_mod._cross_encoder_key = orig_key
+        reranker_mod.reset_circuit_breaker()
+
+
+# ── 4. .env.example & Python 3.10 AST compatibility ─────────────────────────
+
+
+def test_env_example_documents_gpu_settings_with_safe_cpu_defaults():
+    lines = (ROOT / ".env.example").read_text(encoding="utf-8").splitlines()
+    entries = {}
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        entries[key.strip()] = value.strip()
+
+    assert entries["EMBEDDING_DEVICE"] == "cpu"
+    assert entries["CROSS_ENCODER_DEVICE"] == "cpu"
+    assert entries["EMBEDDING_DTYPE"] == "auto"
+    assert entries["CROSS_ENCODER_DTYPE"] == "auto"
+    assert entries["CROSS_ENCODER_BATCH_SIZE"] == ""
+    assert entries["GPU_VRAM_HEADROOM_MB"] == "256"
+    assert entries["GPU_BULK_EMBED_THRESHOLD"] == "16"
+    assert entries["GPU_EMBEDDING_BATCH_SIZE"] == "16"
+
+
+def test_gpu_wiring_files_parse_under_python_310_ast():
+    owned_py_files = (
+        "api/main.py",
+        "scripts/preload_model.py",
+        "agents/eval_contract.py",
+        "scripts/paired_acceptance.py",
+        "scripts/evaluate_context_recall.py",
+        "scripts/measure_reranker_latency.py",
+        "tests/test_perf_gpu_wiring.py",
+    )
+    for rel in owned_py_files:
+        source = (ROOT / rel).read_text(encoding="utf-8")
+        ast.parse(source, filename=rel, feature_version=(3, 10))
