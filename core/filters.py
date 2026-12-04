@@ -15,6 +15,511 @@ LABEL_REQUEST_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Curated brand / product / platform -> canonical RFC From header match tokens.
+# Used ONLY for non-address, non-domain brand tokens; explicit email addresses,
+# domains, and person names remain strictly fail-closed.
+_BRAND_SENDER_ALIASES: dict[str, tuple[str, ...]] = {
+    "app store": ("app store", "appstore", "apple", "itunes", "icloud"),
+    "appstore": ("appstore", "app store", "apple", "itunes", "icloud"),
+    "apple store": ("apple store", "apple", "app store", "appstore", "itunes", "icloud"),
+    "apple pay": ("apple pay", "apple", "app store", "itunes", "icloud"),
+    "apple": ("apple", "app store", "appstore", "itunes", "icloud"),
+    "icloud": ("icloud", "apple", "itunes", "app store"),
+    "itunes": ("itunes", "apple", "app store", "icloud"),
+    "苹果": ("苹果", "apple", "app store", "appstore", "itunes", "icloud"),
+    "苹果商店": ("苹果商店", "apple", "app store", "appstore", "itunes", "icloud"),
+    "苹果应用商店": ("苹果应用商店", "apple", "app store", "appstore", "itunes", "icloud"),
+    "chatgpt": ("chatgpt", "openai"),
+    "openai": ("openai", "chatgpt"),
+    "微信": ("微信", "wechat", "weixin", "tencent", "tenpay"),
+    "微信支付": ("微信支付", "微信", "wechat", "weixin", "tencent", "tenpay"),
+    "wechat": ("wechat", "weixin", "微信", "tencent", "tenpay"),
+    "wechat pay": ("wechat pay", "wechat", "weixin", "微信", "tencent", "tenpay"),
+    "支付宝": ("支付宝", "alipay", "antgroup", "alibaba"),
+    "alipay": ("alipay", "支付宝", "antgroup", "alibaba"),
+    "淘宝": ("淘宝", "taobao", "tmall", "alibaba"),
+    "天猫": ("天猫", "tmall", "taobao", "alibaba"),
+    "taobao": ("taobao", "淘宝", "tmall", "alibaba"),
+    "tmall": ("tmall", "天猫", "taobao", "alibaba"),
+    "京东": ("京东", "jd.com", "jingdong"),
+    "jingdong": ("jingdong", "京东", "jd.com"),
+    "拼多多": ("拼多多", "pinduoduo"),
+    "滴滴": ("滴滴", "didi", "didiglobal", "xiaojukeji"),
+    "didi": ("didi", "滴滴", "didiglobal", "xiaojukeji"),
+    "美团": ("美团", "meituan"),
+    "meituan": ("meituan", "美团"),
+    "steam": ("steam", "steampowered", "valve"),
+    "github": ("github",),
+    "gitlab": ("gitlab",),
+    "youtube": ("youtube", "google"),
+    "gmail": ("gmail", "google"),
+    "google play": ("google play", "googleplay", "google"),
+    "google cloud": ("google cloud", "google"),
+    "谷歌": ("谷歌", "google"),
+    "aws": ("aws", "amazonaws", "amazon"),
+    "amazon web services": ("amazon web services", "aws", "amazonaws", "amazon"),
+    "亚马逊": ("亚马逊", "amazon", "amazonaws"),
+    "azure": ("azure", "microsoft"),
+    "xbox": ("xbox", "microsoft"),
+    "outlook": ("outlook", "microsoft"),
+    "office 365": ("office 365", "microsoft"),
+    "microsoft 365": ("microsoft 365", "microsoft"),
+    "微软": ("微软", "microsoft", "outlook", "azure", "xbox"),
+    "claude": ("claude", "anthropic"),
+    "anthropic": ("anthropic", "claude"),
+    "cursor": ("cursor", "anysphere"),
+    "notion": ("notion", "makenotion"),
+    "slack": ("slack",),
+    "zoom": ("zoom",),
+    "spotify": ("spotify",),
+    "netflix": ("netflix",),
+    "paypal": ("paypal", "贝宝"),
+    "贝宝": ("贝宝", "paypal"),
+    "stripe": ("stripe",),
+    "linkedin": ("linkedin", "领英"),
+    "领英": ("领英", "linkedin"),
+    "bilibili": ("bilibili", "哔哩哔哩", "b站"),
+    "哔哩哔哩": ("哔哩哔哩", "bilibili", "b站"),
+    "b站": ("b站", "bilibili", "哔哩哔哩"),
+    "网易": ("网易", "netease", "163.com", "126.com"),
+    "网易云音乐": ("网易云音乐", "网易", "netease", "163.com"),
+    "腾讯": ("腾讯", "tencent", "qq.com"),
+    "阿里云": ("阿里云", "aliyun", "alibabacloud", "alibaba"),
+    "腾讯云": ("腾讯云", "tencent", "qcloud"),
+    "华为": ("华为", "huawei"),
+    "华为云": ("华为云", "huawei", "huaweicloud"),
+    "飞书": ("飞书", "feishu", "larksuite", "bytedance"),
+    "抖音": ("抖音", "douyin", "bytedance"),
+    "字节跳动": ("字节跳动", "bytedance", "feishu", "larksuite"),
+    "playstation": ("playstation", "sony"),
+    "psn": ("psn", "playstation", "sony"),
+    "nintendo": ("nintendo", "任天堂"),
+    "任天堂": ("任天堂", "nintendo"),
+    "招商银行": ("招商银行", "招行", "cmbchina"),
+    "招行": ("招行", "招商银行", "cmbchina"),
+    "工商银行": ("工商银行", "工行", "icbc"),
+    "工行": ("工行", "工商银行", "icbc"),
+    "建设银行": ("建设银行", "建行", "ccb.com"),
+    "建行": ("建行", "建设银行", "ccb.com"),
+    "农业银行": ("农业银行", "农行", "abchina"),
+    "农行": ("农行", "农业银行", "abchina"),
+    "中国银行": ("中国银行", "中行", "bankofchina", "boc.cn"),
+    "中行": ("中行", "中国银行", "bankofchina", "boc.cn"),
+    "顺丰": ("顺丰", "sf-express"),
+}
+
+# Unambiguous brand keys safe to detect in free-text queries (excluding common
+# nouns such as "苹果" alone which could refer to the fruit).
+_BRAND_QUERY_KEYS: tuple[str, ...] = tuple(
+    sorted(
+        (key for key in _BRAND_SENDER_ALIASES if key not in {"苹果", "apple", "psn", "招行", "工行", "建行", "农行", "中行"}),
+        key=len,
+        reverse=True,
+    )
+)
+
+_BRAND_QUERY_ENRICHMENT: dict[str, tuple[str, ...]] = {
+    "app store": ("apple",),
+    "appstore": ("apple",),
+    "apple store": ("apple",),
+    "apple pay": ("apple",),
+    "icloud": ("apple",),
+    "itunes": ("apple",),
+    "苹果商店": ("apple", "app store"),
+    "苹果应用商店": ("apple", "app store"),
+    "chatgpt": ("openai",),
+    "微信": ("wechat", "tencent"),
+    "微信支付": ("wechat", "tencent"),
+    "支付宝": ("alipay",),
+    "淘宝": ("taobao",),
+    "天猫": ("tmall",),
+    "滴滴": ("didi",),
+    "美团": ("meituan",),
+    "京东": ("jingdong",),
+    "哔哩哔哩": ("bilibili",),
+    "b站": ("bilibili",),
+    "谷歌": ("google",),
+    "google play": ("google",),
+    "google cloud": ("google",),
+    "youtube": ("google",),
+    "aws": ("amazon",),
+    "amazon web services": ("amazon", "aws"),
+    "亚马逊": ("amazon",),
+    "微软": ("microsoft",),
+    "azure": ("microsoft",),
+    "xbox": ("microsoft",),
+    "office 365": ("microsoft",),
+    "microsoft 365": ("microsoft",),
+    "claude": ("anthropic",),
+    "cursor": ("anysphere",),
+    "notion": ("makenotion",),
+    "playstation": ("sony",),
+    "任天堂": ("nintendo",),
+    "飞书": ("feishu", "larksuite"),
+    "招商银行": ("cmbchina",),
+    "工商银行": ("icbc",),
+    "顺丰": ("sf-express",),
+}
+
+_SERVICE_SENDER_EN_RE = re.compile(
+    r"\b(?:store|cloud|pay|app|bank|shop|mall|music|video|games|gaming|play|plus|"
+    r"labs|studio|tech|inc|corp|llc|ltd|team|support|billing|service|services|"
+    r"official|platform|network|express|airlines|hotel|notify|noreply|no-reply)\b",
+    re.IGNORECASE,
+)
+_SERVICE_SENDER_MULTI_EN_RE = re.compile(r"\b(?:ai|pro|tv|bot)\b", re.IGNORECASE)
+_SERVICE_SENDER_ZH_RE = re.compile(
+    r"商店|商城|应用|平台|服务|云服务|云计算|云盘|网盘|支付|钱包|银行|信用卡|"
+    r"客服|官方|团队|通知|系统|中心|快递|物流|航空|酒店|出行|外卖|视频|音乐|"
+    r"游戏|科技|公司|集团|网站|订阅|官网|客户端|公众号|小程序"
+)
+
+
+def _normalize_brand_key(value: str) -> tuple[str, str]:
+    spaced = " ".join(value.strip().lower().split())
+    collapsed = re.sub(r"[\s\-_]+", "", spaced)
+    return spaced, collapsed
+
+
+def expand_sender_terms(sender: str) -> tuple[str, ...]:
+    """Return canonical From-header substring terms for a sender filter.
+
+    Explicit email addresses (`@`), domains (`.`), and plain person names
+    never expand beyond their literal lowercased substring.
+    """
+    norm = sender.strip().lower() if isinstance(sender, str) else ""
+    if not norm:
+        return ()
+    if "@" in norm or "." in norm:
+        return (norm,)
+    spaced, collapsed = _normalize_brand_key(norm)
+    aliases = _BRAND_SENDER_ALIASES.get(spaced) or _BRAND_SENDER_ALIASES.get(collapsed)
+    if not aliases:
+        return (norm,)
+    ordered: list[str] = [norm]
+    for term in aliases:
+        if term not in ordered:
+            ordered.append(term)
+    return tuple(ordered)
+
+
+def is_brand_or_service_sender(sender: str) -> bool:
+    """Return True only for brand/product/service/org sender tokens.
+
+    Explicit email addresses, domains, and ordinary person names return False
+    so strict fail-closed sender isolation is never weakened.
+    """
+    if not isinstance(sender, str):
+        return False
+    norm = sender.strip().lower()
+    if not norm or "@" in norm or "." in norm:
+        return False
+    spaced, collapsed = _normalize_brand_key(norm)
+    if spaced in _BRAND_SENDER_ALIASES or collapsed in _BRAND_SENDER_ALIASES:
+        return True
+    if _SERVICE_SENDER_EN_RE.search(spaced) or _SERVICE_SENDER_ZH_RE.search(spaced):
+        return True
+    if len(spaced.split()) >= 2 and _SERVICE_SENDER_MULTI_EN_RE.search(spaced):
+        return True
+    return False
+
+
+def brand_evidence_terms(sender: str) -> tuple[str, ...]:
+    """Literal terms required to admit a zero-hit brand/service fallback match."""
+    terms = list(expand_sender_terms(sender))
+    if not terms:
+        return ()
+    spaced, collapsed = _normalize_brand_key(sender)
+    if spaced and spaced not in terms:
+        terms.append(spaced)
+    if collapsed and len(collapsed) >= 4 and collapsed not in terms:
+        terms.append(collapsed)
+    return tuple(terms)
+
+
+def _brand_pattern(key: str) -> re.Pattern[str]:
+    escaped = re.escape(key)
+    if key.isascii():
+        return re.compile(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])", re.IGNORECASE)
+    return re.compile(escaped, re.IGNORECASE)
+
+
+_BRAND_QUERY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (key, _brand_pattern(key)) for key in _BRAND_QUERY_KEYS
+)
+
+
+def detect_query_brand(query: str, search_query: str | None = None) -> str | None:
+    """Detect an unambiguous known brand/service keyword in a query."""
+    candidates = [text for text in (query, search_query) if isinstance(text, str) and text.strip()]
+    for text in candidates:
+        lowered = text.lower()
+        for key, pattern in _BRAND_QUERY_PATTERNS:
+            if pattern.search(lowered):
+                return key
+    return None
+
+
+def query_brand_enrichment_terms(brand_key: str, search_query: str) -> tuple[str, ...]:
+    """Return canonical parent-brand terms missing from ``search_query``."""
+    lowered = search_query.lower() if isinstance(search_query, str) else ""
+    extra = _BRAND_QUERY_ENRICHMENT.get(brand_key, ())
+    return tuple(term for term in extra if term not in lowered)
+
+
+def is_brand_mail_inquiry(query: str, brand_key: str) -> bool:
+    """Return True when the query asks about emails received from ``brand_key``."""
+    if not isinstance(query, str) or not brand_key:
+        return False
+    lowered = query.lower()
+    escaped = re.escape(brand_key)
+    if re.search(
+        rf"(?:收到|收过|来信|发来|发过|来自)[^，。？！,?!]{{0,12}}{escaped}"
+        rf"|{escaped}[^，。？！,?!]{{0,8}}(?:的|发来|发过|来的)[^，。？！,?!]{{0,6}}(?:电子邮件|邮件|信件|来信|信|通知|收据|账单)"
+        rf"|(?:from|by)\s+{escaped}(?![a-z0-9])"
+        rf"|(?<![a-z0-9]){escaped}\s+(?:e-?mails?|mails?|messages?|receipts?|notifications?)\b",
+        lowered,
+        re.IGNORECASE,
+    ):
+        return True
+    return False
+
+
+# ── Pure chronological / recency request detection ──────────────────────────
+
+@dataclass(frozen=True)
+class RecencyRequest:
+    """Detected pure latest-N / chronological email request."""
+
+    count: int | None = None
+    explicit_count: bool = False
+
+
+_CN_NUMERALS: dict[str, int] = {
+    "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+    "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+}
+_EN_NUMERALS: dict[str, int] = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}
+_RECENCY_PLURAL_ZH_RE = re.compile(r"几|数|若干|些|哪些|有哪些|都有|所有|全部")
+
+_RECENCY_ZH_COUNT_RE = re.compile(
+    r"(?:最近|最新|最后|(?:刚|刚刚|新)(?:收到|发来|来))(?:收到|发来|来)?(?:的)?(?:这|那)?"
+    r"(\d+|[一二两三四五六七八九十]+|几|数|若干)\s*(?:封|条|篇)(?:的)?(?:电子邮件|邮件|信件|来信|信)?"
+)
+_RECENCY_ZH_MAIL_RE = re.compile(
+    r"(?:(?:最近|最新|最后)(?:收到|发来|来)?(?:的)?(?:这|那)?(?:封|条|篇)?|"
+    r"(?:刚|刚刚|新)(?:收到|发来|来)(?:的)?(?:这|那)?(?:封|条|篇)?)"
+    r"(?:电子邮件|邮件|信件|来信|信)"
+)
+_RECENCY_ZH_INVERTED_RE = re.compile(
+    r"(?:邮箱|收件箱|电子邮件|邮件|信件)(?:里|里面|中)?(?:的)?"
+    r"(?:最近|最新|最后|刚收到|刚刚收到)(?:的)?(?:这|那)?"
+    r"(\d+|[一二两三四五六七八九十]+|几)\s*(?:封|条|篇)"
+)
+_RECENCY_EN_RE = re.compile(
+    r"\b(?:(?:the\s+)?(?:top\s+)?(?P<pre>\d+|one|two|three|four|five|six|seven|eight|nine|ten|few|several)\s+)?"
+    r"(?:latest|most\s+recent|newest|last|just\s+received|newly\s+received|recently\s+received|recent)\s+"
+    r"(?:(?P<post>\d+|one|two|three|four|five|six|seven|eight|nine|ten|few|several)\s+)?"
+    r"(?:received\s+|incoming\s+)?(?P<noun>e-?mails?|mails?|messages?)\b",
+    re.IGNORECASE,
+)
+
+_RECENCY_ZH_BOILERPLATE_RE = re.compile(
+    r"(?:\d+|[一二两三四五六七八九十几数若干这那]+)\s*[封条篇](?:信)?|"
+    + "|".join(
+        sorted(
+            (
+                "说的是什么", "说的是啥", "说了什么", "讲的是什么", "讲了什么",
+                "写的是什么", "写了什么", "内容是什么", "内容是啥", "是什么内容",
+                "主要内容", "具体内容", "有什么内容", "说了啥", "讲了啥", "写了啥",
+                "总结一下", "概括一下", "梳理一下", "查一下", "看一下", "列一下",
+                "列出一下", "找一下", "读一下", "告诉我", "帮我看看", "帮我查",
+                "帮我找", "帮我读", "帮我回复", "帮我总结", "电子邮件", "收件箱",
+                "发过来的", "发来的", "收到的", "给我的", "刚刚收到", "刚收到",
+                "新收到", "刚刚来", "刚来", "新来", "有没有", "有哪些", "有什么",
+                "是什么", "是啥", "是不是", "请问", "帮我", "帮忙", "麻烦", "给我",
+                "能不能", "可以", "能否", "我想", "我要", "看看", "看下", "查找",
+                "查看", "找出", "列出", "展示", "显示", "说说", "总结", "概括",
+                "摘要", "梳理", "读取", "打开", "获取", "回复", "内容", "信息",
+                "主题", "标题", "详情", "情况", "里面", "邮箱", "我的", "这个",
+                "那个", "这些", "那些", "哪些", "一下", "最近", "最新", "最后",
+                "刚刚", "收到", "发来", "来的", "发的", "邮件", "信件", "来信",
+                "若干", "请", "的", "了", "着", "过", "都", "下", "里", "中",
+                "内", "我", "这", "那", "哪", "吗", "呢", "啊", "呀", "吧",
+            ),
+            key=len,
+            reverse=True,
+        )
+    )
+)
+_RECENCY_EN_BOILERPLATE_RE = re.compile(
+    r"\b(?:"
+    r"please|can|could|would|you|show|tell|give|list|find|get|read|open|check|"
+    r"summarize|summary|describe|explain|reply|to|me|my|i|the|a|an|of|in|on|"
+    r"for|about|what's|whats|what|is|are|was|were|did|does|do|say|says|said|"
+    r"content|contents|subject|details|inbox|mailbox|latest|most|recent|"
+    r"recently|newest|last|just|newly|received|incoming|e-?mails?|mails?|"
+    r"messages?|top|few|several|one|two|three|four|five|six|seven|eight|nine|ten"
+    r")\b",
+    re.IGNORECASE,
+)
+_RECENCY_PUNCT_AND_NUM_RE = re.compile(
+    r"[，。？！、；：\"\"''（）()【】\[\]{}<>《》,.?!;:'\"~·\-—…/\\|\s]+|\d+"
+)
+_ZH_NUM_RUN_RE = re.compile(r"[一二两三四五六七八九十]+")
+
+
+def _parse_recency_count(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    token = raw.strip().lower()
+    if token.isdigit():
+        value = int(token)
+        return value if 1 <= value <= 50 else None
+    if token in _EN_NUMERALS:
+        return _EN_NUMERALS[token]
+    if token in _CN_NUMERALS:
+        return _CN_NUMERALS[token]
+    if "十" in token:
+        parts = token.split("十", 1)
+        tens = 1 if not parts[0] else _CN_NUMERALS.get(parts[0])
+        ones = 0 if not parts[1] else _CN_NUMERALS.get(parts[1])
+        if tens is not None and ones is not None:
+            value = tens * 10 + ones
+            return value if 1 <= value <= 50 else None
+    return None
+
+
+def _strip_active_filter_terms(text: str, filters: Mapping[str, Any] | None) -> str:
+    if not filters:
+        return text
+    cleaned = text
+    sender = filters.get("sender")
+    if isinstance(sender, str) and sender.strip():
+        for term in sorted(expand_sender_terms(sender), key=len, reverse=True):
+            cleaned = cleaned.replace(term, " ")
+        cleaned = re.sub(
+            r"发件人为|发件人是|发件人|来自|发来的|发过来的|发的|给我的|\b(?:from|sent\s+by|by)\b",
+            " ",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+    labels = filters.get("labels")
+    if isinstance(labels, list) and labels:
+        for lbl in sorted((item.strip().lower() for item in labels if isinstance(item, str) and item.strip()), key=len, reverse=True):
+            cleaned = cleaned.replace(lbl, " ")
+        cleaned = re.sub(
+            r"标签为|标签是|标签|标记为|分类为|\b(?:labelled|labeled|tagged|with\s+label|label|tag)\b",
+            " ",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+    date_hint = filters.get("date_hint")
+    if isinstance(date_hint, str) and date_hint.strip():
+        hint = date_hint.strip().lower()
+        cleaned = cleaned.replace(hint, " ")
+        date_phrase_map = {
+            "今天": ("今天", "今日", "当天", "today"),
+            "today": ("今天", "今日", "当天", "today"),
+            "昨天": ("昨天", "昨日", "yesterday"),
+            "yesterday": ("昨天", "昨日", "yesterday"),
+            "本周": ("本周", "这周", "这一周", "this week"),
+            "这周": ("本周", "这周", "这一周", "this week"),
+            "this week": ("本周", "这周", "这一周", "this week"),
+            "上周": ("上周", "上一周", "last week"),
+            "last week": ("上周", "上一周", "last week"),
+            "本月": ("本月", "这个月", "this month"),
+            "这个月": ("本月", "这个月", "this month"),
+            "this month": ("本月", "这个月", "this month"),
+            "上月": ("上月", "上个月", "last month"),
+            "上个月": ("上月", "上个月", "last month"),
+            "last month": ("上月", "上个月", "last month"),
+            "今年": ("今年", "本年", "this year"),
+            "this year": ("今年", "本年", "this year"),
+        }
+        for phrase in date_phrase_map.get(hint, ()):
+            cleaned = re.sub(
+                rf"\b{re.escape(phrase)}\b" if phrase.isascii() else re.escape(phrase),
+                " ",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", hint):
+            y, m, d = (int(part) for part in hint.split("-"))
+            cleaned = re.sub(rf"{y}\s*年\s*0?{m}\s*月\s*0?{d}\s*[日号]?", " ", cleaned)
+        elif re.fullmatch(r"\d{4}-\d{2}", hint):
+            y, m = (int(part) for part in hint.split("-"))
+            cleaned = re.sub(rf"{y}\s*年\s*0?{m}\s*月", " ", cleaned)
+    return cleaned
+
+
+def _recency_residual(text: str, filters: Mapping[str, Any] | None) -> str:
+    cleaned = _strip_active_filter_terms(text.strip().lower(), filters)
+    cleaned = _RECENCY_EN_BOILERPLATE_RE.sub(" ", cleaned)
+    cleaned = _RECENCY_ZH_BOILERPLATE_RE.sub(" ", cleaned)
+    cleaned = _ZH_NUM_RUN_RE.sub(" ", cleaned)
+    cleaned = _RECENCY_PUNCT_AND_NUM_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def _extract_recency_cue(text: str) -> RecencyRequest | None:
+    lowered = text.strip().lower()
+    if not lowered:
+        return None
+    m_zh_count = _RECENCY_ZH_COUNT_RE.search(lowered) or _RECENCY_ZH_INVERTED_RE.search(lowered)
+    if m_zh_count:
+        raw_num = m_zh_count.group(1)
+        count = _parse_recency_count(raw_num)
+        return RecencyRequest(count=count, explicit_count=count is not None)
+    m_zh_mail = _RECENCY_ZH_MAIL_RE.search(lowered)
+    if m_zh_mail:
+        matched = m_zh_mail.group(0)
+        if _RECENCY_PLURAL_ZH_RE.search(lowered):
+            return RecencyRequest(count=None, explicit_count=False)
+        if any(marker in matched for marker in ("刚收到", "刚刚收到", "新收到", "这封", "那封")):
+            return RecencyRequest(count=1, explicit_count=False)
+        return RecencyRequest(count=None, explicit_count=False)
+    m_en = _RECENCY_EN_RE.search(lowered)
+    if m_en:
+        raw_num = m_en.group("pre") or m_en.group("post")
+        noun = (m_en.group("noun") or "").lower()
+        if raw_num:
+            count = _parse_recency_count(raw_num)
+            return RecencyRequest(count=count, explicit_count=count is not None)
+        if not noun.endswith("s"):
+            return RecencyRequest(count=1, explicit_count=True)
+        return RecencyRequest(count=None, explicit_count=False)
+    return None
+
+
+def detect_recency_request(
+    query: str,
+    *,
+    search_query: str | None = None,
+    filters: Mapping[str, Any] | None = None,
+) -> RecencyRequest | None:
+    """Detect a pure chronological latest-N email request without topical terms.
+
+    Returns ``None`` whenever any topical/content/entity residual remains in
+    either ``query`` or ``search_query``, preventing topical queries such as
+    ``"最近关于面试的邮件"`` or ``"最近半个月有收到app store的信件吗？"`` from
+    being hijacked into chronological mode.
+    """
+    if not isinstance(query, str) or not query.strip():
+        return None
+    cue = _extract_recency_cue(query)
+    if cue is None:
+        return None
+    if _recency_residual(query, filters):
+        return None
+    if isinstance(search_query, str) and search_query.strip():
+        if _recency_residual(search_query, filters):
+            return None
+    return cue
+
 
 def _has_user_label_request(query: str, history: Any = None) -> bool:
     if isinstance(query, str) and LABEL_REQUEST_RE.search(query):
@@ -56,6 +561,17 @@ def sanitize_extracted_filters(
         filters["labels"] = []
         if not history:
             filters["query"] = query
+    # Pure latest-N recency queries ("最近一封邮件说的是什么？", "最新3封邮件",
+    # "latest email") ask for chronological order rather than a 14-day cutoff.
+    # Clear an LLM-inferred generic "最近"/"recent" hint while strictly keeping
+    # explicit calendar windows ("今天", "本周", "2026-12-04", etc.).
+    raw_hint = filters.get("date_hint", "")
+    if (
+        isinstance(raw_hint, str)
+        and raw_hint.strip().lower() in {"最近", "recent", "recently"}
+        and detect_recency_request(query, search_query=filters.get("query"), filters=filters) is not None
+    ):
+        filters["date_hint"] = ""
     return filters
 
 
@@ -134,12 +650,20 @@ class FilterSpec:
     def active(self):
         return bool(self.sender or self.labels or self.start is not None)
 
+    @property
+    def sender_terms(self) -> tuple[str, ...]:
+        return expand_sender_terms(self.sender)
+
     def matches(self, metadata: dict) -> bool:
         if not isinstance(metadata, dict):
             return False
-        sender = " ".join(value for value in (metadata.get("sender", ""), metadata.get("sender_name", "")) if isinstance(value, str))
-        if self.sender and (not isinstance(sender, str) or self.sender not in sender.lower()):
-            return False
+        if self.sender:
+            sender = " ".join(
+                value for value in (metadata.get("sender", ""), metadata.get("sender_name", ""))
+                if isinstance(value, str)
+            ).lower()
+            if not any(term in sender for term in self.sender_terms):
+                return False
         if self.labels:
             actual = metadata.get("labels", [])
             try:

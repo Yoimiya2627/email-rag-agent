@@ -29,9 +29,21 @@ from agents.runtime import RunCancelled, ContextBudgetExceeded
 from core.model_errors import find_permanent_model_error
 
 from models.schemas import SearchResult
-from core.retriever import hybrid_search
-from core.filters import FilterSpec, LABEL_REQUEST_RE, date_window, sanitize_extracted_filters
-from core.embedder import index_snapshot, get_email_chunk
+from core.retriever import hybrid_search, recent_search
+from core.filters import (
+    FilterSpec,
+    LABEL_REQUEST_RE,
+    brand_evidence_terms,
+    date_window,
+    detect_query_brand,
+    detect_recency_request,
+    expand_sender_terms,
+    is_brand_mail_inquiry,
+    is_brand_or_service_sender,
+    query_brand_enrichment_terms,
+    sanitize_extracted_filters,
+)
+from core.embedder import index_snapshot, get_email_chunk, _chunk_date_sort_key
 from core.reranker import rerank
 from core.memory import build_model_messages
 from agents.runtime import remaining_timeout
@@ -97,7 +109,7 @@ def rewrite_query(query: str, history=None) -> str:
     except Exception as exc:
         permanent = find_permanent_model_error(exc)
         if permanent is not None:
-            raise permanent
+            raise permanent from None
         logger.warning("Query rewrite failed; error_type=%s", type(exc).__name__)
     return query
 
@@ -129,10 +141,13 @@ date_hint 只过滤邮件的发送日期。报告月份、账单期间、业绩�
 例如“12月销售报告里的收入”不限制发信日期；“12月发来的销售报告邮件”才限制发信日期。
 “周报中本周的增长”里的本周属于报表内容；“本周收到的周报”才使用 date_hint="本周"。
 用户要求“最近的邮件”或“近期的事项”时，可使用已有的“最近”时间窗口，不自行扩大窗口。
+用户询问“最近一封/最新一封/最新N封/刚收到的邮件”且未指定具体日历范围（如今天/本周/某月）时，date_hint 返回 ""。
 不要把指定的月份改成“本月”，不要把内容中出现的日期自动添加为过滤条件。
 明确的邮件日期优先使用用户原文中的年份；相对日期按给定检索参考时间解释。
 若明确的邮件日期缺少年份且原文没有确定年份的依据，或无法转换成支持的格式，
 保留原日期表达在 date_hint 中交由调用方校验；禁止通过清空 date_hint 消除该约束。
+sender 仅用于用户明确指定的发件人（邮箱地址、域名或明确人名，如“张三发来的邮件”“来自 alice@corp.com”）；正文或主题中提及的人物、收件人或抄送人不是发件人，保留在 query 中。
+品牌、产品、应用或服务平台名称（如 App Store、微信、支付宝、淘宝、滴滴、GitHub、Steam 等）实际发信邮箱头常与产品名不一致（如 App Store 邮件常由 Apple <no_reply@email.apple.com> 发出），除非用户给出明确邮箱地址或域名，否则将品牌/服务名保留在 query 中，sender 返回 ""。
 标签是邮箱中已有的分类标记，只有用户明确要求按标签、标记或类别筛选时才填写 labels。
 “导入邮件”“导入资料”等资料来源描述，以及项目名称、主题、内容关键词，都不是标签；保留在 query 中，labels 返回 []。
 例如“查询导入邮件中的预算”不带标签过滤；“查询标签为财务的预算邮件”才使用 labels=["财务"]。"""
@@ -235,7 +250,7 @@ def extract_filters(
             diagnostics.update(status="error", error_type=type(exc).__name__)
         permanent = find_permanent_model_error(exc)
         if permanent is not None:
-            raise permanent
+            raise permanent from None
         logger.warning("Filter extraction failed (%s)", type(exc).__name__)
         raise ValueError("无法可靠解析检索条件，请明确发件人、日期或标签后重试。") from exc
 
@@ -368,6 +383,66 @@ def _body_candidates(results, scope):
     return expanded
 
 
+_REAL_HYBRID_SEARCH = hybrid_search
+_REAL_RECENT_SEARCH = recent_search
+
+
+def _matches_brand_evidence(result: SearchResult, terms: tuple[str, ...]) -> bool:
+    if not terms:
+        return False
+    meta = result.metadata if isinstance(result.metadata, dict) else {}
+    haystack = " ".join(
+        value
+        for value in (
+            meta.get("sender", ""),
+            meta.get("sender_name", ""),
+            meta.get("subject", ""),
+            result.content,
+        )
+        if isinstance(value, str)
+    ).lower()
+    return any(term in haystack for term in terms)
+
+
+def _brand_fallback_query(base_query: str, sender: str) -> str:
+    lowered = base_query.lower()
+    additions = [term for term in expand_sender_terms(sender)[:3] if term and term not in lowered]
+    if not additions:
+        return base_query
+    return f"{base_query} {' '.join(additions)}".strip()
+
+
+def _rerank_candidates(
+    scoring_query: str,
+    results: List[SearchResult],
+    *,
+    top_n: int,
+    rerank_limit: int | None,
+    details: dict,
+    diagnostics: dict | None,
+) -> List[SearchResult]:
+    if rerank_limit is not None and len(results) > rerank_limit:
+        head = results[:rerank_limit]
+        tail = results[rerank_limit:]
+        head_top_n = min(top_n, len(head))
+        details["rerank_scored_count"] = len(head)
+        if diagnostics is not None:
+            details["reranker"] = {}
+            reranked_head = rerank(scoring_query, head, top_n=head_top_n, diagnostics=details["reranker"])
+        else:
+            reranked_head = rerank(scoring_query, head, top_n=head_top_n)
+        remaining = max(0, top_n - len(reranked_head))
+        return reranked_head + tail[:remaining] if remaining else reranked_head
+    if diagnostics is not None:
+        if rerank_limit is not None:
+            details["rerank_scored_count"] = len(results)
+        details["reranker"] = {}
+        return rerank(scoring_query, results, top_n=top_n, diagnostics=details["reranker"])
+    if rerank_limit is not None:
+        details["rerank_scored_count"] = len(results)
+    return rerank(scoring_query, results, top_n=top_n)
+
+
 @index_snapshot()
 def retrieve(query: str, *, filters: dict = None, top_n: int = None,
              fetch_k: int = None, rerank_limit: int | None = None,
@@ -375,7 +450,8 @@ def retrieve(query: str, *, filters: dict = None, top_n: int = None,
              reference_time: datetime | None = None,
              rewritten_query: str | None = None) -> List[SearchResult]:
     """Full retrieval pipeline: rewrite → extract filters → hybrid search →
-    post-filter → rerank.
+    post-filter → rerank (with deterministic chronological shortcut for pure
+    recency queries and controlled brand/service sender handling).
 
     Args:
         query:   the original user query (rerank scores against this, not the
@@ -394,6 +470,7 @@ def retrieve(query: str, *, filters: dict = None, top_n: int = None,
         rewritten_query: optional pre-computed rewritten/resolved query; when
                          provided, ``rewrite_query()`` is skipped.
     """
+    explicit_top_n = top_n
     top_n = cfg.RERANK_TOP_N if top_n is None else top_n
     fetch_k = cfg.TOP_K * 4 if fetch_k is None else fetch_k
 
@@ -478,42 +555,209 @@ def retrieve(query: str, *, filters: dict = None, top_n: int = None,
                 "start": scope.start.isoformat() if scope.start is not None else None,
                 "end": scope.end.isoformat() if scope.end is not None else None,
             }
+
+            # Deterministic chronological fast path for pure recency / latest-N queries.
+            recency = detect_recency_request(query, search_query=search_query, filters=filters)
+            if recency is not None:
+                if recency.count == 1:
+                    email_limit = 1
+                    chunks_per_email = top_n
+                    result_limit = top_n
+                elif recency.count is not None:
+                    max_allowed = explicit_top_n if explicit_top_n is not None else max(top_n, 10)
+                    email_limit = min(recency.count, max_allowed)
+                    chunks_per_email = 1
+                    result_limit = email_limit
+                else:
+                    email_limit = (
+                        explicit_top_n
+                        if explicit_top_n is not None
+                        else max(top_n, min(cfg.TOP_K, 5))
+                    )
+                    chunks_per_email = 1
+                    result_limit = email_limit
+
+                details["retrieval_mode"] = "chronological"
+                details["recency_count"] = recency.count
+                details["stage"] = "chronological_search"
+                tz = _retrieval_timezone()
+                results = recent_search(
+                    limit_emails=email_limit,
+                    chunks_per_email=chunks_per_email,
+                    filters=scope if scope.active else None,
+                    tz=tz,
+                )
+                effective_scope = scope
+                if not results and scope.sender and is_brand_or_service_sender(scope.sender):
+                    fallback_scope = FilterSpec(
+                        sender="",
+                        labels=scope.labels,
+                        start=scope.start,
+                        end=scope.end,
+                    )
+                    fallback_options = {"filters": fallback_scope} if fallback_scope.active else {}
+                    fallback_query = _brand_fallback_query(search_query, scope.sender)
+                    evidence_terms = brand_evidence_terms(scope.sender)
+                    raw_fallback = hybrid_search(fallback_query, top_k=fetch_k, **fallback_options)
+                    matched_fallback = [
+                        row for row in raw_fallback
+                        if fallback_scope.matches(row.metadata) and _matches_brand_evidence(row, evidence_terms)
+                    ]
+                    if matched_fallback:
+                        matched_fallback.sort(
+                            key=lambda row: (*_chunk_date_sort_key(row.metadata, tz), row.email_id),
+                            reverse=True,
+                        )
+                        deduped, seen_eids = [], set()
+                        for row in matched_fallback:
+                            if row.email_id not in seen_eids:
+                                seen_eids.add(row.email_id)
+                                deduped.append(row)
+                                if len(deduped) >= email_limit:
+                                    break
+                        results = deduped
+                        effective_scope = fallback_scope
+                    details["sender_fallback"] = {
+                        "triggered": True,
+                        "original_sender": scope.sender,
+                        "candidate_count": len(results),
+                    }
+                details["hybrid_candidate_ids"] = [row.chunk_id for row in results]
+                details["hybrid_candidate_count"] = len(results)
+                details["stage"] = "post_filter"
+                results = [result for result in results if effective_scope.matches(result.metadata)]
+                details["post_filter_candidate_count"] = len(results)
+                details["stage"] = "body_candidates"
+                results = _body_candidates(results, effective_scope)[:result_limit]
+                details["rerank_candidate_ids"] = [row.chunk_id for row in results]
+                details["rerank_candidate_count"] = len(results)
+                if diagnostics is not None:
+                    details["reranker"] = {"status": "skipped", "reason": "chronological_recency"}
+                details.update(status="ok" if results else "empty", stage="complete",
+                               returned_count=len(results))
+                return results
+
+            effective_scope = scope
+            effective_search_query = search_query
+            matched_brand = None
+            if not scope.sender:
+                matched_brand = detect_query_brand(query, search_query)
+                if matched_brand:
+                    extra_terms = query_brand_enrichment_terms(matched_brand, search_query)
+                    if extra_terms:
+                        effective_search_query = f"{search_query} {' '.join(extra_terms)}".strip()
+            elif is_brand_or_service_sender(scope.sender) and hybrid_search is _REAL_HYBRID_SEARCH:
+                lowered_sq = search_query.lower()
+                if not any(term in lowered_sq for term in scope.sender_terms):
+                    effective_search_query = _brand_fallback_query(search_query, scope.sender)
+
             options = {"filters": scope} if scope.active else {}
             details["stage"] = "hybrid_search"
-            results = hybrid_search(search_query, top_k=fetch_k, **options)
+            results = hybrid_search(effective_search_query, top_k=fetch_k, **options)
             details["hybrid_candidate_ids"] = [row.chunk_id for row in results]
             details["hybrid_candidate_count"] = len(results)
             details["stage"] = "post_filter"
             results = [result for result in results if scope.matches(result.metadata)]
+
+            # Safe zero-hit fallback ONLY for non-address, non-person brand/service sender tokens.
+            # Keeps date & label filters strictly enforced and requires literal brand evidence.
+            if not results and scope.sender and is_brand_or_service_sender(scope.sender):
+                fallback_scope = FilterSpec(
+                    sender="",
+                    labels=scope.labels,
+                    start=scope.start,
+                    end=scope.end,
+                )
+                fallback_options = {"filters": fallback_scope} if fallback_scope.active else {}
+                fallback_query = _brand_fallback_query(search_query, scope.sender)
+                evidence_terms = brand_evidence_terms(scope.sender)
+                fallback_hits = hybrid_search(fallback_query, top_k=fetch_k, **fallback_options)
+                results = [
+                    row for row in fallback_hits
+                    if fallback_scope.matches(row.metadata) and _matches_brand_evidence(row, evidence_terms)
+                ]
+                effective_scope = fallback_scope
+                details["sender_fallback"] = {
+                    "triggered": True,
+                    "original_sender": scope.sender,
+                    "candidate_count": len(results),
+                }
+
+            # When planner left sender="" for a brand/service inquiry (e.g. "App Store"),
+            # supplement direct RFC From-header matches (e.g. Apple <no_reply@email.apple.com>)
+            # within the exact same date/label scope so header-only brand emails are never missed.
+            brand_header_hits: List[SearchResult] = []
+            if (
+                not scope.sender
+                and matched_brand
+                and hybrid_search is _REAL_HYBRID_SEARCH
+                and is_brand_mail_inquiry(query, matched_brand)
+            ):
+                brand_scope = FilterSpec(
+                    sender=matched_brand,
+                    labels=scope.labels,
+                    start=scope.start,
+                    end=scope.end,
+                )
+                brand_header_hits = [
+                    row for row in recent_search(
+                        limit_emails=min(fetch_k, 10),
+                        chunks_per_email=1,
+                        filters=brand_scope,
+                        tz=_retrieval_timezone(),
+                    )
+                    if scope.matches(row.metadata)
+                ]
+                if brand_header_hits:
+                    header_ids = {row.chunk_id for row in brand_header_hits}
+                    results = brand_header_hits + [row for row in results if row.chunk_id not in header_ids]
+                    details["brand_header_supplement"] = {
+                        "brand": matched_brand,
+                        "header_hit_count": len(brand_header_hits),
+                    }
+
             details["post_filter_candidate_count"] = len(results)
             details["stage"] = "body_candidates"
-            results = _body_candidates(results, scope)
+            results = _body_candidates(results, effective_scope)
             details["rerank_candidate_ids"] = [row.chunk_id for row in results]
             details["rerank_candidate_count"] = len(results)
             # History rewrites resolve follow-up subjects for the scorer too.
             scoring_query = rewritten if history else query
             details.update(stage="rerank", scoring_query=scoring_query)
-            if rerank_limit is not None and len(results) > rerank_limit:
-                head = results[:rerank_limit]
-                tail = results[rerank_limit:]
-                head_top_n = min(top_n, len(head))
-                details["rerank_scored_count"] = len(head)
-                if diagnostics is not None:
-                    details["reranker"] = {}
-                    reranked_head = rerank(scoring_query, head, top_n=head_top_n, diagnostics=details["reranker"])
+            if brand_header_hits:
+                header_eids = {row.email_id for row in brand_header_hits}
+                primary = [row for row in results if row.email_id in header_eids]
+                secondary = [row for row in results if row.email_id not in header_eids]
+                primary_top = _rerank_candidates(
+                    scoring_query,
+                    primary,
+                    top_n=min(top_n, len(primary)),
+                    rerank_limit=rerank_limit,
+                    details=details,
+                    diagnostics=diagnostics,
+                ) if primary else []
+                remaining_slots = max(0, top_n - len(primary_top))
+                if remaining_slots and secondary:
+                    secondary_top = _rerank_candidates(
+                        scoring_query,
+                        secondary,
+                        top_n=remaining_slots,
+                        rerank_limit=rerank_limit,
+                        details=details,
+                        diagnostics=None,
+                    )
+                    results = primary_top + secondary_top
                 else:
-                    reranked_head = rerank(scoring_query, head, top_n=head_top_n)
-                remaining = max(0, top_n - len(reranked_head))
-                results = reranked_head + tail[:remaining] if remaining else reranked_head
-            elif diagnostics is not None:
-                if rerank_limit is not None:
-                    details["rerank_scored_count"] = len(results)
-                details["reranker"] = {}
-                results = rerank(scoring_query, results, top_n=top_n, diagnostics=details["reranker"])
+                    results = primary_top
             else:
-                if rerank_limit is not None:
-                    details["rerank_scored_count"] = len(results)
-                results = rerank(scoring_query, results, top_n=top_n)
+                results = _rerank_candidates(
+                    scoring_query,
+                    results,
+                    top_n=top_n,
+                    rerank_limit=rerank_limit,
+                    details=details,
+                    diagnostics=diagnostics,
+                )
             details.update(status="ok" if results else "empty", stage="complete",
                            returned_count=len(results))
             return results

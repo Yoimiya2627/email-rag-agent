@@ -16,10 +16,13 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 from zoneinfo import ZoneInfo
 
-from models.schemas import EmailChunk
+if TYPE_CHECKING:
+    import chromadb
+    from sentence_transformers import SentenceTransformer
+
 from core.filters import FilterSpec, FilterCoverageError
 from core import gpu_runtime
 from core import index_manifest as manifests
@@ -508,8 +511,14 @@ def _build_sidecar_filter_sql(
         base_clauses.append(f"c.email_id IN ({placeholders})")
         base_params.extend(unique_eids)
     if scope.sender:
-        base_clauses.append("INSTR(c.sender_lower, ?) > 0")
-        base_params.append(scope.sender)
+        terms = scope.sender_terms
+        if len(terms) == 1:
+            base_clauses.append("INSTR(c.sender_lower, ?) > 0")
+            base_params.append(terms[0])
+        else:
+            or_clause = " OR ".join("INSTR(c.sender_lower, ?) > 0" for _ in terms)
+            base_clauses.append(f"({or_clause})")
+            base_params.extend(terms)
     for lbl in sorted(scope.labels):
         base_clauses.append(
             "EXISTS (SELECT 1 FROM chunk_labels cl WHERE cl.chunk_rowid = c.rowid AND cl.label_lower = ?)"
@@ -1523,6 +1532,206 @@ def search_sidecar_fts(query: str, top_k: int = None, *, filters: FilterSpec | N
                 "metadata": meta,
             })
         return results
+
+
+def _chunk_date_sort_key(meta: dict, tz) -> tuple[int, int]:
+    """Return (date_valid, utc_us) for deterministic chronological sorting."""
+    raw = meta.get("date", "") if isinstance(meta, dict) else ""
+    _, valid, has_tz, _, utc_us, naive_iso = _parse_sidecar_date(raw)
+    if not valid:
+        return (0, 0)
+    if has_tz and utc_us is not None:
+        return (1, utc_us)
+    if naive_iso:
+        try:
+            dt = datetime.fromisoformat(naive_iso).replace(tzinfo=tz)
+            return (1, _dt_to_utc_us(dt))
+        except (ValueError, OverflowError):
+            return (0, 0)
+    return (0, 0)
+
+
+@index_snapshot()
+def get_recent_chunks(
+    limit_emails: int = None,
+    *,
+    chunks_per_email: int = 1,
+    filters: FilterSpec | None = None,
+    tz=None,
+) -> List[dict]:
+    """Return leading chunks of the chronologically newest matching emails.
+
+    Orders strictly by parsed UTC timestamp DESC with deterministic tie-breakers
+    (``email_id DESC``, then ``chunk_index ASC, chunk_id ASC``), deduplicating per
+    ``email_id`` and respecting active ``FilterSpec`` scope & DST fail-closed rules.
+    """
+    limit_emails = cfg.RERANK_TOP_N if limit_emails is None else limit_emails
+    if isinstance(limit_emails, bool) or not isinstance(limit_emails, int) or limit_emails < 1:
+        raise ValueError("limit_emails must be a positive integer")
+    if isinstance(chunks_per_email, bool) or not isinstance(chunks_per_email, int) or chunks_per_email < 1:
+        raise ValueError("chunks_per_email must be a positive integer")
+    effective_tz = tz or (filters.start.tzinfo if filters and filters.start is not None else timezone.utc)
+    collection = _get_collection()
+    count = collection.count()
+    if count == 0:
+        return []
+    active_filter = bool(filters and filters.active)
+    revision = get_corpus_revision() if active_filter else None
+    if revision and revision.startswith("unstable-"):
+        raise FilterCoverageError("Index update is in progress; retry chronological search after it completes")
+    scan_limit = int(getattr(cfg, "FILTER_METADATA_SCAN_LIMIT", 100_000))
+    if scan_limit < 1:
+        raise ValueError("filter metadata budgets must be positive")
+    if count > scan_limit:
+        raise FilterCoverageError(
+            "Filter scope exceeds the metadata scan budget; narrow the indexed corpus or increase FILTER_METADATA_SCAN_LIMIT"
+        )
+    _, manifest = _descriptor()
+    sidecar_path = _ensure_sidecar(manifest, collection, expected_count=count) if manifest is not None else None
+    if sidecar_path is not None:
+        if active_filter:
+            base_clauses, base_params, full_clauses, full_params, needs_boundary_verify = _build_sidecar_filter_sql(filters)
+        else:
+            base_clauses, base_params, full_clauses, full_params, needs_boundary_verify = [], [], [], [], False
+        where_clauses = ["c.email_id != ''", *full_clauses]
+        where_sql = " AND ".join(where_clauses)
+        results: List[dict] = []
+        with _open_sidecar(sidecar_path) as conn:
+            if active_filter and filters.start is not None:
+                _check_sidecar_naive_dst(conn, ["c.email_id != ''", *base_clauses], base_params, filters.start.tzinfo)
+            has_naive = conn.execute(
+                f"SELECT EXISTS(SELECT 1 FROM chunks c WHERE {where_sql} AND c.date_valid = 1 AND c.date_has_tz = 0)",
+                full_params,
+            ).fetchone()[0]
+            if not has_naive:
+                ordered_email_ids = [
+                    row[0]
+                    for row in conn.execute(
+                        f"SELECT c.email_id FROM chunks c WHERE {where_sql} "
+                        f"GROUP BY c.email_id "
+                        f"ORDER BY MAX(c.date_valid) DESC, MAX(c.date_utc_us) DESC, c.email_id DESC "
+                        f"LIMIT ?",
+                        [*full_params, limit_emails],
+                    ).fetchall()
+                ]
+            else:
+                best_per_email: dict[str, tuple[int, int]] = {}
+                cursor = conn.execute(
+                    f"SELECT c.email_id, c.date_valid, c.date_has_tz, c.date_utc_us, c.date_naive_iso "
+                    f"FROM chunks c WHERE {where_sql}",
+                    full_params,
+                )
+                for eid, date_valid, date_has_tz, date_utc_us, date_naive_iso in cursor:
+                    if needs_boundary_verify and date_has_tz == 0:
+                        if not _naive_row_in_scope(filters, date_naive_iso):
+                            continue
+                    if not date_valid:
+                        sort_key = (0, 0)
+                    elif date_has_tz and date_utc_us is not None:
+                        sort_key = (1, date_utc_us)
+                    elif date_naive_iso:
+                        try:
+                            dt = datetime.fromisoformat(date_naive_iso).replace(tzinfo=effective_tz)
+                            sort_key = (1, _dt_to_utc_us(dt))
+                        except (ValueError, OverflowError):
+                            sort_key = (0, 0)
+                    else:
+                        sort_key = (0, 0)
+                    prev = best_per_email.get(eid)
+                    if prev is None or sort_key > prev:
+                        best_per_email[eid] = sort_key
+                ordered_email_ids = [
+                    eid
+                    for eid, _ in sorted(
+                        best_per_email.items(),
+                        key=lambda item: (item[1][0], item[1][1], item[0]),
+                        reverse=True,
+                    )[:limit_emails]
+                ]
+            for eid in ordered_email_ids:
+                chunk_where = ["c.email_id = ?", *full_clauses] if active_filter else ["c.email_id = ?"]
+                chunk_params = [eid, *full_params] if active_filter else [eid]
+                rows = conn.execute(
+                    f"SELECT c.chunk_id, c.email_id, c.content, c.metadata_json, "
+                    f"c.date_has_tz, c.date_naive_iso "
+                    f"FROM chunks c WHERE {' AND '.join(chunk_where)} "
+                    f"ORDER BY (c.chunk_index IS NULL) ASC, COALESCE(c.chunk_index, 0) ASC, c.chunk_id ASC",
+                    chunk_params,
+                ).fetchall()
+                taken = 0
+                for cid, row_eid, content, meta_json, date_has_tz, date_naive_iso in rows:
+                    if needs_boundary_verify and date_has_tz == 0:
+                        if not _naive_row_in_scope(filters, date_naive_iso):
+                            continue
+                    meta = json.loads(meta_json)
+                    if active_filter and not filters.matches(meta):
+                        raise FilterCoverageError("Index filter snapshot changed; retry the search")
+                    if not isinstance(content, str) or not content.strip():
+                        continue
+                    results.append({
+                        "chunk_id": cid,
+                        "email_id": row_eid or meta.get("email_id", ""),
+                        "content": content,
+                        "score": 1.0 / (len(results) + 1),
+                        "metadata": meta,
+                    })
+                    taken += 1
+                    if taken >= chunks_per_email:
+                        break
+        if revision is not None and get_corpus_revision() != revision:
+            raise FilterCoverageError("Index changed during chronological search; retry the search")
+        return results
+
+    # Fallback when no generation sidecar is active (legacy or mocked collections).
+    raw_chunks = get_filtered_chunks(filters) if active_filter else get_all_chunks()
+    grouped: dict[str, list[dict]] = defaultdict(list)
+    best_keys: dict[str, tuple[int, int]] = {}
+    for chunk in raw_chunks:
+        meta = chunk.get("metadata") or {}
+        if active_filter and not filters.matches(meta):
+            continue
+        eid = meta.get("email_id") or chunk.get("email_id") or ""
+        if not isinstance(eid, str) or not eid:
+            continue
+        grouped[eid].append(chunk)
+        key = _chunk_date_sort_key(meta, effective_tz)
+        prev = best_keys.get(eid)
+        if prev is None or key > prev:
+            best_keys[eid] = key
+    ordered_eids = [
+        eid
+        for eid, _ in sorted(
+            best_keys.items(),
+            key=lambda item: (item[1][0], item[1][1], item[0]),
+            reverse=True,
+        )[:limit_emails]
+    ]
+    results = []
+    for eid in ordered_eids:
+        chunks_for_email = sorted(
+            grouped[eid],
+            key=lambda row: (
+                (row.get("metadata") or {}).get("chunk_index") is None,
+                (row.get("metadata") or {}).get("chunk_index") or 0,
+                row.get("chunk_id", ""),
+            ),
+        )
+        taken = 0
+        for row in chunks_for_email:
+            content = row.get("content", "")
+            if not isinstance(content, str) or not content.strip():
+                continue
+            results.append({
+                "chunk_id": row["chunk_id"],
+                "email_id": eid,
+                "content": content,
+                "score": 1.0 / (len(results) + 1),
+                "metadata": row.get("metadata") or {},
+            })
+            taken += 1
+            if taken >= chunks_per_email:
+                break
+    return results
 
 
 @index_snapshot()
