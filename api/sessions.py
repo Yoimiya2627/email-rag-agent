@@ -5,7 +5,7 @@ import threading
 import time
 
 from core.memory import ConversationMemory
-from core.session_repository import SessionRepository, excerpt_summary
+from core.session_repository import SessionRepository, excerpt_summary, format_session_title
 
 
 class SessionBusyError(RuntimeError):
@@ -260,9 +260,18 @@ class SessionStore:
                 or type(offset) is not int or not 0 <= offset <= 1000000):
             raise ValueError("invalid session listing pagination")
         with self._lock:
-            rows = [{"session_id": sid, "turn_count": len(entry.memory.transcript()),
-                     "updated_at": entry.touched, "revision": 0}
-                    for (owner, sid), entry in self._entries.items() if owner == owner_id and not entry.invalidated]
+            rows = []
+            for (owner, sid), entry in self._entries.items():
+                if owner == owner_id and not entry.invalidated:
+                    transcript = entry.memory.transcript()
+                    first_query = transcript[0]["query"] if transcript else ""
+                    rows.append({
+                        "session_id": sid,
+                        "turn_count": len(transcript),
+                        "updated_at": entry.touched,
+                        "revision": 0,
+                        "title": format_session_title(first_query),
+                    })
         rows = sorted(rows, key=lambda row: (-row["updated_at"], row["session_id"]))
         return {"sessions": rows[offset:offset + limit],
                 "next_offset": offset + limit if len(rows) > offset + limit else None}

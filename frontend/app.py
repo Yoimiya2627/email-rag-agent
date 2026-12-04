@@ -289,7 +289,7 @@ def _sidebar_session_key_suffix(session_id: str) -> str:
 
 
 def _format_sidebar_session_label(row: dict) -> tuple[str, str]:
-    """Return (markdown-safe button label, plain-text tooltip) for a saved session row."""
+    """Return (markdown-safe button label, markdown-safe tooltip) for a saved session row."""
     sid = str(row.get("session_id") or "")
     raw_title = row.get("title")
     title = " ".join(raw_title.split()) if isinstance(raw_title, str) else ""
@@ -297,9 +297,9 @@ def _format_sidebar_session_label(row: dict) -> tuple[str, str]:
     safe_label = _SIDEBAR_MD_ESCAPE_RE.sub(r"\\\1", display)
     turn_count = row.get("turn_count")
     if isinstance(turn_count, int) and turn_count >= 0:
-        tooltip = f"{display}（{turn_count} 轮）"
+        tooltip = f"{safe_label}（{turn_count} 轮）"
     else:
-        tooltip = display
+        tooltip = safe_label
     return safe_label, tooltip
 
 

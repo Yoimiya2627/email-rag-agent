@@ -219,6 +219,39 @@ def test_chat_sessions_endpoint_pagination_preserves_titles_and_keys(tmp_path):
         store.repository.close()
 
 
+def test_in_memory_session_store_list_sessions_title_parity():
+    store = SessionStore()
+    store.record_result("local", "mem-1", "  内存首轮\n提问  ", "回答1")
+    store.record_result("local", "mem-1", "第二轮追问不覆盖标题", "回答2")
+    long_q = "a" * (SESSION_TITLE_MAX_CHARS + 10)
+    store.record_result("local", "mem-long", long_q, "长回答")
+    store.record_result("other", "mem-secret", "其他用户问题", "保密")
+    # Empty turn session in memory
+    with store.turn("local", "mem-empty"):
+        pass
+
+    page = store.list_sessions_page("local", limit=10, offset=0)
+    assert set(page.keys()) == {"sessions", "next_offset"}
+    assert page["next_offset"] is None
+    by_id = {row["session_id"]: row for row in page["sessions"]}
+    assert set(by_id.keys()) == {"mem-1", "mem-long", "mem-empty"}
+    assert by_id["mem-1"]["title"] == "内存首轮 提问"
+    assert by_id["mem-1"]["turn_count"] == 2
+    assert by_id["mem-long"]["title"] == format_session_title(long_q)
+    assert by_id["mem-long"]["title"].endswith("…")
+    assert by_id["mem-empty"]["title"] == ""
+    assert by_id["mem-empty"]["turn_count"] == 0
+
+    client = TestClient(api.app)
+    with patch.object(api, "sessions", store):
+        resp = client.get("/chat/sessions", params={"limit": 10, "offset": 0})
+        assert resp.status_code == 200
+        api_by_id = {row["session_id"]: row for row in resp.json()["sessions"]}
+        assert api_by_id["mem-1"]["title"] == "内存首轮 提问"
+        assert api_by_id["mem-empty"]["title"] == ""
+        assert "mem-secret" not in api_by_id
+
+
 # ── 3. Frontend: Unit helpers for formatting & cache invalidation ────────────
 
 
@@ -239,12 +272,36 @@ def test_sidebar_label_formatting_fallback_and_markdown_safety():
     assert "550e8400-e29" in fallback_tip
 
     # Markdown links / images / formatting in user query cannot inject active markdown
-    unsafe = "![pixel](https://evil.invalid/p) *bold* `code` <script>"
-    safe_label, _ = app_mod._format_sidebar_session_label({"session_id": "s1", "title": unsafe})
-    assert r"\!\[pixel\]\(https://evil.invalid/p\)" in safe_label
-    assert r"\*bold\*" in safe_label
-    assert r"\`code\`" in safe_label
-    assert r"\<script\>" in safe_label
+    # in either the button label OR the markdown-rendered hover tooltip.
+    unsafe = "![pixel](https://evil.invalid/p) *bold* `code` <script> $x$"
+    safe_label, safe_tooltip = app_mod._format_sidebar_session_label(
+        {"session_id": "s1", "title": unsafe, "turn_count": 2}
+    )
+    for rendered in (safe_label, safe_tooltip):
+        assert r"\!\[pixel\]\(https://evil.invalid/p\)" in rendered
+        assert r"\*bold\*" in rendered
+        assert r"\`code\`" in rendered
+        assert r"\<script\>" in rendered
+        assert r"\$x\$" in rendered
+    assert safe_tooltip.endswith("（2 轮）")
+
+
+def test_sidebar_theme_css_enforces_left_aligned_titles_without_shifting_delete_icon():
+    from frontend.theme import _CSS
+
+    title_btn_selector = '.st-key-sidebar_sessions_list :is([data-testid="stBaseButton-primary"],[data-testid="stBaseButton-secondary"])'
+    assert f"{title_btn_selector} {{display:flex!important;width:100%!important;justify-content:flex-start!important;text-align:left!important}}" in _CSS
+    assert f"{title_btn_selector} > div,{title_btn_selector} > div > span {{display:flex!important;width:100%!important;min-width:0!important;justify-content:flex-start!important;text-align:left!important}}" in _CSS
+    assert f'{title_btn_selector} [data-testid="stMarkdownContainer"] {{width:100%!important;min-width:0!important;overflow:hidden;text-align:left!important}}' in _CSS
+    assert f"{title_btn_selector} p {{font-size:13px;line-height:1.45;width:100%!important;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:left!important;margin:0}}" in _CSS
+
+    # Delete icon button (tertiary) keeps centered icon geometry and is not left-aligned.
+    tertiary_line = next(
+        line for line in _CSS.splitlines()
+        if '.st-key-sidebar_sessions_list [data-testid="stBaseButton-tertiary"] {' in line
+    )
+    assert "justify-content:flex-start" not in tertiary_line
+    assert "text-align:left" not in tertiary_line
 
 
 def test_invalidate_sessions_cache_evicts_only_chat_sessions_entries():
