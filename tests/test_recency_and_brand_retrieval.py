@@ -898,7 +898,517 @@ def test_general_intent_never_reads_index_or_recent_chunks(real_mailbox_env, mon
         assert parsed["terminal"]["sources"] == []
 
 
-# ── 5. Prompt Contracts & Python 3.10 AST Compliance ─────────────────────────
+# ── 5. Regression Tests for Verifier P1/P2 Defects & Live Nested-Table HTML ─
+
+
+def test_p1_1_older_relevant_brand_email_not_evicted_when_over_10_newer_brand_emails_exist(
+    tmp_path, monkeypatch
+):
+    """P1-1: 12 Dec Apple newsletters + 1 Mar Apple refund must NEVER evict the refund."""
+    persist_dir = str(tmp_path / "chroma_p1_1")
+    monkeypatch.setattr(cfg, "CHROMA_PERSIST_DIR", persist_dir)
+    monkeypatch.setattr(cfg, "CHROMA_COLLECTION", "emails")
+    monkeypatch.setattr(cfg, "EMBEDDING_MODEL_REVISION", "p11-v1", raising=False)
+    monkeypatch.setattr(cfg, "EMBEDDING_DIMENSION", 4, raising=False)
+    monkeypatch.setattr(cfg, "ENABLE_RERANKER", False)
+    client = chromadb.PersistentClient(path=persist_dir, settings=Settings(anonymized_telemetry=False))
+    monkeypatch.setattr(db, "_get_client", lambda: client)
+    monkeypatch.setattr(db, "_collection", None)
+    monkeypatch.setattr(db, "_collection_key", None)
+    monkeypatch.setattr(db, "resolved_model_revision", lambda: "p11-v1")
+
+    def _refund_vec(text: str) -> list[float]:
+        low = text.lower()
+        if "退款" in low:
+            raw = np.array([10.0, 1.0, 0.1, 0.1], dtype=np.float64)
+        else:
+            raw = np.array([0.1, 10.0, 0.1, 0.1], dtype=np.float64)
+        return (raw / np.linalg.norm(raw)).tolist()
+
+    monkeypatch.setattr(db, "embed_texts", lambda texts: [_refund_vec(t) for t in texts])
+    manifests.clear_manifest_cache()
+    db.clear_query_embedding_cache()
+    retriever.invalidate_bm25_cache()
+    try:
+        chunks: list[EmailChunk] = []
+        for idx in range(12):
+            chunks.extend(
+                _make_email_chunks(
+                    f"apple_news_{idx:02d}",
+                    f"Apple 十二月精选推荐 {idx}",
+                    [f"App Store 精选应用推荐第 {idx} 期。"],
+                    sender="no_reply@email.apple.com",
+                    sender_name="Apple",
+                    date=f"2026-12-{idx + 1:02d}T10:00:00+00:00",
+                )
+            )
+        chunks.extend(
+            _make_email_chunks(
+                "apple_refund_mar",
+                "Apple 退款确认通知",
+                ["您的 App Store 退款申请已通过，退款金额 ¥98.00 将原路退回。"],
+                sender="no_reply@email.apple.com",
+                sender_name="Apple",
+                date="2026-03-15T10:00:00+00:00",
+            )
+        )
+        db.index_chunks(chunks, replace=True)
+
+        # Without reranker: hybrid relevance order is preserved ahead of chronological supplements.
+        out_no_rerank = pipeline_mod.retrieve(
+            "帮我找一下 App Store 退款的邮件",
+            filters={"query": "App Store 退款", "sender": "", "date_hint": "", "labels": []},
+            top_n=3,
+            reference_time=REF_TIME,
+        )
+        assert out_no_rerank[0].email_id == "apple_refund_mar"
+
+        # With a perfect reranker: apple_refund_mar stays inside primary and wins #1!
+        def perfect_rerank(q, rows, top_n=None, diagnostics=None):
+            scored = sorted(rows, key=lambda r: (1 if "退款" in r.content else 0, r.score), reverse=True)
+            return scored[:top_n]
+
+        monkeypatch.setattr(pipeline_mod, "rerank", perfect_rerank)
+        out_reranked = pipeline_mod.retrieve(
+            "帮我找一下 App Store 退款的邮件",
+            filters={"query": "App Store 退款", "sender": "", "date_hint": "", "labels": []},
+            top_n=3,
+            reference_time=REF_TIME,
+        )
+        assert out_reranked[0].email_id == "apple_refund_mar"
+    finally:
+        retriever.invalidate_bm25_cache()
+        db.clear_query_embedding_cache()
+        manifests.clear_manifest_cache()
+        client.close()
+
+
+def test_p1_2_consumer_webmail_domains_never_matched_by_brand_aliases(tmp_path, monkeypatch):
+    """P1-2: Personal @163.com, @126.com, @qq.com, @icloud.com, @outlook.com must NOT match brand aliases."""
+    for brand, personal_sender in (
+        ("网易云音乐", "friend@163.com"),
+        ("网易", "friend@163.com"),
+        ("网易", "landlord@126.com"),
+        ("腾讯", "colleague@qq.com"),
+        ("App Store", "friend@icloud.com"),
+        ("微软", "friend@outlook.com"),
+    ):
+        spec = FilterSpec.from_mapping({"sender": brand}, now=REF_TIME)
+        assert not spec.matches({"sender": personal_sender, "sender_name": "Friend"}), (brand, personal_sender)
+
+    # Official service domains DO still match!
+    assert FilterSpec.from_mapping({"sender": "网易云音乐"}, now=REF_TIME).matches(
+        {"sender": "notify@music.163.com", "sender_name": "网易云音乐"}
+    )
+    assert FilterSpec.from_mapping({"sender": "腾讯"}, now=REF_TIME).matches(
+        {"sender": "notice@service.qq.com", "sender_name": "Tencent"}
+    )
+
+    # End-to-end: personal @163.com mail must NOT be pulled into Top 3 for "网易云音乐" when 0 NetEase Music emails exist!
+    persist_dir = str(tmp_path / "chroma_p1_2")
+    monkeypatch.setattr(cfg, "CHROMA_PERSIST_DIR", persist_dir)
+    monkeypatch.setattr(cfg, "CHROMA_COLLECTION", "emails")
+    monkeypatch.setattr(cfg, "EMBEDDING_MODEL_REVISION", "p12-v1", raising=False)
+    monkeypatch.setattr(cfg, "EMBEDDING_DIMENSION", 4, raising=False)
+    monkeypatch.setattr(cfg, "ENABLE_RERANKER", False)
+    client = chromadb.PersistentClient(path=persist_dir, settings=Settings(anonymized_telemetry=False))
+    monkeypatch.setattr(db, "_get_client", lambda: client)
+    monkeypatch.setattr(db, "_collection", None)
+    monkeypatch.setattr(db, "_collection_key", None)
+    monkeypatch.setattr(db, "resolved_model_revision", lambda: "p12-v1")
+    monkeypatch.setattr(db, "embed_texts", lambda texts: [_deterministic_vec(t) for t in texts])
+    manifests.clear_manifest_cache()
+    db.clear_query_embedding_cache()
+    retriever.invalidate_bm25_cache()
+    try:
+        db.index_chunks(
+            [
+                *_make_email_chunks(
+                    "friend_163_1",
+                    "周末聚餐安排",
+                    ["周六晚上一起吃火锅吧。"],
+                    sender="friend1@163.com",
+                    sender_name="老王",
+                    date="2026-12-03T10:00:00+08:00",
+                ),
+                *_make_email_chunks(
+                    "friend_163_2",
+                    "房租转账凭证",
+                    ["本月房租已转。"],
+                    sender="landlord@163.com",
+                    sender_name="房东",
+                    date="2026-12-02T10:00:00+08:00",
+                ),
+            ],
+            replace=True,
+        )
+        out = pipeline_mod.retrieve(
+            "最近半个月有收到网易云音乐的邮件吗？",
+            filters={"query": "网易云音乐", "sender": "网易云音乐", "date_hint": "最近", "labels": []},
+            top_n=3,
+            reference_time=REF_TIME,
+        )
+        assert out == []
+    finally:
+        retriever.invalidate_bm25_cache()
+        db.clear_query_embedding_cache()
+        manifests.clear_manifest_cache()
+        client.close()
+
+
+@pytest.mark.parametrize(
+    "query,search_query",
+    [
+        ("最新一封 1099 邮件", "1099"),
+        ("latest email about 1099", "1099"),
+        ("latest email about 2025", "2025"),
+        ("show me the latest email for 401", "401"),
+        ("latest 2024 email", "2024"),
+        ("recent 1099 email", "1099"),
+    ],
+)
+def test_p1_3_numeric_topic_queries_never_hijacked_into_chronological_mode(query, search_query):
+    """P1-3: Form/year numbers like 1099, 2025, 401, 2024 must NOT be stripped by _recency_residual."""
+    assert detect_recency_request(query, search_query=search_query, filters={}) is None
+    assert detect_recency_request(query, search_query=query, filters={}) is None
+
+
+def test_p1_3_numeric_topic_1099_retrieves_tax_email_not_unrelated_newest(tmp_path, monkeypatch):
+    persist_dir = str(tmp_path / "chroma_p1_3")
+    monkeypatch.setattr(cfg, "CHROMA_PERSIST_DIR", persist_dir)
+    monkeypatch.setattr(cfg, "CHROMA_COLLECTION", "emails")
+    monkeypatch.setattr(cfg, "EMBEDDING_MODEL_REVISION", "p13-v1", raising=False)
+    monkeypatch.setattr(cfg, "EMBEDDING_DIMENSION", 4, raising=False)
+    monkeypatch.setattr(cfg, "ENABLE_RERANKER", False)
+    client = chromadb.PersistentClient(path=persist_dir, settings=Settings(anonymized_telemetry=False))
+    monkeypatch.setattr(db, "_get_client", lambda: client)
+    monkeypatch.setattr(db, "_collection", None)
+    monkeypatch.setattr(db, "_collection_key", None)
+    monkeypatch.setattr(db, "resolved_model_revision", lambda: "p13-v1")
+
+    def _tax_vec(text: str) -> list[float]:
+        raw = np.array([10.0, 0.1, 0.1, 0.1] if "1099" in text else [0.1, 10.0, 0.1, 0.1], dtype=np.float64)
+        return (raw / np.linalg.norm(raw)).tolist()
+
+    monkeypatch.setattr(db, "embed_texts", lambda texts: [_tax_vec(t) for t in texts])
+    manifests.clear_manifest_cache()
+    db.clear_query_embedding_cache()
+    retriever.invalidate_bm25_cache()
+    try:
+        db.index_chunks(
+            [
+                *_make_email_chunks(
+                    "newest_unrelated",
+                    "Daily Digest",
+                    ["Unrelated newsletter today."],
+                    sender="news@example.test",
+                    date="2026-12-04T17:00:00+00:00",
+                ),
+                *_make_email_chunks(
+                    "tax_1099",
+                    "Your 1099 Tax Form is Ready",
+                    ["Download your Form 1099-NEC tax statement."],
+                    sender="payroll@corp.test",
+                    date="2026-02-01T10:00:00+00:00",
+                ),
+            ],
+            replace=True,
+        )
+        diag = {}
+        out = pipeline_mod.retrieve(
+            "latest email about 1099",
+            filters={"query": "1099", "sender": "", "date_hint": "", "labels": []},
+            top_n=1,
+            reference_time=REF_TIME,
+            diagnostics=diag,
+        )
+        assert [r.email_id for r in out] == ["tax_1099"]
+        assert "retrieval_mode" not in diag
+    finally:
+        retriever.invalidate_bm25_cache()
+        db.clear_query_embedding_cache()
+        manifests.clear_manifest_cache()
+        client.close()
+
+
+def test_p1_4_windowed_recent_emails_preserve_14d_cutoff_while_superlatives_clear_it(real_mailbox_env):
+    """P1-4: Windowed '总结最近的邮件' / 'Summarize my recent emails' keep 14-day cutoff."""
+    future_ref = datetime(2027, 6, 1, 12, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+    for query, parsed_q, hint in (
+        ("总结最近的邮件", "最近的邮件", "最近"),
+        ("最近收到的邮件有哪些", "最近收到的邮件", "最近"),
+        ("Summarize my recent emails", "recent emails", "recent"),
+    ):
+        cleaned = sanitize_extracted_filters(
+            {"query": parsed_q, "sender": "", "date_hint": hint, "labels": []},
+            query,
+            now=future_ref,
+        )
+        assert cleaned["date_hint"] == hint, f"Must preserve 14-day window for {query!r}"
+        # With all emails from Dec 2026 and ref=2027-06-01, strict 14-day window returns []!
+        assert pipeline_mod.retrieve(query, filters=cleaned, reference_time=future_ref) == []
+
+    # Superlative / counted queries DO clear generic "最近" so older mailboxes still return their newest email(s).
+    for query, parsed_q in (
+        ("最近一封邮件说的是什么？", "最近一封邮件"),
+        ("最新3封邮件", "最新3封邮件"),
+        ("最近几封邮件", "最近几封邮件"),
+        ("刚收到的邮件内容", "刚收到的邮件"),
+        ("latest email", "latest email"),
+        ("most recent 3 emails", "most recent 3 emails"),
+        ("recent 3 emails", "recent 3 emails"),
+    ):
+        cleaned = sanitize_extracted_filters(
+            {"query": parsed_q, "sender": "", "date_hint": "最近", "labels": []},
+            query,
+            now=future_ref,
+        )
+        assert cleaned["date_hint"] == "", f"Superlative query should clear generic recent window: {query!r}"
+
+
+@pytest.mark.parametrize(
+    "generic_role_sender",
+    [
+        "support",
+        "team",
+        "billing",
+        "noreply",
+        "no-reply",
+        "notify",
+        "service",
+        "app",
+        "pay",
+        "support team",
+        "客服",
+        "团队",
+        "公司",
+        "官方",
+        "通知",
+        "系统",
+        "官方客服",
+    ],
+)
+def test_p1_5_generic_role_senders_remain_strictly_fail_closed(tmp_path, monkeypatch, generic_role_sender):
+    """P1-5: Generic single-word role/local-part tokens must NOT trigger zero-hit fallback."""
+    assert is_brand_or_service_sender(generic_role_sender) is False
+
+    # Verify concrete repro: sender="support" must NOT leak Alice's email saying "great support"!
+    if generic_role_sender == "support":
+        persist_dir = str(tmp_path / "chroma_p1_5")
+        monkeypatch.setattr(cfg, "CHROMA_PERSIST_DIR", persist_dir)
+        monkeypatch.setattr(cfg, "CHROMA_COLLECTION", "emails")
+        monkeypatch.setattr(cfg, "EMBEDDING_MODEL_REVISION", "p15-v1", raising=False)
+        monkeypatch.setattr(cfg, "EMBEDDING_DIMENSION", 4, raising=False)
+        monkeypatch.setattr(cfg, "ENABLE_RERANKER", False)
+        client = chromadb.PersistentClient(path=persist_dir, settings=Settings(anonymized_telemetry=False))
+        monkeypatch.setattr(db, "_get_client", lambda: client)
+        monkeypatch.setattr(db, "_collection", None)
+        monkeypatch.setattr(db, "_collection_key", None)
+        monkeypatch.setattr(db, "resolved_model_revision", lambda: "p15-v1")
+        monkeypatch.setattr(db, "embed_texts", lambda texts: [_deterministic_vec(t) for t in texts])
+        manifests.clear_manifest_cache()
+        db.clear_query_embedding_cache()
+        retriever.invalidate_bm25_cache()
+        try:
+            db.index_chunks(
+                _make_email_chunks(
+                    "body_support",
+                    "Project Wrap-up",
+                    ["Thank you for your great support on this project."],
+                    sender="alice@corp.test",
+                    sender_name="Alice",
+                    date="2026-12-03T10:00:00+00:00",
+                ),
+                replace=True,
+            )
+            diag = {}
+            out = pipeline_mod.retrieve(
+                "找一下 support 发来的邮件",
+                filters={"query": "project", "sender": "support", "date_hint": "", "labels": []},
+                reference_time=REF_TIME,
+                diagnostics=diag,
+            )
+            assert out == []
+            assert "sender_fallback" not in diag
+        finally:
+            retriever.invalidate_bm25_cache()
+            db.clear_query_embedding_cache()
+            manifests.clear_manifest_cache()
+            client.close()
+
+
+def test_p2_iso_date_metadata_questions_and_brand_recency_inquiry(real_mailbox_env):
+    """P2-1, P2-2, P2-3 edge cases."""
+    # P2-1: "今天最新一封邮件" with planner-normalized ISO date_hint="2026-12-05"
+    iso_today = pipeline_mod.retrieve(
+        "今天最新一封邮件",
+        filters={"query": "最新一封邮件", "sender": "", "date_hint": "2026-12-05", "labels": []},
+        reference_time=REF_TIME,
+    )
+    assert [r.email_id for r in iso_today] == ["cocoduck_latest", "cocoduck_latest"]
+
+    # P2-2: Metadata questions on the single newest email + "刚收到的信"
+    for meta_query in (
+        "最近一封邮件是谁发的？",
+        "最新一封邮件什么时候发的",
+        "who sent the latest email?",
+        "刚收到的信",
+    ):
+        rec = detect_recency_request(meta_query, filters={})
+        assert rec is not None and rec.count == 1, (meta_query, rec)
+        res = pipeline_mod.retrieve(meta_query, filters={}, top_n=1, reference_time=REF_TIME)
+        assert [r.email_id for r in res] == ["cocoduck_latest"]
+
+    # P2-3: "App Store 最近一封邮件说的是什么？" with sender=""
+    assert is_brand_mail_inquiry("App Store 最近一封邮件说的是什么？", "app store") is True
+    brand_latest = pipeline_mod.retrieve(
+        "App Store 最近一封邮件说的是什么？",
+        filters={"query": "App Store 最近一封邮件", "sender": "", "date_hint": "", "labels": []},
+        top_n=2,
+        reference_time=REF_TIME,
+    )
+    assert {r.email_id for r in brand_latest}.issubset({"apple_receipt", "apple_sub", "apple_old_outside"})
+    assert "openai_bait" not in {r.email_id for r in brand_latest}
+
+
+def test_finding_6_chronological_skips_nested_table_boilerplate_and_selects_substantive_body(
+    tmp_path, monkeypatch
+):
+    """Live Finding #6: 28-chunk HTML email with subject-only + \\n\\n + [nested table] boilerplate
+    chunks before readable body chunks at indices 13 and 25 must return chunks 13 & 25 (sidecar + legacy)."""
+    persist_dir = str(tmp_path / "chroma_nested_tbl")
+    monkeypatch.setattr(cfg, "CHROMA_PERSIST_DIR", persist_dir)
+    monkeypatch.setattr(cfg, "CHROMA_COLLECTION", "emails")
+    monkeypatch.setattr(cfg, "EMBEDDING_MODEL_REVISION", "ntbl-v1", raising=False)
+    monkeypatch.setattr(cfg, "EMBEDDING_DIMENSION", 4, raising=False)
+    monkeypatch.setattr(cfg, "ENABLE_RERANKER", False)
+    client = chromadb.PersistentClient(path=persist_dir, settings=Settings(anonymized_telemetry=False))
+    monkeypatch.setattr(db, "_get_client", lambda: client)
+    monkeypatch.setattr(db, "_collection", None)
+    monkeypatch.setattr(db, "_collection_key", None)
+    monkeypatch.setattr(db, "resolved_model_revision", lambda: "ntbl-v1")
+    monkeypatch.setattr(db, "embed_texts", lambda texts: [_deterministic_vec(t) for t in texts])
+    manifests.clear_manifest_cache()
+    db.clear_query_embedding_cache()
+    retriever.invalidate_bm25_cache()
+    try:
+        raw_parts: list[str] = []
+        for idx in range(28):
+            if idx == 0:
+                raw_parts.append("Subject: 新设备登录提醒\n\n")
+            elif idx % 2 == 0:
+                raw_parts.append("\n\n")
+            elif idx == 13:
+                raw_parts.append(
+                    '[Table pe7a84a5fb23at1 row pe7a84a5fb23at1:r13 status=nested_table_flattened] '
+                    'pe7a84a5fb23at1:r13:c1 "column 1"="[nested table] 系统检测到您的账号于 2026-12-05 01:29 在新设备登录"'
+                )
+            elif idx == 25:
+                raw_parts.append(
+                    '[Table pe7a84a5fb23at1 row pe7a84a5fb23at1:r25 status=nested_table_flattened] '
+                    'pe7a84a5fb23at1:r25:c1 "column 1"="[nested table] 登录网易邮箱网页版查看安全记录并修改密码"'
+                )
+            else:
+                raw_parts.append(
+                    f'[Table pe7a84a5fb23at1 row pe7a84a5fb23at1:r{idx} status=nested_table_flattened] '
+                    f'pe7a84a5fb23at1:r{idx}:c1 "column 1"="[nested table]"'
+                )
+        full_text = "".join(raw_parts)
+        source_sha = hashlib.sha256(full_text.encode("utf-8")).hexdigest()
+        chunks: list[EmailChunk] = []
+        cursor = 0
+        for idx, part in enumerate(raw_parts):
+            start, end = cursor, cursor + len(part)
+            cursor = end
+            chunks.append(
+                EmailChunk(
+                    chunk_id=f"login_alert_chunk_{idx}",
+                    email_id="login_alert",
+                    chunk_index=idx,
+                    content=part,
+                    metadata={
+                        "subject": "新设备登录提醒",
+                        "sender": "notice@service.netease.com",
+                        "sender_name": "网易安全中心",
+                        "date": "2026-12-04T17:29:17+00:00",
+                        "labels": '["INBOX"]',
+                        "label_names": "[]",
+                        "thread_id": "thread-login",
+                        "message_id": "msg-login",
+                        "in_reply_to": "",
+                        "source_start": start,
+                        "source_end": end,
+                        "source_length": len(full_text),
+                        "source_sha256": source_sha,
+                    },
+                )
+            )
+        # Also include an email that genuinely has ONLY boilerplate chunks to test graceful fallback.
+        only_empty_table = '[Table empty1 row empty1:r1 status=nested_table_flattened] empty1:r1:c1 "column 1"="[nested table]"'
+        chunks.append(
+            EmailChunk(
+                chunk_id="empty_tbl_chunk_0",
+                email_id="empty_tbl_mail",
+                chunk_index=0,
+                content=only_empty_table,
+                metadata={
+                    "subject": "纯嵌套表占位邮件",
+                    "sender": "empty@service.test",
+                    "sender_name": "",
+                    "date": "2026-12-01T10:00:00+00:00",
+                    "labels": '["INBOX"]',
+                    "label_names": "[]",
+                    "thread_id": "thread-empty",
+                    "message_id": "msg-empty",
+                    "in_reply_to": "",
+                    "source_start": 0,
+                    "source_end": len(only_empty_table),
+                    "source_length": len(only_empty_table),
+                    "source_sha256": hashlib.sha256(only_empty_table.encode("utf-8")).hexdigest(),
+                },
+            )
+        )
+        db.index_chunks(chunks, replace=True)
+
+        # Sidecar path: "最近一封邮件说的是什么？" (top_n=3) returns exact substantive chunks 13 & 25!
+        out_sidecar = pipeline_mod.retrieve(
+            "最近一封邮件说的是什么？",
+            filters={"query": "最近一封邮件", "sender": "", "date_hint": "", "labels": []},
+            reference_time=REF_TIME,
+        )
+        assert [r.chunk_id for r in out_sidecar] == ["login_alert_chunk_13", "login_alert_chunk_25"]
+        assert "系统检测到" in out_sidecar[0].content
+        assert "登录网易邮箱网页版" in out_sidecar[1].content
+
+        # top_n=1 returns chunk 13 (NOT chunk 0/1/3)!
+        out_one = pipeline_mod.retrieve(
+            "最近一封邮件说的是什么？",
+            filters={},
+            top_n=1,
+            reference_time=REF_TIME,
+        )
+        assert [r.chunk_id for r in out_one] == ["login_alert_chunk_13"]
+
+        # Multi-email recency ("最新2封邮件") picks chunk 13 for login_alert and falls back gracefully to chunk 0 for empty_tbl_mail!
+        out_two = pipeline_mod.retrieve("最新2封邮件", filters={}, reference_time=REF_TIME)
+        assert [r.chunk_id for r in out_two] == ["login_alert_chunk_13", "empty_tbl_chunk_0"]
+
+        # Legacy fallback path (no sidecar): 100% identical parity!
+        monkeypatch.setattr(db, "_ensure_sidecar", lambda *a, **kw: None)
+        out_legacy = pipeline_mod.retrieve(
+            "最近一封邮件说的是什么？",
+            filters={},
+            reference_time=REF_TIME,
+        )
+        assert [r.chunk_id for r in out_legacy] == ["login_alert_chunk_13", "login_alert_chunk_25"]
+    finally:
+        retriever.invalidate_bm25_cache()
+        db.clear_query_embedding_cache()
+        manifests.clear_manifest_cache()
+        client.close()
+
+
+# ── 6. Prompt Contracts & Python 3.10 AST Compliance ─────────────────────────
 
 
 def test_prompts_document_brand_and_recency_rules_and_parse_python_310():

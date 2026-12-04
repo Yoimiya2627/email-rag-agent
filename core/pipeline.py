@@ -686,6 +686,7 @@ def retrieve(query: str, *, filters: dict = None, top_n: int = None,
             # When planner left sender="" for a brand/service inquiry (e.g. "App Store"),
             # supplement direct RFC From-header matches (e.g. Apple <no_reply@email.apple.com>)
             # within the exact same date/label scope so header-only brand emails are never missed.
+            brand_scope: FilterSpec | None = None
             brand_header_hits: List[SearchResult] = []
             if (
                 not scope.sender
@@ -709,8 +710,12 @@ def retrieve(query: str, *, filters: dict = None, top_n: int = None,
                     if scope.matches(row.metadata)
                 ]
                 if brand_header_hits:
-                    header_ids = {row.chunk_id for row in brand_header_hits}
-                    results = brand_header_hits + [row for row in results if row.chunk_id not in header_ids]
+                    # Preserve hybrid_search relevance order first so older
+                    # semantically relevant brand emails are never evicted by
+                    # chronological-only supplements.
+                    existing_ids = {row.chunk_id for row in results}
+                    supplemental = [row for row in brand_header_hits if row.chunk_id not in existing_ids]
+                    results = results + supplemental
                     details["brand_header_supplement"] = {
                         "brand": matched_brand,
                         "header_hit_count": len(brand_header_hits),
@@ -724,31 +729,40 @@ def retrieve(query: str, *, filters: dict = None, top_n: int = None,
             # History rewrites resolve follow-up subjects for the scorer too.
             scoring_query = rewritten if history else query
             details.update(stage="rerank", scoring_query=scoring_query)
-            if brand_header_hits:
-                header_eids = {row.email_id for row in brand_header_hits}
-                primary = [row for row in results if row.email_id in header_eids]
-                secondary = [row for row in results if row.email_id not in header_eids]
-                primary_top = _rerank_candidates(
-                    scoring_query,
-                    primary,
-                    top_n=min(top_n, len(primary)),
-                    rerank_limit=rerank_limit,
-                    details=details,
-                    diagnostics=diagnostics,
-                ) if primary else []
-                remaining_slots = max(0, top_n - len(primary_top))
-                if remaining_slots and secondary:
-                    secondary_top = _rerank_candidates(
+            if brand_scope is not None:
+                primary = [row for row in results if brand_scope.matches(row.metadata)]
+                secondary = [row for row in results if not brand_scope.matches(row.metadata)]
+                if primary:
+                    primary_top = _rerank_candidates(
                         scoring_query,
-                        secondary,
-                        top_n=remaining_slots,
+                        primary,
+                        top_n=min(top_n, len(primary)),
                         rerank_limit=rerank_limit,
                         details=details,
-                        diagnostics=None,
+                        diagnostics=diagnostics,
                     )
-                    results = primary_top + secondary_top
+                    remaining_slots = max(0, top_n - len(primary_top))
+                    if remaining_slots and secondary:
+                        secondary_top = _rerank_candidates(
+                            scoring_query,
+                            secondary,
+                            top_n=remaining_slots,
+                            rerank_limit=rerank_limit,
+                            details=details,
+                            diagnostics=None,
+                        )
+                        results = primary_top + secondary_top
+                    else:
+                        results = primary_top
                 else:
-                    results = primary_top
+                    results = _rerank_candidates(
+                        scoring_query,
+                        results,
+                        top_n=top_n,
+                        rerank_limit=rerank_limit,
+                        details=details,
+                        diagnostics=diagnostics,
+                    )
             else:
                 results = _rerank_candidates(
                     scoring_query,
