@@ -41,6 +41,23 @@ def _decode(row):
             "include_in_context": bool(row["include_context"]), "created_at": row["created_at"]}
 
 
+SESSION_TITLE_MAX_CHARS = 40
+
+
+def format_session_title(query, *, max_chars=SESSION_TITLE_MAX_CHARS):
+    """Build a single-line session title preview from a turn query."""
+    if not isinstance(query, str):
+        return ""
+    collapsed = " ".join(query.split())
+    if not collapsed:
+        return ""
+    if type(max_chars) is not int or max_chars < 2:
+        raise ValueError("invalid session title max_chars")
+    if len(collapsed) <= max_chars:
+        return collapsed
+    return collapsed[: max_chars - 1].rstrip() + "…"
+
+
 def excerpt_summary(turns, *, max_chars=300):
     """Bounded quoted excerpts with source IDs; no inferred facts or summaries."""
     if type(max_chars) is not int or not 40 <= max_chars <= 2000:
@@ -241,23 +258,43 @@ class SessionRepository(ContextRepositoryMixin):
         if type(offset) is not int or not 0 <= offset <= 1000000:
             raise ValueError("invalid session listing offset")
         with self._connect() as db:
-            rows = db.execute("""SELECT session_id, updated_at, revision
-                              FROM sessions WHERE owner_id=?
-                              ORDER BY updated_at DESC, session_id ASC LIMIT ? OFFSET ?""",
-                              (owner_id, limit + 1, offset)).fetchall()
+            rows = db.execute(
+                """SELECT session_id, updated_at, revision
+                   FROM sessions WHERE owner_id=?
+                   ORDER BY updated_at DESC, session_id ASC LIMIT ? OFFSET ?""",
+                (owner_id, limit + 1, offset),
+            ).fetchall()
             page_rows = rows[:limit]
             counts = {}
+            titles = {}
             if page_rows:
                 session_ids = [row["session_id"] for row in page_rows]
                 placeholders = ",".join("?" for _ in session_ids)
-                for cnt_row in db.execute(
-                    f"SELECT session_id, COUNT(*) AS turn_count FROM session_turns "
-                    f"WHERE owner_id=? AND session_id IN ({placeholders}) GROUP BY session_id",
+                for meta_row in db.execute(
+                    f"""SELECT agg.session_id, agg.turn_count, first_turn.query AS first_query
+                        FROM (
+                            SELECT session_id, COUNT(*) AS turn_count, MIN(seq) AS first_seq
+                            FROM session_turns
+                            WHERE owner_id=? AND session_id IN ({placeholders})
+                            GROUP BY session_id
+                        ) AS agg
+                        JOIN session_turns AS first_turn ON first_turn.seq = agg.first_seq""",
                     (owner_id, *session_ids),
                 ):
-                    counts[cnt_row["session_id"]] = cnt_row["turn_count"]
-        return {"sessions": [{**dict(row), "turn_count": counts.get(row["session_id"], 0)} for row in page_rows],
-                "next_offset": offset + limit if len(rows) > limit else None}
+                    sid = meta_row["session_id"]
+                    counts[sid] = meta_row["turn_count"]
+                    titles[sid] = format_session_title(meta_row["first_query"])
+        return {
+            "sessions": [
+                {
+                    **dict(row),
+                    "turn_count": counts.get(row["session_id"], 0),
+                    "title": titles.get(row["session_id"], ""),
+                }
+                for row in page_rows
+            ],
+            "next_offset": offset + limit if len(rows) > limit else None,
+        }
 
     def get_turn(self, owner_id, session_id, turn_id):
         with self._connect() as db:

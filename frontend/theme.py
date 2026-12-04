@@ -33,10 +33,10 @@ _CSS = """
 [data-testid="stMarkdownContainer"] hr {border:0;border-top:1px solid var(--mail-rule);margin:.8rem 0}
 
 /* Native mobile navigation, error messages and service controls remain usable. */
-[data-testid="stSidebar"] {width:216px!important;min-width:216px!important;max-width:216px!important;background:var(--mail-canvas);color:var(--mail-ink);border-right:1px solid var(--mail-rule)}
+[data-testid="stSidebar"] {width:244px!important;min-width:244px!important;max-width:244px!important;background:var(--mail-canvas);color:var(--mail-ink);border-right:1px solid var(--mail-rule)}
 [data-testid="stSidebarContent"] {padding:0 14px}
 [data-testid="stSidebarUserContent"] {padding:.3rem .125rem 1rem;margin:0;width:100%}
-[data-testid="stSidebarUserContent"] > div > [data-testid="stVerticalBlock"] {min-height:calc(100dvh - 90px);gap:1rem}
+[data-testid="stSidebarUserContent"] > div > [data-testid="stVerticalBlock"] {min-height:calc(100dvh - 90px);gap:.75rem}
 [data-testid="stSidebarUserContent"] > div > [data-testid="stVerticalBlock"] > [data-testid="stLayoutWrapper"]:has(> .st-key-sidebar_account) {margin-top:auto}
 .mail-brand {display:flex;align-items:center;gap:9px;margin:0 0 .6rem;color:var(--mail-ink)}
 .mail-brand svg {width:25px;height:25px;color:var(--mail-action);flex:none}
@@ -51,6 +51,22 @@ _CSS = """
 .st-key-mail_nav [role="radiogroup"] > label:has(input:checked) [data-testid="stMarkdownContainer"] p {color:var(--mail-action);font-weight:600}
 .st-key-mail_nav [role="radiogroup"] > label:hover {background:var(--mail-rule)}
 .st-key-mail_nav [role="radiogroup"] > label:focus-within {outline:2px solid var(--mail-action);outline-offset:2px}
+.st-key-sidebar_sessions {padding-top:.75rem;border-top:1px solid var(--mail-rule);min-width:0}
+.st-key-sidebar_sessions [data-testid="stVerticalBlock"] {gap:.25rem}
+.st-key-sidebar_sessions_list {max-height:clamp(140px,calc(100dvh - 410px),420px);overflow-y:auto;overflow-x:hidden;padding-right:2px}
+.st-key-sidebar_sessions_list [data-testid="stVerticalBlock"] {gap:2px}
+.st-key-sidebar_sessions_list [data-testid="stHorizontalBlock"] {flex-wrap:nowrap;gap:2px;align-items:center}
+.st-key-sidebar_sessions_list [data-testid="stColumn"]:first-child {min-width:0;flex:1 1 auto}
+.st-key-sidebar_sessions_list [data-testid="stColumn"]:last-child {flex:0 0 28px;min-width:28px;max-width:28px}
+.st-key-sidebar_sessions_list [data-testid="stBaseButton-primary"] {background:var(--mail-action-soft);border:1px solid transparent;color:var(--mail-action);min-height:32px;padding:4px 8px;border-radius:7px;justify-content:flex-start;text-align:left}
+.st-key-sidebar_sessions_list [data-testid="stBaseButton-primary"]:hover {background:var(--mail-action-soft);filter:none;color:var(--mail-action)}
+.st-key-sidebar_sessions_list [data-testid="stBaseButton-primary"] p {font-weight:600;color:var(--mail-action)}
+.st-key-sidebar_sessions_list [data-testid="stBaseButton-secondary"] {background:transparent;border:1px solid transparent;color:var(--mail-ink);min-height:32px;padding:4px 8px;border-radius:7px;justify-content:flex-start;text-align:left}
+.st-key-sidebar_sessions_list [data-testid="stBaseButton-secondary"]:hover {background:var(--mail-rule);border-color:transparent;color:var(--mail-ink)}
+.st-key-sidebar_sessions_list :is([data-testid="stBaseButton-primary"],[data-testid="stBaseButton-secondary"]) [data-testid="stMarkdownContainer"] {width:100%;min-width:0;overflow:hidden}
+.st-key-sidebar_sessions_list :is([data-testid="stBaseButton-primary"],[data-testid="stBaseButton-secondary"]) p {font-size:13px;line-height:1.45;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:left;margin:0}
+.st-key-sidebar_sessions_list [data-testid="stBaseButton-tertiary"] {min-height:28px;height:28px;width:28px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--mail-muted);opacity:.55}
+.st-key-sidebar_sessions_list [data-testid="stBaseButton-tertiary"]:hover,.st-key-sidebar_sessions_list [data-testid="stBaseButton-tertiary"]:focus-visible {background:var(--mail-rule);color:#B42318;opacity:1}
 .st-key-sidebar_account {margin-top:auto;padding-top:1rem;border-top:1px solid var(--mail-rule)}
 .st-key-sidebar_account [data-testid="stVerticalBlock"] {gap:.4rem}
 .st-key-sidebar_account [data-testid="stPopover"] button {border:0;padding:0 .1rem;color:var(--mail-muted);background:transparent;min-height:30px}
