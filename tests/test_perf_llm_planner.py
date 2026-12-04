@@ -33,7 +33,6 @@ from agents.runtime import RunContext, use_run_context
 import config.settings as cfg
 import core.generator as generator_mod
 import core.pipeline as pipeline_mod
-from core.memory import ConversationMemory
 from core.model_errors import PermanentModelProviderError
 from models.schemas import AgentRequest, AgentResponse, IntentType, SearchResult
 
@@ -651,6 +650,58 @@ def test_route_end_to_end_eliminates_redundant_pipeline_llm_calls(monkeypatch):
     resp_reused = route(AgentRequest(query="找一下alice发来的星舟预算邮件"), plan=pre_plan)
     assert resp_reused.intent == IntentType.RETRIEVE
     assert "5000" in resp_reused.answer
+
+
+@pytest.mark.parametrize(
+    "sentinel_attr,target_attr",
+    [
+        ("_REAL_EXTRACT_FILTERS", "extract_filters"),
+        ("_REAL_REWRITE_QUERY", "rewrite_query"),
+        ("_REAL_RETRIEVE", "retrieve"),
+    ],
+)
+def test_route_passes_allow_filters_false_when_pipeline_sentinel_is_patched(
+    monkeypatch, sentinel_attr, target_attr
+):
+    real_fn = getattr(pipeline_mod, target_attr)
+    # Ensure the W3 sentinel exists even on pre-W3 worktree bases.
+    monkeypatch.setattr(pipeline_mod, sentinel_attr, real_fn, raising=False)
+    monkeypatch.setattr(pipeline_mod, target_attr, lambda *a, **kw: None)
+
+    seen_calls = []
+    real_plan_query = coord_mod.plan_query
+
+    def spy_plan_query(query, history=None, *, allow_filters=True):
+        seen_calls.append((query, history, allow_filters))
+        return real_plan_query(query, history=history, allow_filters=allow_filters)
+
+    monkeypatch.setattr(coord_mod, "plan_query", spy_plan_query)
+    model = _mock_client(_reply('{"intent":"retrieve"}'))
+    monkeypatch.setattr(coord_mod, "_get_client", lambda: model)
+    monkeypatch.setattr(
+        retriever_mod,
+        "RetrieverAgent",
+        lambda: NS(run=lambda req, memory=None, **kw: AgentResponse(answer="ok", sources=[], metadata={"kw": kw})),
+    )
+
+    resp = route(AgentRequest(query="查一下预算邮件"))
+    assert resp.intent == IntentType.RETRIEVE
+    assert seen_calls == [("查一下预算邮件", None, False)]
+    # With allow_filters=False, plan_query delegated to classify_intent (_INTENT_SYSTEM) and emitted no filters.
+    assert model.chat.completions.create.call_args.kwargs["messages"][0]["content"] == _INTENT_SYSTEM
+    assert resp.metadata["kw"] == {}
+
+    # When sentinel matches unpatched function, route() passes allow_filters=True.
+    seen_calls.clear()
+    monkeypatch.setattr(pipeline_mod, target_attr, real_fn)
+    unpatched_model = _mock_client(
+        _reply('{"intent":"retrieve","query":"预算邮件","sender":"","date_hint":"","labels":[]}')
+    )
+    monkeypatch.setattr(coord_mod, "_get_client", lambda: unpatched_model)
+    resp_unpatched = route(AgentRequest(query="查一下预算邮件"))
+    assert resp_unpatched.intent == IntentType.RETRIEVE
+    assert seen_calls == [("查一下预算邮件", None, True)]
+    assert resp_unpatched.metadata["kw"]["filters"]["query"] == "预算邮件"
 
 
 # ── 7. mailbox_status_agent plan caching ──────────────────────────────────────

@@ -193,7 +193,7 @@ def classify_intent(query: str, history=None) -> IntentType:
     except Exception as exc:
         permanent = find_permanent_model_error(exc)
         if permanent is not None:
-            raise permanent
+            raise permanent from None
         logger.warning("Intent classification failed; error_type=%s; defaulting to general", type(exc).__name__)
         return IntentType.GENERAL
 
@@ -286,7 +286,7 @@ def plan_query(query: str, history=None, *, allow_filters: bool = True) -> Query
     except Exception as exc:
         permanent = find_permanent_model_error(exc)
         if permanent is not None:
-            raise permanent
+            raise permanent from None
         logger.warning("Query planning failed; error_type=%s; defaulting to general", type(exc).__name__)
         return QueryPlan(intent=IntentType.GENERAL)
 
@@ -315,7 +315,21 @@ def route(
         if resolved_intent == plan_intent:
             active_plan = plan
     elif intent is None:
-        active_plan = plan_query(request.query, history=history) if history else plan_query(request.query)
+        import core.pipeline as pipeline_mod
+        real_ef = getattr(pipeline_mod, "_REAL_EXTRACT_FILTERS", None)
+        real_rq = getattr(pipeline_mod, "_REAL_REWRITE_QUERY", None)
+        real_rt = getattr(pipeline_mod, "_REAL_RETRIEVE", None)
+        allow_filters = (
+            (real_ef is None or pipeline_mod.extract_filters is real_ef)
+            and (real_rq is None or pipeline_mod.rewrite_query is real_rq)
+            and (real_rt is None or pipeline_mod.retrieve is real_rt)
+        )
+        plan_kwargs: Dict[str, Any] = {}
+        if history:
+            plan_kwargs["history"] = history
+        if _accepts_kwarg(plan_query, "allow_filters"):
+            plan_kwargs["allow_filters"] = allow_filters
+        active_plan = plan_query(request.query, **plan_kwargs)
         resolved_intent = _coerce_intent(active_plan.intent)
     else:
         resolved_intent = _coerce_intent(intent)
