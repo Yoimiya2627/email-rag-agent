@@ -13,6 +13,7 @@ from openai import OpenAI, APITimeoutError
 from core.model_errors import PermanentModelProviderError
 from core.model_clients import get_model_client, create_completion, ModelBudgetExceeded
 from core.memory import build_model_messages
+from core import gpu_runtime
 from agents.runtime import RunCancelled
 
 import config.settings as cfg
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 _client = None
 _cross_encoder = None
 _cross_encoder_key = None
+_cross_encoder_identity = None
 _cross_encoder_lock = threading.Lock()
 
 # Degradation level tracking (module-level, reset on process start).
@@ -134,16 +136,21 @@ def _is_local_cache_miss(exc: BaseException) -> bool:
 
 def _construct_cross_encoder(cross_encoder_cls, model_name: str, *, local_files_only: bool | None, **kwargs):
     """Instantiate CrossEncoder while gracefully dropping unsupported kwargs."""
-    attempts = []
     base = dict(kwargs)
-    if local_files_only is not None:
-        attempts.append({**base, "local_files_only": local_files_only})
-        if "max_length" in base:
-            no_max = {k: v for k, v in base.items() if k != "max_length"}
-            attempts.append({**no_max, "local_files_only": local_files_only})
-    attempts.append(base)
+    variants = [base]
+    if "model_kwargs" in base:
+        variants.append({k: v for k, v in base.items() if k != "model_kwargs"})
     if "max_length" in base:
-        attempts.append({k: v for k, v in base.items() if k != "max_length"})
+        variants.append({k: v for k, v in base.items() if k != "max_length"})
+    if "model_kwargs" in base and "max_length" in base:
+        variants.append({k: v for k, v in base.items() if k not in ("model_kwargs", "max_length")})
+
+    attempts = []
+    if local_files_only is not None:
+        for variant in variants:
+            attempts.append({**variant, "local_files_only": local_files_only})
+    attempts.extend(variants)
+
     last_error = None
     for call_kwargs in attempts:
         try:
@@ -153,21 +160,59 @@ def _construct_cross_encoder(cross_encoder_cls, model_name: str, *, local_files_
     raise last_error
 
 
-def _get_cross_encoder():
+def _get_cross_encoder(*, target_device: str | None = None, target_dtype: str | None = None):
     """Lazy-load the local cross-encoder so normal imports stay lightweight.
 
     Tries local_files_only=True first to avoid multi-second HuggingFace Hub
     HEAD/revision checks when the model is already cached, falling back to
     online loading only on a local cache miss.
     """
-    global _cross_encoder, _cross_encoder_key
-    key = (cfg.CROSS_ENCODER_MODEL, cfg.CROSS_ENCODER_DEVICE, getattr(cfg, "CROSS_ENCODER_MAX_LENGTH", None))
+    global _cross_encoder, _cross_encoder_key, _cross_encoder_identity
+    max_length = getattr(cfg, "CROSS_ENCODER_MAX_LENGTH", None)
+    if target_device is None:
+        req_vram = (
+            None
+            if gpu_runtime.gpu_coordinator.is_resident_on_gpu("reranker")
+            else gpu_runtime.required_vram_mb("reranker")
+        )
+        resolved_device, resolved_dtype = gpu_runtime.resolve_device_and_dtype(
+            getattr(cfg, "CROSS_ENCODER_DEVICE", "cpu"),
+            getattr(cfg, "CROSS_ENCODER_DTYPE", "auto"),
+            role="reranker",
+            require_vram_mb=req_vram,
+        )
+    else:
+        resolved_device, resolved_dtype = gpu_runtime.resolve_device_and_dtype(
+            target_device,
+            target_dtype if target_dtype is not None else getattr(cfg, "CROSS_ENCODER_DTYPE", "auto"),
+            role="reranker",
+            require_vram_mb=None,
+        )
+    identity = (cfg.CROSS_ENCODER_MODEL, max_length)
+    key = (cfg.CROSS_ENCODER_MODEL, resolved_device, max_length, resolved_dtype)
     with _cross_encoder_lock:
-        if _cross_encoder is None or (_cross_encoder_key is not None and _cross_encoder_key != key):
+        reuse_in_memory = (
+            _cross_encoder is not None
+            and _cross_encoder_identity == identity
+            and gpu_runtime.is_torch_model(_cross_encoder)
+        )
+        need_load = (
+            _cross_encoder is None
+            or (
+                _cross_encoder_key is not None
+                and _cross_encoder_key != key
+                and not reuse_in_memory
+            )
+        )
+        if need_load:
             from sentence_transformers import CrossEncoder
-            kwargs = {"device": cfg.CROSS_ENCODER_DEVICE}
-            if key[2]:
-                kwargs["max_length"] = key[2]
+            kwargs = {"device": resolved_device}
+            if max_length:
+                kwargs["max_length"] = max_length
+            if resolved_device != "cpu" and resolved_dtype != "float32":
+                torch_dtype = gpu_runtime.resolve_torch_dtype(resolved_dtype)
+                if torch_dtype is not None:
+                    kwargs["model_kwargs"] = {"torch_dtype": torch_dtype}
             try:
                 model = _construct_cross_encoder(
                     CrossEncoder, cfg.CROSS_ENCODER_MODEL, local_files_only=True, **kwargs
@@ -179,19 +224,44 @@ def _get_cross_encoder():
                 model = _construct_cross_encoder(
                     CrossEncoder, cfg.CROSS_ENCODER_MODEL, local_files_only=False, **kwargs
                 )
+            if resolved_dtype != "float32":
+                gpu_runtime.wrap_fp32_activation(model)
             _cross_encoder = model
+            _cross_encoder_identity = identity
+            gpu_runtime.gpu_coordinator.register_model(
+                "reranker",
+                _cross_encoder,
+                device=resolved_device,
+                dtype=resolved_dtype,
+            )
+        else:
+            if _cross_encoder_identity is None:
+                _cross_encoder_identity = identity
+            if resolved_dtype != "float32":
+                gpu_runtime.wrap_fp32_activation(_cross_encoder)
         _cross_encoder_key = key
         return _cross_encoder
 
 
-def _cross_encoder_batch_size() -> int:
+_REAL_GET_CROSS_ENCODER = _get_cross_encoder
+
+
+def _cross_encoder_batch_size(device: str | None = None) -> int:
     configured = getattr(cfg, "CROSS_ENCODER_BATCH_SIZE", None)
     if configured is not None:
         if isinstance(configured, bool) or not isinstance(configured, int) or configured < 1:
             raise ValueError("CROSS_ENCODER_BATCH_SIZE must be a positive integer")
         return configured
-    device = str(getattr(cfg, "CROSS_ENCODER_DEVICE", "cpu") or "cpu").lower()
-    return 4 if device.startswith("cpu") else 32
+    if device is None:
+        raw_device = getattr(cfg, "CROSS_ENCODER_DEVICE", "cpu") or "cpu"
+        device, _ = gpu_runtime.resolve_device_and_dtype(
+            raw_device,
+            getattr(cfg, "CROSS_ENCODER_DTYPE", "auto"),
+            role="reranker",
+            require_vram_mb=None,
+        )
+    dev = str(device or "cpu").strip().lower()
+    return 4 if dev.startswith("cpu") else 8
 
 
 def _predict_cross_encoder(model, pairs: List[tuple[str, str]], batch_size: int):
@@ -273,18 +343,103 @@ Return strict JSON only:
 {{"scores": [score1, score2, ...]}}"""
 
 
+def _current_cross_encoder_for(target_device: str, target_dtype: str):
+    max_length = getattr(cfg, "CROSS_ENCODER_MAX_LENGTH", None)
+    identity = (cfg.CROSS_ENCODER_MODEL, max_length)
+    key = (cfg.CROSS_ENCODER_MODEL, target_device, max_length, target_dtype)
+    if _cross_encoder is None:
+        return None
+    if gpu_runtime.is_torch_model(_cross_encoder) and _cross_encoder_identity == identity:
+        return _cross_encoder
+    if _cross_encoder_key is None or _cross_encoder_key == key:
+        return _cross_encoder
+    return None
+
+
+def _sync_cross_encoder_ready(model, active_device: str, active_dtype: str) -> None:
+    global _cross_encoder_key
+    if active_dtype != "float32":
+        gpu_runtime.wrap_fp32_activation(model)
+    max_length = getattr(cfg, "CROSS_ENCODER_MAX_LENGTH", None)
+    with _cross_encoder_lock:
+        if _cross_encoder is model:
+            _cross_encoder_key = (cfg.CROSS_ENCODER_MODEL, active_device, max_length, active_dtype)
+
+
+def _predict_with_oom_recovery(
+    model,
+    sorted_pairs: List[tuple[str, str]],
+    *,
+    active_device: str,
+    lease=None,
+) -> List[float]:
+    cur_device = active_device
+    cur_batch_size = _cross_encoder_batch_size(cur_device)
+    while True:
+        try:
+            raw_scores = _predict_cross_encoder(model, sorted_pairs, cur_batch_size)
+            break
+        except Exception as exc:
+            if not gpu_runtime.is_oom_error(exc) or cur_device == "cpu":
+                raise
+            gpu_runtime.clear_cuda_cache()
+            if cur_batch_size > 1:
+                next_bs = max(1, cur_batch_size // 2)
+                logger.warning(
+                    "Cross-encoder CUDA OOM at batch_size=%d; retrying with batch_size=%d",
+                    cur_batch_size,
+                    next_bs,
+                )
+                cur_batch_size = next_bs
+            else:
+                logger.warning(
+                    "Cross-encoder CUDA OOM at batch_size=1; falling back to CPU float32"
+                )
+                if lease is not None:
+                    cur_device, cur_dtype = lease.fallback_to_cpu()
+                else:
+                    gpu_runtime.move_model(model, "cpu", dtype="float32")
+                    gpu_runtime.clear_cuda_cache()
+                    cur_device, cur_dtype = "cpu", "float32"
+                _sync_cross_encoder_ready(model, cur_device, cur_dtype)
+                cur_batch_size = _cross_encoder_batch_size("cpu")
+    return _to_float_scores(raw_scores)
+
+
 def _rerank_with_cross_encoder(query: str, results: List[SearchResult], top_n: int) -> List[SearchResult]:
     pairs = [(query, _truncate_for_rerank(r.content)) for r in results]
     check_model_context(pairs)
     remaining_timeout(cfg.LLM_TIMEOUT)
-    model = _get_cross_encoder()
-    batch_size = _cross_encoder_batch_size()
     # Sort descending by combined length so compact micro-batches group
     # similarly-sized sequences (eliminating padding waste), then restore
     # scores to the original candidate order with zero accuracy drift.
     order = sorted(range(len(pairs)), key=lambda i: len(pairs[i][0]) + len(pairs[i][1]), reverse=True)
     sorted_pairs = [pairs[i] for i in order]
-    sorted_scores = _to_float_scores(_predict_cross_encoder(model, sorted_pairs, batch_size))
+    if _get_cross_encoder is not _REAL_GET_CROSS_ENCODER:
+        model = _get_cross_encoder()
+        resolved_device, _ = gpu_runtime.resolve_device_and_dtype(
+            getattr(cfg, "CROSS_ENCODER_DEVICE", "cpu"),
+            getattr(cfg, "CROSS_ENCODER_DTYPE", "auto"),
+            role="reranker",
+            require_vram_mb=None,
+        )
+        sorted_scores = _predict_with_oom_recovery(
+            model, sorted_pairs, active_device=resolved_device, lease=None
+        )
+    else:
+        with gpu_runtime.gpu_coordinator.lease(
+            "reranker",
+            configured_device=getattr(cfg, "CROSS_ENCODER_DEVICE", "cpu"),
+            configured_dtype=getattr(cfg, "CROSS_ENCODER_DTYPE", "auto"),
+            load_model=lambda dev, dt: _get_cross_encoder(target_device=dev, target_dtype=dt),
+            current_model_fn=_current_cross_encoder_for,
+            on_model_ready=_sync_cross_encoder_ready,
+            priority=2,
+            release_to_cpu_on_exit=False,
+        ) as lease:
+            sorted_scores = _predict_with_oom_recovery(
+                lease.model, sorted_pairs, active_device=lease.device, lease=lease
+            )
     remaining_timeout(cfg.LLM_TIMEOUT)
     if len(sorted_scores) != len(results):
         raise ValueError(f"Score count mismatch: {len(sorted_scores)} vs {len(results)}")
