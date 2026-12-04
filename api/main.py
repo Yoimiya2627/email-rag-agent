@@ -30,7 +30,6 @@ from agents.coordinator import (
     _REAL_PLAN_QUERY,
     _RETRIEVAL_INTENTS,
 )
-_REAL_ROUTE = route
 from agents.general_agent import direct_general_response
 from agents.approvals import ApprovalStore
 from agents.mail_providers import MailProviderError, create_mail_provider_from_settings
@@ -57,6 +56,7 @@ admission = AdmissionGate(cfg.MAX_ACTIVE_REQUESTS)
 _jobs = None
 _jobs_lock = threading.Lock()
 readiness = Readiness()
+_REAL_ROUTE = route
 
 
 @asynccontextmanager
@@ -629,6 +629,7 @@ def _can_forward_plan_filters(pipeline_mod) -> bool:
     return (
         pipeline_mod.extract_filters is pipeline_mod._REAL_EXTRACT_FILTERS
         and pipeline_mod.rewrite_query is pipeline_mod._REAL_REWRITE_QUERY
+        and pipeline_mod.retrieve is pipeline_mod._REAL_RETRIEVE
     )
 
 
@@ -826,6 +827,8 @@ async def chat_stream(request: AgentRequest, identity: Identity = Depends(requir
                         history = memory.to_messages()
                         remaining_timeout(cfg.LLM_TIMEOUT)
                         intent, plan = _resolve_cached_classification(classified, history, context.task_context)
+                        if plan is not None and not _can_forward_plan_filters(pipeline_mod):
+                            plan = None
                         if intent is None:
                             active_classify = _active_classify_intent()
                             active_plan_query = _active_plan_query()
@@ -854,6 +857,7 @@ async def chat_stream(request: AgentRequest, identity: Identity = Depends(requir
                         and plan is not None
                         and plan.filter_error
                         and intent in _RETRIEVAL_INTENTS
+                        and _can_forward_plan_filters(pipeline_mod)
                     ):
                         raise ValueError(plan.filter_error)
                     if intent == IntentType.RETRIEVE:
@@ -864,7 +868,6 @@ async def chat_stream(request: AgentRequest, identity: Identity = Depends(requir
                                 or plan.rewritten_query is not None
                                 or plan.reference_time is not None
                             )
-                            and pipeline_mod.retrieve is pipeline_mod._REAL_RETRIEVE
                             and _can_forward_plan_filters(pipeline_mod)
                             and retriever_mod.retrieve is pipeline_mod._REAL_RETRIEVE
                             and getattr(retriever_mod.RetrieverAgent, 'run', None) is retriever_mod._REAL_RUN

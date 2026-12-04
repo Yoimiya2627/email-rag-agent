@@ -978,6 +978,81 @@ def test_status_candidate_pre_context_filter_error_fails_closed_fresh_but_drops_
     assert "2026年3月26日" in parsed_ok["result"]["answer"]
 
 
+@pytest.mark.parametrize("endpoint", ["/chat", "/chat/stream"])
+@pytest.mark.parametrize("patched_attr", ["extract_filters", "rewrite_query", "retrieve"])
+def test_pre_context_plan_filter_error_deferred_to_patched_pipeline_on_chat_and_stream(
+    monkeypatch, endpoint, patched_attr
+):
+    query = "3月26日邮件里大概提到了多少次接入方案"
+    assert status_mod.status_candidate(query) is True
+    assert status_mod.is_mailbox_status_question(query) is False
+
+    fixed_now = datetime(2026, 9, 10, 12, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+    monkeypatch.setattr(pipeline_mod, "_now", lambda: fixed_now)
+    monkeypatch.setattr(cfg, "ENABLE_QUERY_REWRITE", patched_attr == "rewrite_query")
+    hit = _hit(date="2026-03-26T10:00:00+08:00")
+
+    bad_pre_plan = _reply('{"intent":"retrieve","query":"接入方案","sender":"","date_hint":"3月26日","labels":[]}')
+    monkeypatch.setattr(coord_mod, "_get_client", lambda: _mock_client(bad_pre_plan))
+    monkeypatch.setattr(pipeline_mod, "hybrid_search", lambda q, top_k=None, filters=None: [hit])
+    monkeypatch.setattr(pipeline_mod, "rerank", lambda q, rows, top_n=None: rows[:top_n])
+
+    pipeline_called = []
+    if patched_attr == "extract_filters":
+        def fake_extract(q, **kwargs):
+            pipeline_called.append(("extract_filters", q))
+            return {"query": "接入方案", "sender": "", "date_hint": "2026-03-26", "labels": []}
+
+        monkeypatch.setattr(pipeline_mod, "extract_filters", fake_extract)
+    elif patched_attr == "rewrite_query":
+        def fake_rewrite(q, history=None):
+            pipeline_called.append(("rewrite_query", q))
+            return "2026-03-26 接入方案"
+
+        monkeypatch.setattr(pipeline_mod, "rewrite_query", fake_rewrite)
+        monkeypatch.setattr(
+            pipeline_mod,
+            "_get_client",
+            lambda: _mock_client(_reply('{"query":"接入方案","sender":"","date_hint":"2026-03-26","labels":[]}')),
+        )
+    else:
+        def fake_retrieve(q, **kwargs):
+            pipeline_called.append(("retrieve", q))
+            return [hit]
+
+        monkeypatch.setattr(pipeline_mod, "retrieve", fake_retrieve)
+        monkeypatch.setattr(
+            pipeline_mod,
+            "_get_client",
+            lambda: _mock_client(_reply('{"query":"接入方案","sender":"","date_hint":"2026-03-26","labels":[]}')),
+        )
+
+    if endpoint == "/chat":
+        monkeypatch.setattr(generator_mod, "_get_client", lambda: _mock_client(_reply("PATCHED PIPELINE OK")))
+    else:
+        monkeypatch.setattr(
+            generator_mod,
+            "_get_client",
+            lambda: _mock_client(FakeStream([_delta("PATCHED PIPELINE OK"), _delta(None, finish="stop")])),
+        )
+
+    sid = f"defect2-{patched_attr}-{endpoint.replace('/', '_')}"
+    resp = TestClient(api.app).post(endpoint, json={"query": query, "session_id": sid})
+    if endpoint == "/chat":
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["answer"] == "PATCHED PIPELINE OK"
+    else:
+        parsed = _parse_sse(resp)
+        assert parsed["done"] is True
+        assert "error" not in parsed["terminal"]
+        assert parsed["terminal"]["metadata"]["status"] == "success"
+        assert parsed["result"]["answer"] == "PATCHED PIPELINE OK"
+
+    if patched_attr in ("extract_filters", "rewrite_query") or endpoint == "/chat/stream":
+        assert len(pipeline_called) == 1
+        assert pipeline_called[0][0] == patched_attr
+
+
 # ── 9. Specialist disconnect closes handle.tokens & provider stream ──────────
 
 
@@ -1008,7 +1083,7 @@ def test_chat_stream_specialist_closes_stream_on_early_disconnect(monkeypatch):
     assert raw.closed == 1
 
 
-# ── 9. Python 3.10 AST compatibility ─────────────────────────────────────────
+# ── 10. Python 3.10 AST compatibility ────────────────────────────────────────
 
 
 def test_w5_files_parse_with_python_310_ast():
