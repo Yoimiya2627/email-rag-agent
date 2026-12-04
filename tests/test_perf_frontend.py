@@ -428,6 +428,7 @@ def test_jobs_panel_suppresses_idle_polling_and_polls_only_when_active():
 @pytest.mark.parametrize("state,expected_run_every", [
     ("waiting", None),
     ("blocked", None),
+    ("active", 2),
     ("running", 2),
     ("queued", 2),
 ])
@@ -444,6 +445,72 @@ def test_mailbox_sync_progress_polls_only_when_sync_active(state, expected_run_e
         assert not app.exception
         assert fragment.call_count >= 1
         assert fragment.call_args.kwargs["run_every"] == expected_run_every
+
+
+def test_mailbox_active_schedule_poll_tick_bypasses_read_cache():
+    import frontend.app as app_mod
+    from frontend.mailbox_view import _get_fresh, _render_sync_progress
+
+    # Verify _get_fresh falls back cleanly for 1-arg test stubs without bypass_cache.
+    assert _get_fresh(lambda path: {"path": path}, "/mailboxes/a/schedule") == {"path": "/mailboxes/a/schedule"}
+
+    # Simulate an active scheduled sync ('active' from core/mail_schedule.py) whose
+    # /schedule response is ALREADY cached in the 5s read cache, then changes to 'waiting'
+    # before the 2s poll tick fires. The poll tick must bypass the 5s cache and call st.rerun().
+    state_dict = {}
+    captured_fragment = {}
+    reruns = []
+    schedule_payload = {
+        "enabled": True,
+        "worker_enabled": True,
+        "revision": 2,
+        "state": "active",
+        "last_job_id": None,
+        "next_due": 9999999999,
+    }
+    http_gets = []
+
+    def fake_get(url, **kwargs):
+        http_gets.append(url)
+        return _ok(dict(schedule_payload))
+
+    def fake_fragment(*, run_every=None):
+        def decorator(fn):
+            captured_fragment["run_every"] = run_every
+            captured_fragment["fn"] = fn
+            return fn
+        return decorator
+
+    stub_st = SimpleNamespace(
+        session_state=state_dict,
+        fragment=fake_fragment,
+        caption=Mock(),
+        warning=Mock(),
+        info=Mock(),
+        button=lambda *a, **k: False,
+        rerun=lambda *a, **k: reruns.append(True),
+    )
+
+    with patch.object(app_mod, "st", stub_st), patch("requests.get", side_effect=fake_get):
+        # Prime the 5s TTL read cache with state='active'.
+        cached_initial = app_mod._get("/mailboxes/" + ACCOUNT["id"] + "/schedule")
+        assert cached_initial["state"] == "active"
+        assert len(http_gets) == 1
+
+        # Initial render uses passed schedule (no duplicate GET) and registers 2s poll timer.
+        _render_sync_progress(stub_st, app_mod._get, ACCOUNT["id"], cached_initial)
+        assert captured_fragment["run_every"] == 2
+        assert len(http_gets) == 1
+        assert reruns == []
+
+        # Backend transitions schedule to 'waiting' BEFORE 5s TTL expires; 2s poll tick fires.
+        schedule_payload["state"] = "waiting"
+        captured_fragment["fn"]()
+
+        # Poll tick MUST have bypassed the 5s cache, fetched live 'waiting', invalidated cache, and rerun.
+        assert len(http_gets) == 2
+        assert len(reruns) == 1
+        assert state_dict.get("_http_read_cache_rev", 0) >= 1
 
 
 def test_mailbox_sync_does_not_refetch_succeeded_job_on_idle_clicks():

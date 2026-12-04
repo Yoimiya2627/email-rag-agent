@@ -8,6 +8,7 @@ import uuid
 
 ATTACHMENT_LOCATIONS_PREVIEW_LIMIT = 50
 _SYNC_ACTIVE_STATUSES = frozenset({'queued', 'running'})
+_SCHEDULE_ACTIVE_STATES = frozenset({'active', 'queued', 'running'})
 _SYNC_TERMINAL_STATUSES = frozenset({'succeeded', 'failed', 'cancelled', 'interrupted', 'incomplete'})
 _PLAIN_LABEL_RE = re.compile(r'([\\`*_{}\[\]()#+.!|<>~\-])')
 
@@ -18,6 +19,14 @@ def _invalidate_http_cache(st):
         return
     state['_http_read_cache_rev'] = int(state.get('_http_read_cache_rev', 0)) + 1
     state['_http_read_cache'] = {}
+
+
+def _get_fresh(get, endpoint):
+    """Fetch endpoint bypassing short-TTL read cache when supported by the injected getter."""
+    try:
+        return get(endpoint, bypass_cache=True)
+    except TypeError:
+        return get(endpoint)
 
 
 def _render_sync_progress(st, get, account_id, schedule=None):
@@ -33,9 +42,9 @@ def _render_sync_progress(st, get, account_id, schedule=None):
     schedule_running = (
         bool(schedule.get('enabled'))
         and schedule.get('worker_enabled', True)
-        and schedule.get('state') in _SYNC_ACTIVE_STATUSES
+        and schedule.get('state') in _SCHEDULE_ACTIVE_STATES
     )
-    # Only poll while a sync job or scheduled run is actively queued/running; stop when idle.
+    # Only poll while a sync job or scheduled run is actively in progress; stop when idle.
     polling = schedule_running or bool(tracked_ids - known_terminal)
     first_tick = [True]
 
@@ -46,11 +55,15 @@ def _render_sync_progress(st, get, account_id, schedule=None):
         if is_first:
             current = schedule
         else:
-            current = (get('/mailboxes/'+account_id+'/schedule') or schedule) if schedule.get('revision') else schedule
+            current = (
+                (_get_fresh(get, '/mailboxes/'+account_id+'/schedule') or schedule)
+                if (schedule.get('revision') or schedule_running)
+                else schedule
+            )
         current_running = (
             bool(current.get('enabled'))
             and current.get('worker_enabled', True)
-            and current.get('state') in _SYNC_ACTIVE_STATUSES
+            and current.get('state') in _SCHEDULE_ACTIVE_STATES
         )
         if current_running != schedule_running:
             _invalidate_http_cache(st)
