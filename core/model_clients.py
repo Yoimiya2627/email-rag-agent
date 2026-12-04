@@ -38,7 +38,7 @@ _STAGES = frozenset({"generate", "stream_generate", "intent", "write_reply", "su
                      "analyze", "rewrite", "filter", "rerank", "graph_grade", "agent",
                      "agent_plan", "agent_finalize", "graph_generate", "session_summary", "context_compress", "context_candidates"})
 
-_SSE_DONE_MARKER = b"[DONE]"
+_SSE_DONE_MARKERS = (b"data: [DONE]", b"data:[DONE]")
 _SSE_TAIL_WINDOW = 32
 _SSE_DRAIN_BYTE_LIMIT = 1024
 _DEEPSEEK_V4_MODELS = frozenset({"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"})
@@ -66,7 +66,7 @@ class _SSEKeepAliveStream(httpx.SyncByteStream):
             for chunk in self._iter:
                 if chunk and not self._saw_done:
                     window = self._tail + bytes(chunk)
-                    if _SSE_DONE_MARKER in window:
+                    if any(marker in window for marker in _SSE_DONE_MARKERS):
                         self._saw_done = True
                         self._tail = b""
                     else:
@@ -110,8 +110,16 @@ class _SSEKeepAliveStream(httpx.SyncByteStream):
 class _KeepAliveHttpxClient(DefaultHttpxClient):
     """Preserve HTTP/1.1 keep-alive connections across OpenAI streaming SSE calls."""
 
-    def send(self, request: httpx.Request, *, stream: bool = False, **kwargs: Any) -> httpx.Response:
-        response = super().send(request, stream=stream, **kwargs)
+    def send(
+        self,
+        request: httpx.Request,
+        *args: Any,
+        stream: bool = False,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        if stream:
+            request.headers["accept-encoding"] = "identity"
+        response = super().send(request, *args, stream=stream, **kwargs)
         if stream and isinstance(response.stream, httpx.SyncByteStream):
             content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             content_encoding = response.headers.get("content-encoding", "").strip().lower()

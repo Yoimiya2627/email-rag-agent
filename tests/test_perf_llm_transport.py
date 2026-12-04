@@ -208,10 +208,17 @@ def test_sse_keepalive_reuses_single_http11_socket_across_openai_streams(split_e
     assert fixed_backend.connect_count == 1
 
 
-def test_sse_keepalive_rolling_tail_detects_done_across_32_byte_boundary():
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        [b"x" * 64 + b"data: [DO", b"NE]\n\n", b"\n", b""],
+        [b"x" * 64 + b"dat", b"a:[DO", b"NE]\n\n", b"\n"],
+    ],
+)
+def test_sse_keepalive_rolling_tail_detects_done_across_32_byte_boundary(chunks):
     class ChunkStream(httpx.SyncByteStream):
-        def __init__(self, chunks: list[bytes]) -> None:
-            self._chunks = chunks
+        def __init__(self, items: list[bytes]) -> None:
+            self._chunks = items
             self.yielded = 0
             self.closed = 0
 
@@ -223,19 +230,53 @@ def test_sse_keepalive_rolling_tail_detects_done_across_32_byte_boundary():
         def close(self) -> None:
             self.closed += 1
 
-    # Split [DONE] right across a chunk boundary after >32 bytes of prior data.
-    raw = ChunkStream([b"x" * 64 + b"data: [DO", b"NE]\n\n", b"\n", b""])
+    # Split data: [DONE] / data:[DONE] across chunk boundaries after >32 bytes of prior data.
+    raw = ChunkStream(chunks)
     wrapped = _SSEKeepAliveStream(raw)
     it = iter(wrapped)
-    assert next(it) == b"x" * 64 + b"data: [DO"
-    assert wrapped._saw_done is False
-    assert next(it) == b"NE]\n\n"
+    done_idx = next(i for i, c in enumerate(chunks) if b"NE]" in c)
+    for i in range(done_idx):
+        assert next(it) == chunks[i]
+        assert wrapped._saw_done is False
+    assert next(it) == chunks[done_idx]
     assert wrapped._saw_done is True
-    assert raw.yielded == 2
+    assert raw.yielded == done_idx + 1
     wrapped.close()
     # close() drained remaining small trailing chunks until StopIteration and closed inner stream.
-    assert raw.yielded == 4
+    assert raw.yielded == len(chunks)
     assert wrapped._exhausted is True
+    assert raw.closed == 1
+
+
+def test_sse_keepalive_ignores_bare_done_in_midstream_payload_on_early_close():
+    class PayloadStream(httpx.SyncByteStream):
+        def __init__(self) -> None:
+            self.yielded = 0
+            self.closed = 0
+
+        def __iter__(self):
+            items = [
+                b'data: {"choices":[{"delta":{"content":"Email body says [DONE] mid-stream"}}]}\n\n',
+                b'data: {"choices":[{"delta":{"content":"never-drained"}}]}\n\n',
+                b"data: [DONE]\n\n",
+            ]
+            for item in items:
+                self.yielded += 1
+                yield item
+
+        def close(self) -> None:
+            self.closed += 1
+
+    raw = PayloadStream()
+    wrapped = _SSEKeepAliveStream(raw)
+    it = iter(wrapped)
+    first = next(it)
+    assert b"[DONE]" in first
+    # Bare [DONE] without SSE "data:" prefix MUST NOT mark stream done or trigger drain.
+    assert wrapped._saw_done is False
+    wrapped.close()
+    assert raw.yielded == 1
+    assert wrapped._exhausted is False
     assert raw.closed == 1
 
 
@@ -338,51 +379,136 @@ def test_sse_keepalive_caps_drain_at_1024_bytes_and_handles_drain_errors():
     assert ex.closed == 1
 
 
-def test_keepalive_client_wraps_only_uncompressed_streaming_sse():
+def test_keepalive_client_forces_identity_encoding_for_streams_and_falls_back_on_compressed_sse():
+    seen_accept_encodings: list[tuple[str, str | None]] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        if path == "/sse-plain":
-            return httpx.Response(200, headers={"content-type": "text/event-stream; charset=utf-8"}, content=b"data: [DONE]\n\n")
+        ae = request.headers.get("accept-encoding")
+        seen_accept_encodings.append((path, ae))
+        if path == "/sse-negotiated":
+            # Mimic api.deepseek.com: compresses SSE with zstd when client advertises it,
+            # returns uncompressed SSE when client sends accept-encoding: identity.
+            if ae == "identity":
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream; charset=utf-8"},
+                    stream=httpx.ByteStream(b"data: [DONE]\n\n"),
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream", "content-encoding": "zstd"},
+                stream=httpx.ByteStream(b"\x28\xb5\x2f\xfd"),
+            )
         if path == "/sse-identity":
             return httpx.Response(
                 200,
                 headers={"content-type": "text/event-stream", "content-encoding": "identity"},
-                content=b"data: [DONE]\n\n",
+                stream=httpx.ByteStream(b"data: [DONE]\n\n"),
             )
         if path == "/sse-gzip":
+            # Server ignores accept-encoding: identity and still responds with gzip.
             return httpx.Response(
                 200,
                 headers={"content-type": "text/event-stream", "content-encoding": "gzip"},
-                content=gzip.compress(b"data: [DONE]\n\n"),
+                stream=httpx.ByteStream(gzip.compress(b"data: [DONE]\n\n")),
+            )
+        if path == "/sse-zstd":
+            # Server ignores accept-encoding: identity and still responds with zstd.
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream", "content-encoding": "zstd"},
+                stream=httpx.ByteStream(b"\x28\xb5\x2f\xfd"),
             )
         return httpx.Response(200, headers={"content-type": "application/json"}, content=b'{"ok":true}')
 
     client = _KeepAliveHttpxClient(transport=httpx.MockTransport(handler))
     try:
-        r_plain = client.send(client.build_request("GET", "http://offline.test/sse-plain"), stream=True)
+        # stream=True forces accept-encoding: identity (even when caller/default advertised zstd/gzip).
+        req_stream = client.build_request(
+            "POST",
+            "http://offline.test/sse-negotiated",
+            headers={"Accept-Encoding": "gzip, deflate, zstd"},
+        )
+        r_plain = client.send(req_stream, stream=True)
+        assert seen_accept_encodings[-1] == ("/sse-negotiated", "identity")
+        assert len(req_stream.headers.get_list("accept-encoding")) == 1
         assert isinstance(r_plain.stream, _SSEKeepAliveStream)
         r_plain.close()
 
         r_identity = client.send(client.build_request("GET", "http://offline.test/sse-identity"), stream=True)
+        assert seen_accept_encodings[-1] == ("/sse-identity", "identity")
         assert isinstance(r_identity.stream, _SSEKeepAliveStream)
         r_identity.close()
 
-        # Compressed SSE (gzip) MUST NOT be wrapped.
+        # Defense-in-depth: if server ignores identity and still sends compressed SSE (gzip/zstd),
+        # _SSEKeepAliveStream MUST NOT wrap or inspect compressed wire bytes.
         r_gzip = client.send(client.build_request("GET", "http://offline.test/sse-gzip"), stream=True)
+        assert seen_accept_encodings[-1] == ("/sse-gzip", "identity")
         assert not isinstance(r_gzip.stream, _SSEKeepAliveStream)
         r_gzip.close()
+
+        r_zstd = client.send(client.build_request("GET", "http://offline.test/sse-zstd"), stream=True)
+        assert seen_accept_encodings[-1] == ("/sse-zstd", "identity")
+        assert not isinstance(r_zstd.stream, _SSEKeepAliveStream)
+        r_zstd.close()
 
         # Non-SSE streaming response MUST NOT be wrapped.
         r_json_stream = client.send(client.build_request("GET", "http://offline.test/json"), stream=True)
         assert not isinstance(r_json_stream.stream, _SSEKeepAliveStream)
         r_json_stream.close()
 
-        # Non-streaming (stream=False) SSE response MUST NOT be wrapped.
-        r_nonstream = client.send(client.build_request("GET", "http://offline.test/sse-plain"), stream=False)
+        # Non-streaming (stream=False) MUST keep default compression (NOT forced to identity) and NOT wrap.
+        r_nonstream = client.send(client.build_request("GET", "http://offline.test/json"), stream=False)
+        nonstream_ae = seen_accept_encodings[-1][1] or ""
+        assert nonstream_ae != "identity"
+        assert "gzip" in nonstream_ae.lower()
         assert not isinstance(r_nonstream.stream, _SSEKeepAliveStream)
         r_nonstream.close()
     finally:
         client.close()
+
+
+def test_openai_sdk_streaming_sends_identity_while_nonstreaming_keeps_compression():
+    recorded: list[tuple[bool, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        is_stream = bool(body.get("stream"))
+        recorded.append((is_stream, request.headers.get("accept-encoding")))
+        if is_stream:
+            sse = (
+                b'data: {"id":"1","object":"chat.completion.chunk","created":1,"model":"m",'
+                b'"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+                b"data:[DONE]\n\n"
+            )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse)
+        payload = {
+            "id": "2",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "m",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        }
+        return httpx.Response(200, headers={"content-type": "application/json"}, json=payload)
+
+    sdk = OpenAI(
+        api_key="test-key",
+        base_url="http://offline.test/v1",
+        max_retries=0,
+        http_client=_KeepAliveHttpxClient(transport=httpx.MockTransport(handler)),
+    )
+    try:
+        stream = sdk.chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}], stream=True)
+        assert [c.choices[0].delta.content for c in stream if c.choices and c.choices[0].delta.content] == ["ok"]
+        resp = sdk.chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}], stream=False)
+        assert resp.choices[0].message.content == "ok"
+    finally:
+        sdk.close()
+
+    assert recorded[0] == (True, "identity")
+    assert recorded[1][0] is False
+    assert recorded[1][1] is not None and recorded[1][1] != "identity" and "gzip" in recorded[1][1].lower()
 
 
 # ── 2. get_model_client Pool Key, Mock Isolation & Exception Close ──────────
