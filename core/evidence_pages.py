@@ -11,8 +11,37 @@ import time
 from collections import OrderedDict
 from collections import Counter
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from core.evidence import evidence_reference, source_coverage, text_hash, with_visible_reference, table_context_note
+
+_SCOPED_STATS_LOCK = threading.Lock()
+_SCOPED_STATS_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_SCOPED_STATS_MAX = 64
+
+
+def clear_scoped_stats_cache() -> None:
+    """Clear bounded scoped-statistics cache."""
+    with _SCOPED_STATS_LOCK:
+        _SCOPED_STATS_CACHE.clear()
+
+
+def _stats_tz_cache_key(tz):
+    if isinstance(tz, ZoneInfo):
+        return ("zoneinfo", tz.key)
+    if isinstance(tz, timezone):
+        offset = tz.utcoffset(None)
+        return ("fixed", offset.total_seconds() if offset is not None else None, str(tz))
+    return None
+
+
+def _is_reusable_generation(generation) -> bool:
+    return (
+        isinstance(generation, str)
+        and bool(generation)
+        and generation != "unversioned"
+        and not generation.startswith("unstable-")
+    )
 
 
 class EvidenceVersionMismatch(ValueError):
@@ -252,13 +281,36 @@ class SearchPages:
         _integer(limit, "limit", 1, 50)
         binding = text_hash(json.dumps([owner, query, filters, generation], sort_keys=True, ensure_ascii=False))
         now = time.monotonic()
+        reusable = _is_reusable_generation(generation)
         if cursor is None:
-            rows = fetch()
-            token, offset = secrets.token_hex(16), 0
-            size = len(json.dumps(rows, ensure_ascii=False).encode("utf-8"))
-            if size > self.max_bytes:
-                raise EvidenceCursorError("search snapshot exceeds its byte budget; narrow the search")
-            item = {"binding": binding, "rows": rows, "created": now, "size": size}
+            reused_item = None
+            if reusable:
+                with self._lock:
+                    for key, value in list(self._snapshots.items()):
+                        if now - value["created"] >= self.ttl_seconds:
+                            self._snapshots.pop(key)
+                    for key in reversed(self._snapshots):
+                        candidate = self._snapshots[key]
+                        if candidate["binding"] == binding:
+                            self._snapshots.move_to_end(key)
+                            reused_item = candidate
+                            break
+            if reused_item is not None:
+                token, offset = secrets.token_hex(16), 0
+                item = {
+                    "binding": binding,
+                    "rows": reused_item["rows"],
+                    "created": reused_item["created"],
+                    "size": reused_item["size"],
+                }
+            else:
+                rows = fetch()
+                token, offset = secrets.token_hex(16), 0
+                size = len(json.dumps(rows, ensure_ascii=False).encode("utf-8"))
+                if size > self.max_bytes:
+                    raise EvidenceCursorError("search snapshot exceeds its byte budget; narrow the search")
+                now = time.monotonic()
+                item = {"binding": binding, "rows": rows, "created": now, "size": size}
         else:
             token, offset = self._decode(cursor)
             item = None
@@ -303,9 +355,14 @@ def read_thread_evidence(thread_id, *, start=0, limit=10, source_version=None, m
     _integer(start, "start")
     _integer(limit, "limit", 1, 50)
     if metadata_loader is None:
-        from core.embedder import get_all_metadata, get_corpus_revision, index_snapshot
+        from core.embedder import get_all_metadata, get_corpus_revision, get_thread_metadata, index_snapshot
         with index_snapshot():
-            rows, generation = get_all_metadata(), get_corpus_revision()
+            generation = get_corpus_revision()
+            if source_version is not None and source_version != generation:
+                raise EvidenceVersionMismatch("thread source version changed; inspect the current thread explicitly")
+            rows = get_thread_metadata(thread_id)
+            if rows is None:
+                rows = get_all_metadata()
     else:
         rows, generation = metadata_loader()
     if source_version is not None and source_version != generation:
@@ -368,15 +425,46 @@ def compute_scoped_stats(rows, *, filters=None, email_ids=None, generation=None,
         for email_id in email_ids:
             _identifier(email_id, "email_id")
     selected_ids = set(email_ids) if email_ids is not None else None
-    selected, all_ids = {}, set()
-    for row in rows:
-        meta = row.get("metadata") or {}
-        eid = meta.get("email_id")
-        if not isinstance(eid, str) or not eid:
-            continue
-        all_ids.add(eid)
-        if ((selected_ids is None or eid in selected_ids) and spec.matches(meta)):
-            selected.setdefault(eid, meta)
+    sidecar_info = getattr(rows, "_sidecar_info", None)
+    use_sidecar = bool(
+        sidecar_info is not None
+        and callable(getattr(rows, "_is_unmodified", None))
+        and rows._is_unmodified()
+    )
+    stats_cache_key = None
+    if use_sidecar:
+        tz_key = _stats_tz_cache_key(stats_timezone)
+        if tz_key is not None:
+            filter_key = (
+                spec.sender,
+                tuple(sorted(spec.labels)),
+                spec.start.isoformat() if spec.start else None,
+                spec.end.isoformat() if spec.end else None,
+            )
+            eids_key = tuple(sorted(selected_ids)) if selected_ids is not None else None
+            stats_cache_key = (sidecar_info[2], generation, tz_key, filter_key, eids_key)
+            with _SCOPED_STATS_LOCK:
+                cached = _SCOPED_STATS_CACHE.get(stats_cache_key)
+                if cached is not None:
+                    _SCOPED_STATS_CACHE.move_to_end(stats_cache_key)
+                    return copy.deepcopy(cached)
+    if use_sidecar:
+        from core.embedder import _sidecar_scoped_stats_query
+        indexed_email_total, missing, selected = _sidecar_scoped_stats_query(
+            sidecar_info[0], spec, email_ids=email_ids
+        )
+    else:
+        selected, all_ids = {}, set()
+        for row in rows:
+            meta = row.get("metadata") or {}
+            eid = meta.get("email_id")
+            if not isinstance(eid, str) or not eid:
+                continue
+            all_ids.add(eid)
+            if ((selected_ids is None or eid in selected_ids) and spec.matches(meta)):
+                selected.setdefault(eid, meta)
+        indexed_email_total = len(all_ids)
+        missing = sorted(selected_ids - all_ids) if selected_ids is not None else []
     senders, labels, daily = Counter(), Counter(), Counter()
     unread, suspect, unknown_inventory, unknown_dates = 0, 0, 0, 0
     for meta in selected.values():
@@ -404,15 +492,14 @@ def compute_scoped_stats(rows, *, filters=None, email_ids=None, generation=None,
         unread += coverage["unread_attachments"] or 0
         unknown_inventory += coverage["attachment_inventory_status"] == "unknown"
         suspect += coverage["decode_status"] == "suspect"
-    missing = sorted(selected_ids - all_ids) if selected_ids is not None else []
-    return {"total_emails": len(selected),
+    result = {"total_emails": len(selected),
             "top5_senders": [{"sender": sender, "count": count} for sender, count in senders.most_common(5)],
             "label_distribution": dict(labels.most_common(10)),
             "daily_counts": [{"date": date, "count": count} for date, count in sorted(daily.items())[-30:]],
             "source_version": generation,
             "source_set_hash": text_hash(json.dumps(sorted((eid, meta.get("source_sha256")) for eid, meta in selected.items()))),
             "coverage": {"scope": "selected_email_ids" if selected_ids is not None else "indexed_filter_set",
-                         "indexed_email_total": len(all_ids), "matched_total": len(selected),
+                         "indexed_email_total": indexed_email_total, "matched_total": len(selected),
                          "metadata_rows_scanned": len(rows), "complete_within_index_scope": not missing,
                          "mailbox_complete": False, "missing_selected_ids": missing,
                          "filters": {"sender": spec.sender, "labels": sorted(spec.labels),
@@ -426,3 +513,10 @@ def compute_scoped_stats(rows, *, filters=None, email_ids=None, generation=None,
                                "omitted_senders": max(0, len(senders) - 5),
                                "omitted_labels": max(0, len(labels) - 10),
                                "omitted_active_dates": max(0, len(daily) - 30)}}
+    if stats_cache_key is not None:
+        with _SCOPED_STATS_LOCK:
+            _SCOPED_STATS_CACHE[stats_cache_key] = copy.deepcopy(result)
+            _SCOPED_STATS_CACHE.move_to_end(stats_cache_key)
+            while len(_SCOPED_STATS_CACHE) > _SCOPED_STATS_MAX:
+                _SCOPED_STATS_CACHE.popitem(last=False)
+    return result

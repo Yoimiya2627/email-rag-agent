@@ -1,16 +1,23 @@
 from __future__ import annotations
 
-import logging
 import copy
 import hashlib
+import inspect
+import json
+import logging
+import os
+import re
 import sqlite3
-import uuid
+import tempfile
 import threading
-from collections import defaultdict
+import uuid
+from collections import OrderedDict, defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
+from zoneinfo import ZoneInfo
 
 from models.schemas import EmailChunk
 from core.filters import FilterSpec, FilterCoverageError
@@ -31,6 +38,656 @@ _model_lock = threading.Lock()
 _client_lock = threading.Lock()
 _collection_lock = threading.Lock()
 _snapshot = ContextVar("email_index_snapshot", default=None)
+
+_SIDECAR_SCHEMA_VERSION = "1"
+_SIDECAR_TOKENIZER_VERSION = "unigram-v1"
+_LEXICAL_TOKEN_RE = re.compile(r"[一-鿿]|[a-zA-Z0-9]+")
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+_query_embed_lock = threading.Lock()
+_query_embed_cache: OrderedDict[tuple, list[float]] = OrderedDict()
+
+_sidecar_build_lock = threading.Lock()
+_sidecar_meta_lock = threading.Lock()
+_verified_sidecars: OrderedDict[tuple[str, int, int], tuple[str, int, int]] = OrderedDict()
+_metadata_rows_cache: OrderedDict[tuple[str, int, int, int], tuple[dict, ...]] = OrderedDict()
+_DST_DAY_CACHE: dict[tuple[str, str], bool] = {}
+
+
+def tokenize_lexical(text: str) -> List[str]:
+    """Unigram CJK + ASCII word/number tokenizer shared by FTS5 and BM25."""
+    return _LEXICAL_TOKEN_RE.findall(text.lower())
+
+
+def clear_query_embedding_cache() -> None:
+    """Clear bounded LRU query-embedding cache."""
+    with _query_embed_lock:
+        _query_embed_cache.clear()
+
+
+def invalidate_sidecar_caches() -> None:
+    """Invalidate in-process sidecar verification, metadata, and stats caches."""
+    with _sidecar_meta_lock:
+        _verified_sidecars.clear()
+        _metadata_rows_cache.clear()
+    try:
+        from core.evidence_pages import clear_scoped_stats_cache
+        clear_scoped_stats_cache()
+    except ImportError:
+        pass
+
+
+class _SidecarMetadataRows(list):
+    """Real Python list of metadata rows tagged with immutable sidecar provenance."""
+
+    def __init__(self, items, *, sidecar_info: tuple):
+        super().__init__(items)
+        self._sidecar_info = sidecar_info
+        self._expected_len = len(self)
+
+    def _is_unmodified(self) -> bool:
+        return len(self) == self._expected_len
+
+
+def _dt_to_utc_us(dt: datetime) -> int:
+    delta = dt.astimezone(timezone.utc) - _EPOCH_UTC
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def _parse_sidecar_date(raw_date) -> tuple[str, int, int, int | None, int | None, str | None]:
+    """Parse metadata['date'] without flattening naive dates to static UTC epochs."""
+    if not isinstance(raw_date, str) or not raw_date:
+        return ("", 0, 0, None, None, None)
+    try:
+        dt = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return (raw_date, 1, 0, None, None, dt.isoformat(timespec="microseconds"))
+        utc_us = _dt_to_utc_us(dt)
+        return (raw_date, 1, 1, utc_us // 1000, utc_us, None)
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return (raw_date, 0, 0, None, None, None)
+
+
+def _parse_sidecar_labels(meta: dict) -> list[str]:
+    """Extract normalized labels with exact FilterSpec.matches() parity."""
+    actual = meta.get("labels", [])
+    try:
+        actual = json.loads(actual) if isinstance(actual, str) else actual
+        names = meta.get("label_names", [])
+        names = json.loads(names) if isinstance(names, str) else names
+        if isinstance(actual, list) and isinstance(names, list):
+            actual = actual + names
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(actual, list):
+        return []
+    return sorted({item.strip().lower() for item in actual if isinstance(item, str)})
+
+
+def _sidecar_sender_lower(meta: dict) -> str:
+    return " ".join(
+        value for value in (meta.get("sender", ""), meta.get("sender_name", ""))
+        if isinstance(value, str)
+    ).lower()
+
+
+def _zoneinfo_day_has_transition(tz: ZoneInfo, day_str: str) -> bool:
+    key = (tz.key, day_str)
+    cached = _DST_DAY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        day_start = datetime.fromisoformat(day_str)
+        probes = (
+            day_start - timedelta(hours=2),
+            day_start + timedelta(hours=12),
+            day_start + timedelta(hours=26),
+        )
+        offsets = {
+            point.replace(tzinfo=tz, fold=fold).utcoffset()
+            for point in probes
+            for fold in (0, 1)
+        }
+        has_transition = len(offsets) > 1
+    except (ValueError, OverflowError):
+        has_transition = True
+    if len(_DST_DAY_CACHE) < 8192:
+        _DST_DAY_CACHE[key] = has_transition
+    return has_transition
+
+
+def _verify_naive_local_datetime(naive_iso: str, tz) -> datetime:
+    dt = datetime.fromisoformat(naive_iso)
+    first = dt.replace(tzinfo=tz, fold=0)
+    second = dt.replace(tzinfo=tz, fold=1)
+    if (first.utcoffset() != second.utcoffset() or
+            first.astimezone(timezone.utc).astimezone(tz).replace(tzinfo=None) != dt):
+        raise FilterCoverageError(
+            "Index contains an ambiguous or nonexistent local date; normalize its timezone before filtering"
+        )
+    return dt.replace(tzinfo=tz)
+
+
+class SidecarBuilder:
+    """Atomic streaming SQLite metadata + unigram-OR FTS5 sidecar builder."""
+
+    def __init__(self, target_path: Path, generation: str, collection_name: str):
+        self.target_path = Path(target_path)
+        self.generation = generation
+        self.collection_name = collection_name
+        self.target_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=self.target_path.parent,
+            prefix=f".sidecar-{generation[:12]}-",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            self.temp_path = Path(handle.name)
+        self.conn: sqlite3.Connection | None = sqlite3.connect(str(self.temp_path), timeout=60)
+        self.chunk_count = 0
+        self.character_count = 0
+        self._email_ids: set[str] = set()
+        self._next_rowid = 1
+        self._closed = False
+        try:
+            self.conn.execute("PRAGMA journal_mode=DELETE")
+            self.conn.execute("PRAGMA synchronous=OFF")
+            self.conn.execute("PRAGMA temp_store=MEMORY")
+            self.conn.execute("PRAGMA cache_size=-16384")
+            self.conn.execute(
+                "CREATE TABLE sidecar_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            self.conn.execute(
+                """CREATE TABLE chunks (
+                    rowid INTEGER PRIMARY KEY,
+                    chunk_id TEXT UNIQUE NOT NULL,
+                    email_id TEXT NOT NULL,
+                    chunk_index INTEGER,
+                    thread_id TEXT NOT NULL DEFAULT '',
+                    sender_lower TEXT NOT NULL DEFAULT '',
+                    date_raw TEXT NOT NULL DEFAULT '',
+                    date_valid INTEGER NOT NULL DEFAULT 0,
+                    date_has_tz INTEGER NOT NULL DEFAULT 0,
+                    date_utc_ms INTEGER,
+                    date_utc_us INTEGER,
+                    date_naive_iso TEXT,
+                    source_start INTEGER,
+                    source_end INTEGER,
+                    source_sha256 TEXT,
+                    content_len INTEGER NOT NULL DEFAULT 0,
+                    metadata_json TEXT NOT NULL,
+                    content TEXT NOT NULL
+                )"""
+            )
+            self.conn.execute(
+                """CREATE TABLE chunk_labels (
+                    chunk_rowid INTEGER NOT NULL,
+                    chunk_id TEXT NOT NULL,
+                    label_lower TEXT NOT NULL,
+                    PRIMARY KEY (label_lower, chunk_rowid)
+                ) WITHOUT ROWID"""
+            )
+            self.conn.execute(
+                """CREATE VIRTUAL TABLE chunks_fts USING fts5(
+                    tokens,
+                    content='',
+                    tokenize='unicode61 remove_diacritics 0'
+                )"""
+            )
+        except BaseException:
+            self.abort()
+            raise
+
+    def add_batch(self, ids, docs, metas) -> None:
+        if self.conn is None:
+            raise RuntimeError("SidecarBuilder is already closed")
+        chunk_rows = []
+        label_rows = []
+        fts_rows = []
+        for cid, doc, meta in zip(ids, docs, metas):
+            meta = meta if isinstance(meta, dict) else {}
+            doc_str = doc if isinstance(doc, str) else ""
+            rowid = self._next_rowid
+            self._next_rowid += 1
+            raw_eid = meta.get("email_id")
+            email_id = raw_eid if isinstance(raw_eid, str) else ""
+            if email_id:
+                self._email_ids.add(email_id)
+            raw_cidx = meta.get("chunk_index")
+            chunk_index = raw_cidx if type(raw_cidx) is int else None
+            raw_thread = meta.get("thread_id")
+            thread_id = raw_thread if isinstance(raw_thread, str) else ""
+            sender_lower = _sidecar_sender_lower(meta)
+            date_raw, date_valid, date_has_tz, date_utc_ms, date_utc_us, date_naive_iso = _parse_sidecar_date(
+                meta.get("date", "")
+            )
+            raw_start = meta.get("source_start")
+            raw_end = meta.get("source_end")
+            source_start = raw_start if type(raw_start) is int else None
+            source_end = raw_end if type(raw_end) is int else None
+            raw_sha = meta.get("source_sha256")
+            source_sha256 = raw_sha if isinstance(raw_sha, str) else None
+            meta_json = json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
+            chunk_rows.append((
+                rowid,
+                cid,
+                email_id,
+                chunk_index,
+                thread_id,
+                sender_lower,
+                date_raw,
+                date_valid,
+                date_has_tz,
+                date_utc_ms,
+                date_utc_us,
+                date_naive_iso,
+                source_start,
+                source_end,
+                source_sha256,
+                len(doc_str),
+                meta_json,
+                doc_str,
+            ))
+            for lbl in _parse_sidecar_labels(meta):
+                label_rows.append((rowid, cid, lbl))
+            tokens = " ".join(tokenize_lexical(doc_str))
+            if tokens:
+                fts_rows.append((rowid, tokens))
+            self.chunk_count += 1
+            self.character_count += len(doc_str)
+        if chunk_rows:
+            self.conn.executemany(
+                "INSERT INTO chunks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                chunk_rows,
+            )
+        if label_rows:
+            self.conn.executemany("INSERT INTO chunk_labels VALUES (?,?,?)", label_rows)
+        if fts_rows:
+            self.conn.executemany("INSERT INTO chunks_fts(rowid, tokens) VALUES (?,?)", fts_rows)
+
+    def finalize(self) -> Path:
+        if self.conn is None:
+            return self.target_path
+        try:
+            self.conn.execute("CREATE INDEX idx_chunks_email_chunk ON chunks(email_id, chunk_index)")
+            self.conn.execute("CREATE INDEX idx_chunks_thread_id ON chunks(thread_id)")
+            self.conn.execute("CREATE INDEX idx_chunks_date_tz_utc ON chunks(date_valid, date_has_tz, date_utc_us)")
+            self.conn.execute("CREATE INDEX idx_chunks_date_naive ON chunks(date_valid, date_has_tz, date_naive_iso)")
+            self.conn.execute("CREATE INDEX idx_chunk_labels_chunk_id ON chunk_labels(chunk_id)")
+            self.conn.executemany(
+                "INSERT INTO sidecar_meta VALUES (?,?)",
+                [
+                    ("schema_version", _SIDECAR_SCHEMA_VERSION),
+                    ("tokenizer_version", _SIDECAR_TOKENIZER_VERSION),
+                    ("generation", self.generation),
+                    ("collection", self.collection_name),
+                    ("chunk_count", str(self.chunk_count)),
+                    ("email_count", str(len(self._email_ids))),
+                    ("character_count", str(self.character_count)),
+                ],
+            )
+            self.conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES ('optimize')")
+            self.conn.commit()
+            self.conn.close()
+            self.conn = None
+            self._closed = True
+            with self.temp_path.open("r+b") as fh:
+                os.fsync(fh.fileno())
+            try:
+                os.replace(self.temp_path, self.target_path)
+            except OSError:
+                if self.target_path.exists() and _validate_sidecar_file(
+                    self.target_path, self.generation, expected_count=self.chunk_count
+                ):
+                    self.temp_path.unlink(missing_ok=True)
+                    return self.target_path
+                raise
+            return self.target_path
+        except BaseException:
+            self.abort()
+            raise
+
+    def abort(self) -> None:
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except sqlite3.Error:
+                pass
+            self.conn = None
+        self._closed = True
+        self.temp_path.unlink(missing_ok=True)
+
+
+@contextmanager
+def _open_sidecar(path: Path):
+    """Open an immutable read-only sidecar connection and close immediately on exit."""
+    uri = Path(os.path.abspath(path)).as_uri() + "?mode=ro&immutable=1"
+    conn = sqlite3.connect(uri, uri=True, timeout=30)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def _validate_sidecar_file(path: Path, generation: str, expected_count: int | None = None) -> tuple[str, int, int] | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    cache_key = (str(path), st.st_mtime_ns, st.st_size)
+    with _sidecar_meta_lock:
+        cached = _verified_sidecars.get(cache_key)
+        if cached is not None:
+            _verified_sidecars.move_to_end(cache_key)
+            if cached[0] == generation and (expected_count is None or cached[1] == expected_count):
+                return cached
+            return None
+    try:
+        with _open_sidecar(path) as conn:
+            meta = dict(conn.execute("SELECT key, value FROM sidecar_meta").fetchall())
+    except sqlite3.Error:
+        return None
+    if (meta.get("schema_version") != _SIDECAR_SCHEMA_VERSION
+            or meta.get("tokenizer_version") != _SIDECAR_TOKENIZER_VERSION
+            or meta.get("generation") != generation):
+        return None
+    try:
+        chunk_count = int(meta["chunk_count"])
+        char_count = int(meta.get("character_count", "0"))
+    except (KeyError, ValueError):
+        return None
+    info = (generation, chunk_count, char_count)
+    with _sidecar_meta_lock:
+        _verified_sidecars[cache_key] = info
+        _verified_sidecars.move_to_end(cache_key)
+        while len(_verified_sidecars) > 32:
+            _verified_sidecars.popitem(last=False)
+    if expected_count is not None and chunk_count != expected_count:
+        return None
+    return info
+
+
+def _ensure_sidecar(manifest: dict | None, collection, expected_count: int | None = None) -> Path | None:
+    """Return the validated sidecar path for a published generation, lazy-building if missing."""
+    if manifest is None:
+        return None
+    generation = manifest.get("generation")
+    collection_name = manifest.get("collection")
+    if not isinstance(generation, str) or not isinstance(collection_name, str):
+        return None
+    try:
+        target = manifests.sidecar_path(generation)
+    except ValueError:
+        return None
+    if expected_count is None:
+        expected_count = collection.count()
+    manifest_count = manifest.get("chunk_count")
+    if manifest_count is not None and expected_count != manifest_count:
+        return None
+    if _validate_sidecar_file(target, generation, expected_count=expected_count) is not None:
+        return target
+    with _sidecar_build_lock:
+        if _validate_sidecar_file(target, generation, expected_count=expected_count) is not None:
+            return target
+        builder = SidecarBuilder(target, generation, collection_name)
+        try:
+            offset = 0
+            while offset < expected_count:
+                from agents.runtime import remaining_timeout
+                remaining_timeout(getattr(cfg, "LLM_TIMEOUT", 60))
+                page = collection.get(
+                    include=["documents", "metadatas"],
+                    limit=min(512, expected_count - offset),
+                    offset=offset,
+                )
+                ids = page.get("ids") or []
+                docs = page.get("documents") or []
+                metas = page.get("metadatas") or []
+                if not ids or len(ids) != len(docs) or len(ids) != len(metas):
+                    builder.abort()
+                    return None
+                builder.add_batch(ids, docs, metas)
+                offset += len(ids)
+            if builder.chunk_count != expected_count:
+                builder.abort()
+                return None
+            builder.finalize()
+        except BaseException:
+            builder.abort()
+            raise
+    if _validate_sidecar_file(target, generation, expected_count=expected_count) is not None:
+        return target
+    return None
+
+
+def _check_sidecar_naive_dst(conn: sqlite3.Connection, base_clauses: list[str], base_params: list, tz) -> None:
+    """Enforce exact FilterSpec.matches() fail-closed DST semantics for naive dates."""
+    if isinstance(tz, timezone):
+        return
+    where_parts = [*base_clauses, "c.date_valid = 1", "c.date_has_tz = 0"]
+    where_sql = " AND ".join(where_parts)
+    if isinstance(tz, ZoneInfo):
+        day_rows = conn.execute(
+            f"SELECT DISTINCT substr(c.date_naive_iso, 1, 10) FROM chunks c WHERE {where_sql}",
+            base_params,
+        ).fetchall()
+        for (day_str,) in day_rows:
+            if not day_str or not _zoneinfo_day_has_transition(tz, day_str):
+                continue
+            day_start = day_str + "T00:00:00.000000"
+            next_day = (datetime.fromisoformat(day_str) + timedelta(days=1)).date().isoformat() + "T00:00:00.000000"
+            naive_rows = conn.execute(
+                f"SELECT DISTINCT c.date_naive_iso FROM chunks c WHERE {where_sql} AND c.date_naive_iso >= ? AND c.date_naive_iso < ?",
+                [*base_params, day_start, next_day],
+            ).fetchall()
+            for (naive_iso,) in naive_rows:
+                _verify_naive_local_datetime(naive_iso, tz)
+    else:
+        naive_rows = conn.execute(
+            f"SELECT DISTINCT c.date_naive_iso FROM chunks c WHERE {where_sql}",
+            base_params,
+        ).fetchall()
+        for (naive_iso,) in naive_rows:
+            _verify_naive_local_datetime(naive_iso, tz)
+
+
+def _build_sidecar_filter_sql(
+    scope: FilterSpec,
+    *,
+    email_ids: list[str] | None = None,
+) -> tuple[list[str], list, list[str], list, bool]:
+    base_clauses: list[str] = []
+    base_params: list = []
+    if email_ids is not None:
+        unique_eids = sorted(set(email_ids))
+        placeholders = ",".join("?" for _ in unique_eids)
+        base_clauses.append(f"c.email_id IN ({placeholders})")
+        base_params.extend(unique_eids)
+    if scope.sender:
+        base_clauses.append("INSTR(c.sender_lower, ?) > 0")
+        base_params.append(scope.sender)
+    for lbl in sorted(scope.labels):
+        base_clauses.append(
+            "EXISTS (SELECT 1 FROM chunk_labels cl WHERE cl.chunk_rowid = c.rowid AND cl.label_lower = ?)"
+        )
+        base_params.append(lbl)
+    full_clauses = list(base_clauses)
+    full_params = list(base_params)
+    needs_boundary_verify = False
+    if scope.start is not None:
+        tz = scope.start.tzinfo
+        start_us = _dt_to_utc_us(scope.start)
+        end_us = _dt_to_utc_us(scope.end)
+        start_local = scope.start.astimezone(tz).replace(tzinfo=None)
+        end_local = scope.end.astimezone(tz).replace(tzinfo=None)
+        if not isinstance(tz, timezone):
+            if (not isinstance(tz, ZoneInfo)
+                    or _zoneinfo_day_has_transition(tz, start_local.date().isoformat())
+                    or _zoneinfo_day_has_transition(tz, end_local.date().isoformat())):
+                needs_boundary_verify = True
+        if needs_boundary_verify:
+            sql_start_iso = (start_local - timedelta(days=1)).isoformat(timespec="microseconds")
+            sql_end_iso = (end_local + timedelta(days=1)).isoformat(timespec="microseconds")
+        else:
+            sql_start_iso = start_local.isoformat(timespec="microseconds")
+            sql_end_iso = end_local.isoformat(timespec="microseconds")
+        full_clauses.append(
+            "c.date_valid = 1 AND ("
+            "(c.date_has_tz = 1 AND c.date_utc_us >= ? AND c.date_utc_us < ?) OR "
+            "(c.date_has_tz = 0 AND c.date_naive_iso >= ? AND c.date_naive_iso < ?)"
+            ")"
+        )
+        full_params.extend([start_us, end_us, sql_start_iso, sql_end_iso])
+    return base_clauses, base_params, full_clauses, full_params, needs_boundary_verify
+
+
+def _naive_row_in_scope(scope: FilterSpec, naive_iso: str) -> bool:
+    dt = datetime.fromisoformat(naive_iso).replace(tzinfo=scope.start.tzinfo)
+    return scope.start <= dt < scope.end
+
+
+def _sidecar_matching_ids(
+    sidecar_path: Path,
+    scope: FilterSpec,
+    *,
+    total_count: int,
+    max_chunks: int | None = None,
+    max_characters: int | None = None,
+) -> list[str]:
+    limit = int(getattr(cfg, "FILTER_METADATA_SCAN_LIMIT", 100_000))
+    page_size = int(getattr(cfg, "FILTER_METADATA_PAGE_SIZE", 500))
+    if limit < 1 or page_size < 1:
+        raise ValueError("filter metadata budgets must be positive")
+    if total_count > limit:
+        raise FilterCoverageError(
+            "Filter scope exceeds the metadata scan budget; narrow the indexed corpus or increase FILTER_METADATA_SCAN_LIMIT"
+        )
+    base_clauses, base_params, full_clauses, full_params, needs_boundary_verify = _build_sidecar_filter_sql(scope)
+    where_sql = " AND ".join(full_clauses) if full_clauses else "1=1"
+    matching_ids: list[str] = []
+    characters = 0
+    with _open_sidecar(sidecar_path) as conn:
+        if scope.start is not None:
+            _check_sidecar_naive_dst(conn, base_clauses, base_params, scope.start.tzinfo)
+        cursor = conn.execute(
+            f"SELECT c.chunk_id, c.email_id, c.chunk_index, c.source_start, c.source_end, c.date_has_tz, c.date_naive_iso "
+            f"FROM chunks c WHERE {where_sql} ORDER BY c.rowid ASC",
+            full_params,
+        )
+        for cid, email_id, chunk_index, source_start, source_end, date_has_tz, date_naive_iso in cursor:
+            if needs_boundary_verify and date_has_tz == 0:
+                if not _naive_row_in_scope(scope, date_naive_iso):
+                    continue
+            if not email_id or chunk_index is None:
+                raise FilterCoverageError("Matching index metadata lacks stable chunk keys; reindex before filtered search")
+            if max_chunks is not None and len(matching_ids) >= max_chunks:
+                raise FilterCoverageError(
+                    "Filtered lexical scope exceeds its chunk budget; narrow the filter or increase FILTER_LEXICAL_MAX_CHUNKS"
+                )
+            if max_characters is not None:
+                if source_start is None or source_end is None or not 0 <= source_start < source_end:
+                    raise FilterCoverageError("Matching index lacks chunk length metadata; reindex before bounded lexical search")
+                characters += source_end - source_start
+                if characters > max_characters:
+                    raise FilterCoverageError(
+                        "Filtered lexical scope exceeds its character budget; narrow the filter or increase FILTER_LEXICAL_CHAR_LIMIT"
+                    )
+            matching_ids.append(cid)
+    return matching_ids
+
+
+def _balanced_or_fts_query(tokens: list[str]) -> str:
+    """Build a balanced binary OR expression so arbitrarily long queries never overflow SQLite depth."""
+    if len(tokens) == 1:
+        return f'"{tokens[0]}"'
+    mid = len(tokens) // 2
+    left = _balanced_or_fts_query(tokens[:mid])
+    right = _balanced_or_fts_query(tokens[mid:])
+    return f"({left} OR {right})"
+
+
+def _method_supports_param(obj, method_name: str, param: str) -> bool:
+    fn = getattr(obj, method_name, None)
+    if fn is None:
+        return False
+    wrapped = getattr(fn, "_mock_wraps", None)
+    if wrapped is not None:
+        fn = wrapped
+    try:
+        if param in inspect.signature(fn).parameters:
+            return True
+    except (TypeError, ValueError):
+        pass
+    cls_fn = getattr(type(obj), method_name, None)
+    if cls_fn is not None and cls_fn is not fn:
+        try:
+            return param in inspect.signature(cls_fn).parameters
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
+def _collection_supports_query_ids(collection) -> bool:
+    return _method_supports_param(collection, "query", "ids")
+
+
+def _collection_supports_get_ids(collection) -> bool:
+    return _method_supports_param(collection, "get", "ids")
+
+
+def _sidecar_scoped_stats_query(
+    sidecar_path: Path,
+    spec: FilterSpec,
+    *,
+    email_ids: list[str] | None = None,
+) -> tuple[int, list[str], dict[str, dict]]:
+    """Query indexed sidecar for scoped email statistics with exact FilterSpec parity."""
+    base_clauses, base_params, full_clauses, full_params, needs_boundary_verify = _build_sidecar_filter_sql(
+        spec, email_ids=email_ids
+    )
+    where_sql = " AND ".join(["c.email_id != ''", *full_clauses])
+    with _open_sidecar(sidecar_path) as conn:
+        indexed_email_total = conn.execute(
+            "SELECT COUNT(DISTINCT email_id) FROM chunks WHERE email_id != ''"
+        ).fetchone()[0]
+        missing: list[str] = []
+        if email_ids is not None:
+            unique_eids = sorted(set(email_ids))
+            placeholders = ",".join("?" for _ in unique_eids)
+            present = {
+                row[0]
+                for row in conn.execute(
+                    f"SELECT DISTINCT email_id FROM chunks WHERE email_id IN ({placeholders})",
+                    unique_eids,
+                ).fetchall()
+            }
+            missing = sorted(set(unique_eids) - present)
+        if spec.start is not None:
+            dst_base = ["c.email_id != ''", *base_clauses]
+            _check_sidecar_naive_dst(conn, dst_base, base_params, spec.start.tzinfo)
+        selected: dict[str, dict] = {}
+        if not needs_boundary_verify:
+            rows = conn.execute(
+                f"SELECT c.email_id, c.metadata_json FROM chunks c "
+                f"WHERE c.rowid IN (SELECT MIN(c.rowid) FROM chunks c WHERE {where_sql} GROUP BY c.email_id) "
+                f"ORDER BY c.rowid ASC",
+                full_params,
+            ).fetchall()
+            for eid, meta_json in rows:
+                selected[eid] = json.loads(meta_json)
+        else:
+            cursor = conn.execute(
+                f"SELECT c.email_id, c.metadata_json, c.date_has_tz, c.date_naive_iso "
+                f"FROM chunks c WHERE {where_sql} ORDER BY c.rowid ASC",
+                full_params,
+            )
+            for eid, meta_json, date_has_tz, date_naive_iso in cursor:
+                if eid in selected:
+                    continue
+                if date_has_tz == 0 and not _naive_row_in_scope(spec, date_naive_iso):
+                    continue
+                selected[eid] = json.loads(meta_json)
+    return indexed_email_total, missing, selected
 
 
 def _encoding_options() -> tuple[int, int]:
@@ -59,7 +716,25 @@ def _get_model() -> SentenceTransformer:
                 from sentence_transformers import SentenceTransformer
                 logger.info("Loading embedding model")
                 options = {"revision": revision} if revision else {}
-                _model = SentenceTransformer(cfg.EMBEDDING_MODEL, device=cfg.EMBEDDING_DEVICE, **options)
+                try:
+                    supports_local = "local_files_only" in inspect.signature(SentenceTransformer).parameters
+                except (TypeError, ValueError):
+                    supports_local = False
+                if supports_local:
+                    try:
+                        _model = SentenceTransformer(
+                            cfg.EMBEDDING_MODEL,
+                            device=cfg.EMBEDDING_DEVICE,
+                            local_files_only=True,
+                            **options,
+                        )
+                    except OSError:
+                        if os.getenv("HF_HUB_OFFLINE") == "1" or os.getenv("TRANSFORMERS_OFFLINE") == "1":
+                            raise
+                        logger.info("Embedding model missing from local cache; retrying online load")
+                        _model = SentenceTransformer(cfg.EMBEDDING_MODEL, device=cfg.EMBEDDING_DEVICE, **options)
+                else:
+                    _model = SentenceTransformer(cfg.EMBEDDING_MODEL, device=cfg.EMBEDDING_DEVICE, **options)
         _model_key = key
         return _model
 
@@ -208,7 +883,33 @@ def embed_texts(texts: List[str]) -> List[List[float]]:
         return vectors.tolist()
 
 
-def index_chunks(chunks, batch_size: int = 64, *, replace: bool = False, force_reembed: bool = False) -> int:
+def _embed_query(query: str) -> List[float]:
+    """Embed a single query with a bounded LRU cache keyed by model identity and text."""
+    max_entries = int(getattr(cfg, "QUERY_EMBEDDING_CACHE_SIZE", 256))
+    cfg_revision = getattr(cfg, "EMBEDDING_MODEL_REVISION", None) or None
+    pre_revision = resolved_model_revision()
+    embed_fn = embed_texts
+    key = (cfg.EMBEDDING_MODEL, cfg.EMBEDDING_DEVICE, cfg_revision, pre_revision, embed_fn, query)
+    if max_entries > 0:
+        with _query_embed_lock:
+            cached = _query_embed_cache.get(key)
+            if cached is not None:
+                _query_embed_cache.move_to_end(key)
+                return list(cached)
+    vector = embed_fn([query])[0]
+    if max_entries > 0:
+        post_revision = resolved_model_revision()
+        store_key = (cfg.EMBEDDING_MODEL, cfg.EMBEDDING_DEVICE, cfg_revision, post_revision, embed_fn, query)
+        copied = list(vector)
+        with _query_embed_lock:
+            _query_embed_cache[store_key] = copied
+            _query_embed_cache.move_to_end(store_key)
+            while len(_query_embed_cache) > max_entries:
+                _query_embed_cache.popitem(last=False)
+    return vector
+
+
+def index_chunks(chunks, batch_size: int = 512, *, replace: bool = False, force_reembed: bool = False) -> int:
     """Build and verify an isolated generation, then atomically publish it."""
     from core.index_generation import build_index
     return build_index(chunks, batch_size=batch_size, replace=replace, force_reembed=force_reembed)
@@ -279,6 +980,57 @@ def get_filtered_chunks(scope: FilterSpec) -> List[dict]:
     max_chars = int(getattr(cfg, "FILTER_LEXICAL_CHAR_LIMIT", 10_000_000))
     if max_chunks < 1 or max_chars < 1:
         raise ValueError("filtered lexical budgets must be positive")
+    count = collection.count()
+    _, manifest = _descriptor()
+    sidecar_path = _ensure_sidecar(manifest, collection, expected_count=count) if manifest is not None else None
+    if sidecar_path is not None:
+        limit = int(getattr(cfg, "FILTER_METADATA_SCAN_LIMIT", 100_000))
+        page_size = int(getattr(cfg, "FILTER_METADATA_PAGE_SIZE", 500))
+        if limit < 1 or page_size < 1:
+            raise ValueError("filter metadata budgets must be positive")
+        if count > limit:
+            raise FilterCoverageError(
+                "Filter scope exceeds the metadata scan budget; narrow the indexed corpus or increase FILTER_METADATA_SCAN_LIMIT"
+            )
+        base_clauses, base_params, full_clauses, full_params, needs_boundary_verify = _build_sidecar_filter_sql(scope)
+        where_sql = " AND ".join(full_clauses) if full_clauses else "1=1"
+        chunks = []
+        characters = 0
+        with _open_sidecar(sidecar_path) as conn:
+            if scope.start is not None:
+                _check_sidecar_naive_dst(conn, base_clauses, base_params, scope.start.tzinfo)
+            cursor = conn.execute(
+                f"SELECT c.chunk_id, c.email_id, c.chunk_index, c.source_start, c.source_end, "
+                f"c.content, c.metadata_json, c.date_has_tz, c.date_naive_iso "
+                f"FROM chunks c WHERE {where_sql} ORDER BY c.rowid ASC",
+                full_params,
+            )
+            for cid, email_id, chunk_index, start, end, content, meta_json, date_has_tz, date_naive_iso in cursor:
+                if needs_boundary_verify and date_has_tz == 0:
+                    if not _naive_row_in_scope(scope, date_naive_iso):
+                        continue
+                if not email_id or chunk_index is None:
+                    raise FilterCoverageError("Matching index metadata lacks stable chunk keys; reindex before filtered search")
+                if len(chunks) >= max_chunks:
+                    raise FilterCoverageError(
+                        "Filtered lexical scope exceeds its chunk budget; narrow the filter or increase FILTER_LEXICAL_MAX_CHUNKS"
+                    )
+                if start is None or end is None or not 0 <= start < end:
+                    raise FilterCoverageError("Matching index lacks chunk length metadata; reindex before bounded lexical search")
+                if not isinstance(content, str) or len(content) != end - start:
+                    raise FilterCoverageError("Filtered index content differs from its metadata; reindex before searching")
+                meta = json.loads(meta_json)
+                if not scope.matches(meta):
+                    raise FilterCoverageError("Filtered index content differs from its metadata; reindex before searching")
+                characters += len(content)
+                if characters > max_chars:
+                    raise FilterCoverageError(
+                        "Filtered lexical scope exceeds its character budget; narrow the filter or increase FILTER_LEXICAL_CHAR_LIMIT"
+                    )
+                chunks.append({"chunk_id": cid, "content": content, "metadata": meta})
+        if get_corpus_revision() != revision:
+            raise FilterCoverageError("Index changed during lexical scope loading; retry the search")
+        return chunks
     selectors = _filter_selectors(collection, scope, max_chunks=max_chunks, max_characters=max_chars)
     chunks = []
     characters = 0
@@ -315,49 +1067,224 @@ def search_similar(query: str, top_k: int = None, *, filters: FilterSpec | None 
         return []
     if filters is not None and where is not None:
         raise ValueError("provide either a filter scope or a native where predicate")
-    revision = get_corpus_revision() if filters and filters.active else None
+    active_filter = bool(filters and filters.active)
+    revision = get_corpus_revision() if active_filter else None
     if revision and revision.startswith("unstable-"):
         raise FilterCoverageError("Index update is in progress; retry filtered search after it completes")
-    selectors = _filter_selectors(collection, filters) if filters and filters.active else None
-    if selectors == []:
-        if get_corpus_revision() != revision:
-            raise FilterCoverageError("Index changed during filter selection; retry the search")
-        return []
-    query_vec = embed_texts([query])[0]
     _, manifest = _descriptor()
+    matching_ids: list[str] | None = None
+    selectors = None
+    use_ids_path = False
+    if active_filter:
+        sidecar_path = _ensure_sidecar(manifest, collection, expected_count=count) if manifest is not None else None
+        if sidecar_path is not None and _collection_supports_query_ids(collection):
+            matching_ids = _sidecar_matching_ids(sidecar_path, filters, total_count=count)
+            use_ids_path = True
+            if not matching_ids:
+                if get_corpus_revision() != revision:
+                    raise FilterCoverageError("Index changed during filter selection; retry the search")
+                return []
+        else:
+            selectors = _filter_selectors(collection, filters)
+            if selectors == []:
+                if get_corpus_revision() != revision:
+                    raise FilterCoverageError("Index changed during filter selection; retry the search")
+                return []
+    query_vec = _embed_query(query)
     if manifest is not None:
         if len(query_vec) != manifest["embedding_dimension"]:
             raise manifests.IndexCompatibilityError("Query embedding dimension differs from the active index; rebuild with the intended model")
         resolved = resolved_model_revision()
         if not resolved or resolved != manifest.get("resolved_model_revision"):
             raise manifests.IndexCompatibilityError("Embedding model revision is unknown or differs from the index; pin EMBEDDING_MODEL_REVISION and rebuild")
-    batches = [None]
-    if selectors is not None:
-        batch_size = int(getattr(cfg, "FILTER_VECTOR_BATCH_SIZE", 100))
-        if batch_size < 1:
-            raise ValueError("FILTER_VECTOR_BATCH_SIZE must be positive")
-        batches = [selectors[i:i + batch_size] for i in range(0, len(selectors), batch_size)]
     items = []
-    for batch in batches:
-        from agents.runtime import remaining_timeout
-        remaining_timeout(getattr(cfg, "LLM_TIMEOUT", 60))
-        predicate = (batch[0] if len(batch) == 1 else {"$or": batch}) if batch else where
-        options = {"where": predicate} if predicate else {}
-        results = collection.query(query_embeddings=[query_vec],
-            n_results=min(top_k, len(batch) if batch else count),
-            include=["documents", "metadatas", "distances"], **options)
-        for chunk_id, doc, meta, dist in zip(results["ids"][0], results["documents"][0],
-                                            results["metadatas"][0], results["distances"][0]):
-            if filters is not None and not filters.matches(meta):
-                raise FilterCoverageError("Index filter snapshot changed; retry the search")
-            items.append({"chunk_id": chunk_id, "email_id": meta.get("email_id", ""),
-                          "content": doc, "score": float(1.0 - dist), "metadata": meta})
-        # Keep memory bounded by top-k plus one query batch.
-        items = sorted({item["chunk_id"]: item for item in items}.values(),
-                       key=lambda item: (-item["score"], item["chunk_id"]))[:top_k]
+    if use_ids_path:
+        if len(matching_ids) == count:
+            from agents.runtime import remaining_timeout
+            remaining_timeout(getattr(cfg, "LLM_TIMEOUT", 60))
+            results = collection.query(
+                query_embeddings=[query_vec],
+                n_results=min(top_k, count),
+                include=["documents", "metadatas", "distances"],
+            )
+            for chunk_id, doc, meta, dist in zip(results["ids"][0], results["documents"][0],
+                                                results["metadatas"][0], results["distances"][0]):
+                if not filters.matches(meta):
+                    raise FilterCoverageError("Index filter snapshot changed; retry the search")
+                items.append({"chunk_id": chunk_id, "email_id": meta.get("email_id", ""),
+                              "content": doc, "score": float(1.0 - dist), "metadata": meta})
+            items = sorted({item["chunk_id"]: item for item in items}.values(),
+                           key=lambda item: (-item["score"], item["chunk_id"]))[:top_k]
+        else:
+            id_batch_size = int(getattr(cfg, "FILTER_VECTOR_ID_BATCH_SIZE", 10_000))
+            if id_batch_size < 1:
+                raise ValueError("FILTER_VECTOR_ID_BATCH_SIZE must be positive")
+            for offset in range(0, len(matching_ids), id_batch_size):
+                from agents.runtime import remaining_timeout
+                remaining_timeout(getattr(cfg, "LLM_TIMEOUT", 60))
+                id_batch = matching_ids[offset:offset + id_batch_size]
+                results = collection.query(
+                    query_embeddings=[query_vec],
+                    ids=id_batch,
+                    n_results=min(top_k, len(id_batch)),
+                    include=["documents", "metadatas", "distances"],
+                )
+                for chunk_id, doc, meta, dist in zip(results["ids"][0], results["documents"][0],
+                                                    results["metadatas"][0], results["distances"][0]):
+                    if not filters.matches(meta):
+                        raise FilterCoverageError("Index filter snapshot changed; retry the search")
+                    items.append({"chunk_id": chunk_id, "email_id": meta.get("email_id", ""),
+                                  "content": doc, "score": float(1.0 - dist), "metadata": meta})
+                items = sorted({item["chunk_id"]: item for item in items}.values(),
+                               key=lambda item: (-item["score"], item["chunk_id"]))[:top_k]
+    else:
+        batches = [None]
+        if selectors is not None:
+            batch_size = int(getattr(cfg, "FILTER_VECTOR_BATCH_SIZE", 100))
+            if batch_size < 1:
+                raise ValueError("FILTER_VECTOR_BATCH_SIZE must be positive")
+            batches = [selectors[i:i + batch_size] for i in range(0, len(selectors), batch_size)]
+        for batch in batches:
+            from agents.runtime import remaining_timeout
+            remaining_timeout(getattr(cfg, "LLM_TIMEOUT", 60))
+            predicate = (batch[0] if len(batch) == 1 else {"$or": batch}) if batch else where
+            options = {"where": predicate} if predicate else {}
+            results = collection.query(query_embeddings=[query_vec],
+                n_results=min(top_k, len(batch) if batch else count),
+                include=["documents", "metadatas", "distances"], **options)
+            for chunk_id, doc, meta, dist in zip(results["ids"][0], results["documents"][0],
+                                                results["metadatas"][0], results["distances"][0]):
+                if filters is not None and not filters.matches(meta):
+                    raise FilterCoverageError("Index filter snapshot changed; retry the search")
+                items.append({"chunk_id": chunk_id, "email_id": meta.get("email_id", ""),
+                              "content": doc, "score": float(1.0 - dist), "metadata": meta})
+            # Keep memory bounded by top-k plus one query batch.
+            items = sorted({item["chunk_id"]: item for item in items}.values(),
+                           key=lambda item: (-item["score"], item["chunk_id"]))[:top_k]
     if revision is not None and get_corpus_revision() != revision:
         raise FilterCoverageError("Index changed during filtered search; retry the search")
     return items
+
+
+@index_snapshot()
+def search_sidecar_fts(query: str, top_k: int = None, *, filters: FilterSpec | None = None) -> list[dict] | None:
+    """Persistent unigram-OR FTS5 lexical search via generation sidecar.
+
+    Returns None when no immutable generation sidecar is active (caller falls back to BM25Okapi).
+    """
+    top_k = top_k or cfg.TOP_K
+    collection = _get_collection()
+    count = collection.count()
+    _, manifest = _descriptor()
+    if manifest is None:
+        return None
+    active_filter = bool(filters and filters.active)
+    revision = get_corpus_revision() if active_filter else None
+    if revision and revision.startswith("unstable-"):
+        raise FilterCoverageError("Index update is in progress; retry filtered search after it completes")
+    if count == 0:
+        return []
+    sidecar_path = _ensure_sidecar(manifest, collection, expected_count=count)
+    if sidecar_path is None:
+        return None
+    if active_filter:
+        limit = int(getattr(cfg, "FILTER_METADATA_SCAN_LIMIT", 100_000))
+        page_size = int(getattr(cfg, "FILTER_METADATA_PAGE_SIZE", 500))
+        max_chunks = int(getattr(cfg, "FILTER_LEXICAL_MAX_CHUNKS", 10_000))
+        max_chars = int(getattr(cfg, "FILTER_LEXICAL_CHAR_LIMIT", 10_000_000))
+        if limit < 1 or page_size < 1:
+            raise ValueError("filter metadata budgets must be positive")
+        if max_chunks < 1 or max_chars < 1:
+            raise ValueError("filtered lexical budgets must be positive")
+        if count > limit:
+            raise FilterCoverageError(
+                "Filter scope exceeds the metadata scan budget; narrow the indexed corpus or increase FILTER_METADATA_SCAN_LIMIT"
+            )
+    tokens = list(dict.fromkeys(tokenize_lexical(query)))
+    with _open_sidecar(sidecar_path) as conn:
+        if active_filter:
+            base_clauses, base_params, full_clauses, full_params, needs_boundary_verify = _build_sidecar_filter_sql(filters)
+            if filters.start is not None:
+                _check_sidecar_naive_dst(conn, base_clauses, base_params, filters.start.tzinfo)
+            if not tokens:
+                if get_corpus_revision() != revision:
+                    raise FilterCoverageError("Index changed during filtered lexical search; retry the search")
+                return []
+            fts_expr = _balanced_or_fts_query(tokens)
+            where_sql = " AND ".join(["chunks_fts MATCH ?", *full_clauses])
+            params = [fts_expr, *full_params]
+            # CROSS JOIN forces SQLite to evaluate chunks_fts MATCH once as the
+            # outer scan and probe chunks by INTEGER PRIMARY KEY rowid.
+            sql = (
+                "SELECT c.chunk_id, c.email_id, c.content, c.metadata_json, "
+                "c.date_has_tz, c.date_naive_iso, bm25(chunks_fts) AS rank_score "
+                f"FROM chunks_fts CROSS JOIN chunks c ON c.rowid = chunks_fts.rowid WHERE {where_sql} "
+                "ORDER BY rank_score ASC, c.chunk_id ASC"
+            )
+            if not needs_boundary_verify:
+                sql += " LIMIT ?"
+                params.append(top_k)
+            rows = conn.execute(sql, params).fetchall()
+            results = []
+            for cid, email_id, content, meta_json, date_has_tz, date_naive_iso, rank_score in rows:
+                if needs_boundary_verify and date_has_tz == 0:
+                    if not _naive_row_in_scope(filters, date_naive_iso):
+                        continue
+                meta = json.loads(meta_json)
+                if not filters.matches(meta):
+                    raise FilterCoverageError("Index filter snapshot changed; retry the search")
+                results.append({
+                    "chunk_id": cid,
+                    "email_id": email_id or meta.get("email_id", ""),
+                    "content": content,
+                    "score": float(-rank_score),
+                    "metadata": meta,
+                })
+                if len(results) >= top_k:
+                    break
+            if get_corpus_revision() != revision:
+                raise FilterCoverageError("Index changed during filtered lexical search; retry the search")
+            return results
+        if not tokens:
+            return []
+        fts_expr = _balanced_or_fts_query(tokens)
+        rows = conn.execute(
+            "SELECT c.chunk_id, c.email_id, c.content, c.metadata_json, bm25(chunks_fts) AS rank_score "
+            "FROM chunks_fts JOIN chunks c ON c.rowid = chunks_fts.rowid "
+            "WHERE chunks_fts MATCH ? ORDER BY rank_score ASC, c.chunk_id ASC LIMIT ?",
+            (fts_expr, top_k),
+        ).fetchall()
+        results = []
+        for cid, email_id, content, meta_json, rank_score in rows:
+            meta = json.loads(meta_json)
+            results.append({
+                "chunk_id": cid,
+                "email_id": email_id or meta.get("email_id", ""),
+                "content": content,
+                "score": float(-rank_score),
+                "metadata": meta,
+            })
+        return results
+
+
+@index_snapshot()
+def get_thread_metadata(thread_id: str) -> List[dict] | None:
+    """Indexed thread lookup from the generation sidecar; returns None when sidecar unavailable."""
+    collection = _get_collection()
+    count = collection.count()
+    limit = int(getattr(cfg, "STATS_METADATA_SCAN_LIMIT", 100_000))
+    if count > limit:
+        raise FilterCoverageError("Statistics exceed the metadata scan budget; increase STATS_METADATA_SCAN_LIMIT")
+    _, manifest = _descriptor()
+    sidecar_path = _ensure_sidecar(manifest, collection, expected_count=count)
+    if sidecar_path is None:
+        return None
+    with _open_sidecar(sidecar_path) as conn:
+        rows = conn.execute(
+            "SELECT chunk_id, metadata_json FROM chunks WHERE thread_id = ? ORDER BY rowid ASC",
+            (thread_id,),
+        ).fetchall()
+    return [{"chunk_id": cid, "metadata": json.loads(meta_json)} for cid, meta_json in rows]
 
 
 def get_collection_count() -> int:
@@ -400,6 +1327,32 @@ def get_all_metadata() -> List[dict]:
     limit = int(getattr(cfg, "STATS_METADATA_SCAN_LIMIT", 100_000))
     if count > limit:
         raise FilterCoverageError("Statistics exceed the metadata scan budget; increase STATS_METADATA_SCAN_LIMIT")
+    _, manifest = _descriptor()
+    sidecar_path = _ensure_sidecar(manifest, collection, expected_count=count) if manifest is not None else None
+    if sidecar_path is not None:
+        st = sidecar_path.stat()
+        cache_key = (str(sidecar_path), st.st_mtime_ns, st.st_size, count)
+        with _sidecar_meta_lock:
+            cached = _metadata_rows_cache.get(cache_key)
+            if cached is not None:
+                _metadata_rows_cache.move_to_end(cache_key)
+        if cached is None:
+            with _open_sidecar(sidecar_path) as conn:
+                db_rows = conn.execute(
+                    "SELECT chunk_id, metadata_json FROM chunks ORDER BY rowid ASC"
+                ).fetchall()
+            if len(db_rows) != count:
+                raise FilterCoverageError("Statistics could not enumerate complete metadata")
+            cached = tuple({"chunk_id": cid, "metadata": json.loads(meta_json)} for cid, meta_json in db_rows)
+            with _sidecar_meta_lock:
+                _metadata_rows_cache[cache_key] = cached
+                _metadata_rows_cache.move_to_end(cache_key)
+                while len(_metadata_rows_cache) > 4:
+                    _metadata_rows_cache.popitem(last=False)
+        return _SidecarMetadataRows(
+            cached,
+            sidecar_info=(sidecar_path, manifest["generation"], cache_key, count),
+        )
     rows = []
     for offset in range(0, count, 500):
         from agents.runtime import remaining_timeout
@@ -418,7 +1371,49 @@ def get_email_chunk(email_id: str, chunk_index: int) -> dict | None:
         raise ValueError("email_id must be a non-empty string")
     if type(chunk_index) is not int or chunk_index < 0:
         raise ValueError("chunk_index must be a non-negative integer")
-    result = _get_collection().get(
+    collection = _get_collection()
+    supports_ids = _collection_supports_get_ids(collection)
+    if supports_ids:
+        direct_id = f"{email_id}_chunk_{chunk_index}"
+        direct = collection.get(ids=[direct_id], include=["documents", "metadatas"])
+        if len(direct.get("ids") or []) == 1:
+            meta = direct["metadatas"][0]
+            if (len(direct["documents"]) == 1 and len(direct["metadatas"]) == 1
+                    and isinstance(meta, dict)
+                    and meta.get("email_id") == email_id
+                    and meta.get("chunk_index") == chunk_index):
+                return {"chunk_id": direct["ids"][0], "email_id": email_id,
+                        "content": direct["documents"][0], "metadata": meta}
+    _, manifest = _descriptor()
+    if manifest is not None:
+        sidecar_path = _ensure_sidecar(manifest, collection)
+        if sidecar_path is not None:
+            with _open_sidecar(sidecar_path) as conn:
+                matches = conn.execute(
+                    "SELECT chunk_id, content, metadata_json FROM chunks WHERE email_id = ? AND chunk_index = ? LIMIT 2",
+                    (email_id, chunk_index),
+                ).fetchall()
+            if not matches:
+                return None
+            if len(matches) != 1:
+                raise ValueError("Indexed email chunk identity is ambiguous")
+            cid, sc_content, sc_meta_json = matches[0]
+            if supports_ids:
+                result = collection.get(ids=[cid], include=["documents", "metadatas"])
+                if not result["ids"]:
+                    return None
+                if not len(result["ids"]) == len(result["documents"]) == len(result["metadatas"]) == 1:
+                    raise ValueError("Indexed email chunk identity is ambiguous")
+                meta = result["metadatas"][0]
+                if meta.get("email_id") != email_id or meta.get("chunk_index") != chunk_index:
+                    raise ValueError("Indexed email chunk identity mismatch")
+                return {"chunk_id": result["ids"][0], "email_id": email_id,
+                        "content": result["documents"][0], "metadata": meta}
+            meta = json.loads(sc_meta_json)
+            if meta.get("email_id") != email_id or meta.get("chunk_index") != chunk_index:
+                raise ValueError("Indexed email chunk identity mismatch")
+            return {"chunk_id": cid, "email_id": email_id, "content": sc_content, "metadata": meta}
+    result = collection.get(
         where={"$and": [{"email_id": email_id}, {"chunk_index": chunk_index}]},
         include=["documents", "metadatas"], limit=2)
     if not result["ids"]:
@@ -534,12 +1529,15 @@ def clear_collection():
                  "chunk_count": 0, "email_count": 0, "character_count": 0,
                  "corpus_sha256": empty_hash, "embedding_dimension": None,
                  "resolved_model_revision": resolved_model_revision()}
+        empty_sidecar = SidecarBuilder(manifests.sidecar_path(generation), generation, "idx_" + generation)
+        empty_sidecar.finalize()
         with measure_stage("publish"):
             manifests.activate(state, expected_generation=(active or {}).get("generation"))
         add_count("deleted_emails", (active or {}).get("email_count", 0) or 0)
         set_outcome("published")
         _collection = None
         _collection_key = None
+        invalidate_sidecar_caches()
     logger.info("Published empty index generation")
 
 
@@ -550,6 +1548,6 @@ def _get_embedding_fn():
             return embed_texts(texts)
 
         def embed_query(self, text):
-            return embed_texts([text])[0]
+            return _embed_query(text)
 
     return _EmbeddingFn()
