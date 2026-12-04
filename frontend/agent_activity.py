@@ -3,6 +3,14 @@
 _TERMINAL = {'succeeded', 'failed', 'cancelled', 'interrupted', 'incomplete', 'invalid'}
 
 
+def _invalidate_http_cache(st):
+    state = getattr(st, 'session_state', None)
+    if state is None:
+        return
+    state['_http_read_cache_rev'] = int(state.get('_http_read_cache_rev', 0)) + 1
+    state['_http_read_cache'] = {}
+
+
 def render_agent_activity(st, get, post) -> bool:
     sid = st.session_state.get('session_id')
     job_id = (st.session_state.get('agent_job_by_session') or {}).get(sid)
@@ -10,6 +18,8 @@ def render_agent_activity(st, get, post) -> bool:
         return False
     states = dict(st.session_state.get('agent_activity_states') or {})
     previous = states.get(job_id)
+    delivered_ids = set(st.session_state.get('agent_activity_delivered') or [])
+    already_delivered = previous == 'succeeded' and job_id in delivered_ids
 
     def still_current():
         return (st.session_state.get('session_id') == sid and
@@ -18,6 +28,9 @@ def render_agent_activity(st, get, post) -> bool:
     @st.fragment(run_every=None if previous in _TERMINAL else 2)
     def activity():
         if not still_current():
+            return
+        # Completed and delivered jobs are immutable; skip redundant /jobs/{id} GETs on subsequent reruns.
+        if already_delivered:
             return
         job = get('/jobs/' + job_id)
         # A fragment may finish after a navigation or session replacement.
@@ -47,6 +60,7 @@ def render_agent_activity(st, get, post) -> bool:
                 updated = dict(st.session_state.get('agent_activity_states') or {})
                 updated[job_id] = status
                 st.session_state['agent_activity_states'] = updated
+                _invalidate_http_cache(st)
                 st.rerun(scope='app')
         updated = dict(st.session_state.get('agent_activity_states') or {})
         old_status = updated.get(job_id)
@@ -54,6 +68,7 @@ def render_agent_activity(st, get, post) -> bool:
         st.session_state['agent_activity_states'] = updated
         # Refresh both the timer and the outer composer's busy state.
         if (old_status in _TERMINAL) != (status in _TERMINAL):
+            _invalidate_http_cache(st)
             st.rerun(scope='app')
         if status in {'queued', 'running'}:
             st.caption('正在等待助手开始处理…' if status == 'queued' else '助手正在处理你的请求…')

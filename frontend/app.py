@@ -1,10 +1,14 @@
-import sys
+import json
 import os
+import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import streamlit as st
 import requests
+import requests.api as _requests_api
+from requests.adapters import HTTPAdapter
+import streamlit as st
 
 import config.settings as cfg
 from frontend.client import StreamAccumulator, http_error
@@ -14,41 +18,236 @@ from core.mail_capabilities import CHAT_SCOPE_LABEL
 
 API_URL = cfg.API_URL
 
+HTTP_POOL_CONNECTIONS = 10
+HTTP_POOL_MAXSIZE = 20
+READ_CACHE_TTL_SECONDS = 5.0
+READ_CACHE_MAX_ENTRIES = 64
+SSE_FLUSH_INTERVAL_SECONDS = 0.06
+CHAT_HISTORY_RENDER_WINDOW = 40
+
+_HTTP_CACHE_KEY = "_http_read_cache"
+_HTTP_CACHE_REV_KEY = "_http_read_cache_rev"
+_CACHEABLE_EXACT_ENDPOINTS = frozenset({"/mailboxes", "/health", "/index/status"})
+_CACHEABLE_MAILBOX_SUFFIXES = frozenset({"/report", "/schedule", "/messages"})
+_NON_MUTATING_POST_ENDPOINTS = frozenset({"/chat", "/chat/graph", "/chat/stream"})
+_ACTIVE_JOB_STATUSES = frozenset({"queued", "running"})
+_UNSET = object()
+
+_FALLBACK_HTTP_SESSION: requests.Session | None = None
+mail_accounts: list = []
+selected_account = None
+
 
 def _headers():
     return {"Authorization": f"Bearer {cfg.API_AUTH_TOKEN}"} if cfg.API_AUTH_TOKEN else {}
 
-st.set_page_config(
-    page_title="邮件智能助手",
-    page_icon="📧",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+
+def _default_stream_enabled() -> bool:
+    return os.getenv("FRONTEND_DEFAULT_STREAM", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _in_streamlit_runtime() -> bool:
+    try:
+        return bool(st.runtime.exists())
+    except Exception:
+        return False
+
+
+def _build_http_session() -> requests.Session:
+    session = requests.Session()
+    adapter = HTTPAdapter(
+        pool_connections=HTTP_POOL_CONNECTIONS,
+        pool_maxsize=HTTP_POOL_MAXSIZE,
+    )
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+
+
+@st.cache_resource
+def _cached_http_session() -> requests.Session:
+    return _build_http_session()
+
+
+def get_http_session() -> requests.Session:
+    """Return a shared pooled requests.Session (Streamlit resource or module fallback)."""
+    global _FALLBACK_HTTP_SESSION
+    if _in_streamlit_runtime():
+        return _cached_http_session()
+    if _FALLBACK_HTTP_SESSION is None:
+        _FALLBACK_HTTP_SESSION = _build_http_session()
+    return _FALLBACK_HTTP_SESSION
+
+
+def _http_request(method: str, url: str, **kwargs):
+    """Use the shared pooled Session unless requests.<method> is monkeypatched in tests."""
+    current = getattr(requests, method)
+    original = getattr(_requests_api, method)
+    if current is not original:
+        return current(url, **kwargs)
+    return getattr(get_http_session(), method)(url, **kwargs)
+
+
+def _is_cacheable_get(endpoint: str) -> bool:
+    if endpoint in _CACHEABLE_EXACT_ENDPOINTS:
+        return True
+    if endpoint.startswith("/mailboxes/"):
+        rest = endpoint[len("/mailboxes/"):]
+        if "/" in rest:
+            _, sub = rest.split("/", 1)
+            sub = "/" + sub
+            if sub in _CACHEABLE_MAILBOX_SUFFIXES or sub.startswith("/messages/"):
+                return True
+    return False
+
+
+def _post_mutates_cached_state(endpoint: str) -> bool:
+    if endpoint in _NON_MUTATING_POST_ENDPOINTS or endpoint.startswith("/evidence/reread"):
+        return False
+    return True
+
+
+def _freeze_params(params):
+    if not params:
+        return ()
+    items = []
+    for k in sorted(params):
+        v = params[k]
+        if isinstance(v, list):
+            v = tuple(v)
+        elif isinstance(v, dict):
+            v = tuple(sorted(v.items()))
+        items.append((k, v))
+    return tuple(items)
+
+
+def _get_cache_store(session_state=None):
+    state = st.session_state if session_state is None else session_state
+    if state is None:
+        return None, 0
+    try:
+        rev = int(state.get(_HTTP_CACHE_REV_KEY, 0))
+        store = state.get(_HTTP_CACHE_KEY)
+        if not isinstance(store, dict):
+            store = {}
+            state[_HTTP_CACHE_KEY] = store
+        return store, rev
+    except Exception:
+        return None, 0
+
+
+def invalidate_http_cache(session_state=None) -> int:
+    """Immediately invalidate all short-TTL read-only GET caches for this session."""
+    state = st.session_state if session_state is None else session_state
+    if state is None:
+        return 0
+    try:
+        new_rev = int(state.get(_HTTP_CACHE_REV_KEY, 0)) + 1
+        state[_HTTP_CACHE_REV_KEY] = new_rev
+        state[_HTTP_CACHE_KEY] = {}
+        return new_rev
+    except Exception:
+        return 0
+
+
+class _StreamMarkdownThrottler:
+    """Throttle SSE Markdown flushes (~60 ms) with guaranteed first-token and final flushes."""
+
+    def __init__(self, render_fn, *, interval: float = SSE_FLUSH_INTERVAL_SECONDS, clock=None):
+        self._render = render_fn
+        self._interval = max(0.0, float(interval))
+        self._clock = clock or time.monotonic
+        self._chunks: list[str] = []
+        self._last_flush: float | None = None
+        self._dirty: bool = False
+
+    @property
+    def text(self) -> str:
+        return "".join(self._chunks)
+
+    def push(self, token: str) -> bool:
+        if not token:
+            return False
+        self._chunks.append(token)
+        self._dirty = True
+        now = self._clock()
+        if self._last_flush is None or (now - self._last_flush) >= self._interval:
+            self._render(self.text + "▌")
+            self._last_flush = now
+            self._dirty = False
+            return True
+        return False
+
+    def finish(self, fallback_text: str | None = None) -> str:
+        final_text = self.text if fallback_text is None else fallback_text
+        self._render(final_text)
+        self._dirty = False
+        return final_text
+
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
 def _post(endpoint: str, payload: dict = None, timeout: float | None = None) -> dict:
     timeout = cfg.AGENT_RUN_TIMEOUT + 15 if timeout is None else timeout
+    mutates = _post_mutates_cached_state(endpoint)
     try:
-        r = requests.post(f"{API_URL}{endpoint}", json=payload or {}, timeout=timeout, headers=_headers())
+        r = _http_request("post", f"{API_URL}{endpoint}", json=payload or {}, timeout=timeout, headers=_headers())
+        if mutates:
+            invalidate_http_cache()
         if not r.ok:
             return http_error(r)
         return r.json()
     except requests.exceptions.ConnectionError:
         return {"error": "无法连接到后端服务，请先启动 API 服务器"}
     except requests.exceptions.Timeout:
+        if mutates:
+            invalidate_http_cache()
         return {"error": "请求超时，请先检查任务或审批状态，避免重复执行。", "status_code": 504}
     except (requests.exceptions.RequestException, ValueError):
+        if mutates:
+            invalidate_http_cache()
         return {"error": "请求失败或响应无效，请检查服务状态。"}
 
 
-def _get(endpoint: str, timeout: int = 5, params=None) -> dict | None:
+def _delete(endpoint: str, timeout: int = 5, params=None):
+    response = _http_request("delete", f"{API_URL}{endpoint}", params=params, timeout=timeout, headers=_headers())
+    response.raise_for_status()
+    invalidate_http_cache()
+    return response
+
+
+def _get(endpoint: str, timeout: int = 5, params=None, *, bypass_cache: bool = False) -> dict | None:
+    cacheable = (not bypass_cache) and _is_cacheable_get(endpoint)
+    store = None
+    cache_key = None
+    now = None
+    if cacheable:
+        store, rev = _get_cache_store()
+        if store is not None:
+            cache_key = (rev, API_URL, endpoint, _freeze_params(params))
+            now = time.monotonic()
+            cached = store.get(cache_key)
+            if cached is not None:
+                expires_at, value = cached
+                if now < expires_at:
+                    return value
+                store.pop(cache_key, None)
     try:
-        r = requests.get(f"{API_URL}{endpoint}", timeout=timeout, headers=_headers(),params=params)
+        r = _http_request("get", f"{API_URL}{endpoint}", timeout=timeout, headers=_headers(), params=params)
         r.raise_for_status()
-        return r.json()
+        data = r.json()
     except Exception:
         return None
+    if cacheable and store is not None and cache_key is not None and data is not None:
+        if not (isinstance(data, dict) and data.get("error")):
+            if len(store) >= READ_CACHE_MAX_ENTRIES:
+                cur = time.monotonic()
+                for expired_key in [k for k, (exp, _) in store.items() if cur >= exp]:
+                    store.pop(expired_key, None)
+                while len(store) >= READ_CACHE_MAX_ENTRIES:
+                    store.pop(next(iter(store)))
+            store[cache_key] = ((now if now is not None else time.monotonic()) + READ_CACHE_TTL_SECONDS, data)
+    return data
 
 
 def _restore_turns(rows, *, append=False):
@@ -153,23 +352,38 @@ def _render_index_metrics(progress=None, metrics=None):
         st.caption(' · '.join(deltas))
 
 
-@st.fragment(run_every=2)
-def _render_jobs():
-    if not (st.session_state.get('show_jobs') or st.session_state.get('job_submitted')):
-        return
-    offset = st.session_state.get('job_list_offset',0)
-    data = _get('/jobs',params={'limit':10,'offset':offset})
+def _jobs_have_active(jobs) -> bool:
+    return any(
+        isinstance(job, dict) and job.get('status') in _ACTIVE_JOB_STATUSES
+        for job in (jobs or ())
+    )
+
+
+def _render_jobs_content(data, *, polling: bool):
     if data is None:
         st.warning('任务状态暂时不可用，请稍后刷新。')
         return
-    with st.expander('任务进度与恢复',expanded=True):
+    jobs = data.get('jobs', [])
+    has_active = _jobs_have_active(jobs)
+    was_active = bool(st.session_state.get('_jobs_polling_active', False))
+    st.session_state['_jobs_polling_active'] = has_active
+    if polling and not has_active:
+        invalidate_http_cache()
+        st.rerun(scope='app')
+    elif was_active and not has_active:
+        invalidate_http_cache()
+    offset = st.session_state.get('job_list_offset', 0)
+    with st.expander('任务进度与恢复', expanded=True):
+        if not has_active and st.button('刷新任务列表', key='refresh_jobs_list'):
+            invalidate_http_cache()
+            st.rerun()
         if offset and st.button('上一页任务'):
-            st.session_state['job_list_offset'] = max(0,offset-10)
+            st.session_state['job_list_offset'] = max(0, offset - 10)
             st.rerun()
         if data.get('next_offset') is not None and st.button('下一页任务'):
             st.session_state['job_list_offset'] = data['next_offset']
             st.rerun()
-        for job in data.get('jobs',[]):
+        for job in jobs:
             st.write(f"{job['kind']} · {job['status']} · {job['id'][:12]}")
             if job['status']=='succeeded' and job.get('cancel_requested'):
                 st.caption('停止请求到达时，本次结果已经完成并保存。')
@@ -178,7 +392,7 @@ def _render_jobs():
                 _render_index_metrics(progress,(job.get('result') or {}).get('index_metrics'))
             elif progress:
                 st.caption(' · '.join(f'{key}: {value}' for key,value in progress.items()))
-            if job['status'] in {'queued','running'}:
+            if job['status'] in _ACTIVE_JOB_STATUSES:
                 if job.get('cancel_requested'):
                     st.info('停止请求已送达；正在等待当前调用返回，期间不会启动后续操作。')
                 elif st.button('停止后续执行',key=f"cancel-{job['id']}"):
@@ -190,6 +404,9 @@ def _render_jobs():
                     result = _post(f"/jobs/{job['id']}/resume")
                     if result.get('error'):
                         st.error(result['error'])
+                    else:
+                        st.session_state['_jobs_polling_active'] = True
+                        st.rerun()
             elif job['status'] in {'interrupted','failed','incomplete','cancelled'}:
                 if job.get('resume_block_reason')=='recovery_budget_exhausted':
                     st.warning('这项任务已达到恢复次数上限。请核对已有结果，再明确创建新任务。')
@@ -212,6 +429,34 @@ def _render_jobs():
                         st.rerun()
             elif job.get('error_code'):
                 st.caption(f"错误类型：{job['error_code']} · 任务ID：{job['id']}")
+
+
+def _render_jobs():
+    if not (st.session_state.get('show_jobs') or st.session_state.get('job_submitted')):
+        st.session_state['_jobs_polling_active'] = False
+        return
+    offset = st.session_state.get('job_list_offset', 0)
+    initial_data = _get('/jobs', params={'limit': 10, 'offset': offset})
+    if initial_data is None:
+        st.session_state['_jobs_polling_active'] = False
+        st.warning('任务状态暂时不可用，请稍后刷新。')
+        return
+    if not _jobs_have_active(initial_data.get('jobs', [])):
+        _render_jobs_content(initial_data, polling=False)
+        return
+    first_tick = [True]
+
+    @st.fragment(run_every=2)
+    def _poll_jobs():
+        if first_tick[0]:
+            first_tick[0] = False
+            current = initial_data
+        else:
+            current_offset = st.session_state.get('job_list_offset', 0)
+            current = _get('/jobs', params={'limit': 10, 'offset': current_offset})
+        _render_jobs_content(current, polling=True)
+
+    _poll_jobs()
 
 
 def _render_history_tools():
@@ -478,7 +723,7 @@ def _render_chat_options():
         help='普通模式按需求选择助手；Self-RAG 复核检索结果；Agent 自主规划并调用工具。',
     )
     use_stream = st.toggle(
-        '流式输出', value=st.session_state.get('chat_stream_value', False), key='chat_stream_picker',
+        '流式输出', value=st.session_state.get('chat_stream_value', _default_stream_enabled()), key='chat_stream_picker',
         on_change=_save_chat_option, args=('chat_stream_value', 'chat_stream_picker'),
         help='仅普通模式支持逐字输出。',
     )
@@ -499,14 +744,15 @@ def _render_agent_panel():
     _render_conversation(mode, use_stream, embedded=True)
 
 
-def _render_chat_workspace():
+def _render_chat_workspace(health=_UNSET):
     st.title('问答工作台')
     st.caption('针对导入的问答资料，检索、总结或起草回复。')
     st.info('此处尚未连接你的真实邮箱。查看和搜索已同步邮件，请切换到「我的邮箱」。')
     with st.expander("问答资料与高级设置", expanded=False):
 
-        # API status
-        health = _get("/health")
+        # API status (reuse sidebar /health result to avoid duplicate GETs per rerun)
+        if health is _UNSET:
+            health = _get("/health")
         if health:
             st.success("✅ API 已连接")
             if st.button('在 API 中预热模型',help='首次预热可能下载嵌入模型；不会读取邮箱或调用远端生成模型。'):
@@ -571,8 +817,7 @@ def _render_chat_workspace():
             sid = st.session_state.get("session_id")
             try:
                 if sid:
-                    response = requests.delete(f"{API_URL}/chat/history", params={"session_id": sid}, timeout=5, headers=_headers())
-                    response.raise_for_status()
+                    _delete("/chat/history", params={"session_id": sid}, timeout=5)
                 import uuid
                 st.session_state["session_id"] = str(uuid.uuid4())
                 st.session_state["messages"] = []
@@ -604,19 +849,35 @@ def _render_conversation(mode, use_stream, *, embedded=False):
 
     history = st.container(key='assistant_history') if embedded else st.container()
 
-    # Render history
-    for message_index, msg in enumerate(st.session_state["messages"]):
+    # Render history (cap initial DOM work for very long threads while preserving stable widget keys)
+    all_messages = st.session_state["messages"]
+    show_all_key = "show_all_history_" + str(st.session_state["session_id"])
+    start_index = 0
+    if len(all_messages) > CHAT_HISTORY_RENDER_WINDOW and not st.session_state.get(show_all_key):
+        hidden_count = len(all_messages) - CHAT_HISTORY_RENDER_WINDOW
+        with history:
+            if st.button(f"显示更早的 {hidden_count} 条消息", key="expand_" + show_all_key):
+                st.session_state[show_all_key] = True
+                st.rerun()
+        start_index = hidden_count
+
+    for message_index in range(start_index, len(all_messages)):
+        msg = all_messages[message_index]
         with history, st.chat_message(msg["role"], avatar=':material/person:' if msg['role'] == 'user' else ':material/auto_awesome:'):
             if msg.get("intent") and not embedded:
                 st.caption(f"意图识别：{INTENT_LABELS.get(msg['intent'], msg['intent'])}")
             st.markdown(msg["content"])
 
-            render_evidence(st,msg.get('sources',[]),msg.get('extra_metadata') or {},
-                            _get,_post,'history-'+str(message_index))
+            msg_sources = msg.get('sources') or []
+            msg_meta = msg.get('extra_metadata')
+            if msg_sources or msg_meta:
+                render_evidence(st, msg_sources, msg_meta or {},
+                                _get, _post, 'history-' + str(message_index))
 
             if msg.get('local_status'):
                 st.caption('本机状态说明 · 未调用模型')
-            _render_metadata(msg.get("extra_metadata"), compact=embedded)
+            if msg_meta:
+                _render_metadata(msg_meta, compact=embedded)
 
     # Handle pending quick query
     pending = st.session_state.pop("pending_query", None)
@@ -658,17 +919,21 @@ def _render_conversation(mode, use_stream, *, embedded=False):
 
         with history, st.chat_message("assistant", avatar=':material/auto_awesome:'):
             if use_stream and mode.startswith("普通"):
-                # SSE streaming
+                # SSE streaming with ~60 ms Markdown flush throttling (immediate first + complete final flush)
                 import sseclient
                 intent_caption = st.empty()
                 answer_placeholder = st.empty()
-                full_answer = ""
                 intent_value = ""
                 streamed_sources = []
                 stream_done = False
                 accumulator = StreamAccumulator()
+                throttler = _StreamMarkdownThrottler(
+                    answer_placeholder.markdown,
+                    interval=SSE_FLUSH_INTERVAL_SECONDS,
+                )
                 try:
-                    with requests.post(
+                    with _http_request(
+                        "post",
                         f"{API_URL}/chat/stream",
                         headers=_headers(),
                         json=payload,
@@ -682,8 +947,7 @@ def _render_conversation(mode, use_stream, *, embedded=False):
                                 stream_done = True
                                 accumulator.feed('[DONE]')
                                 break
-                            import json as _json
-                            token_data = _json.loads(event.data)
+                            token_data = json.loads(event.data)
                             accumulator.feed(token_data)
                             if "sources" in token_data:
                                 streamed_sources = token_data['sources']
@@ -693,15 +957,14 @@ def _render_conversation(mode, use_stream, *, embedded=False):
                                 if not embedded:
                                     intent_caption.caption(f"意图识别：{label}")
                             elif "token" in token_data:
-                                full_answer += token_data["token"]
-                                answer_placeholder.markdown(full_answer + "▌")
-                    answer_placeholder.markdown(full_answer)
+                                throttler.push(token_data["token"])
+                    throttler.finish()
                     # 标记 _streamed，让下方通用渲染分支跳过重复渲染
                     result = accumulator.result()
                 except Exception as exc:
                     accumulator.error = '流式请求失败，请先检查会话状态。'
                     result = accumulator.result()
-                    answer_placeholder.markdown(accumulator.answer)
+                    throttler.finish(accumulator.answer)
             else:
                 with st.spinner("思考中…"):
                     if mode.startswith('Agent'):
@@ -757,67 +1020,78 @@ def _render_conversation(mode, use_stream, *, embedded=False):
 
 
 # Navigation describes the user's work; provider details belong to accounts.
-from frontend.theme import apply_theme, render_brand
-from frontend.mailbox_view import render_mailboxes
-apply_theme(st)
-accounts_response = _get('/mailboxes')
-mail_accounts = (accounts_response or {}).get('accounts',[])
-with st.sidebar:
-    render_brand(st)
-    st.button('新对话', icon=':material/add:', on_click=_new_conversation, use_container_width=True)
-    with st.container(key='mail_nav'):
-        workspace_page = st.radio('工作区',['问答工作台','我的邮箱','同步与设置'],
-            format_func={'问答工作台':'助手对话','我的邮箱':'查看邮件','同步与设置':'邮箱设置'}.get,
-            key='workspace_page',label_visibility='collapsed')
-    with st.container(key='sidebar_account'):
-        st.caption('我的邮箱')
-        if mail_accounts:
-            account_ids = [row['id'] for row in mail_accounts]
-            saved_account = st.session_state.get('mail_account_id')
-            if saved_account not in account_ids:
-                saved_account = account_ids[0]
-            if st.session_state.get('mail_account_picker') != saved_account:
-                st.session_state['mail_account_picker'] = saved_account
-            def choose_mail_account():
-                st.session_state['mail_account_id'] = st.session_state['mail_account_picker']
-            selected_account = st.selectbox('当前邮箱',account_ids,
-                format_func=lambda aid:next((row.get('display_name') or row['address']) for row in mail_accounts if row['id']==aid),
-                key='mail_account_picker',on_change=choose_mail_account,label_visibility='collapsed')
-            st.session_state['mail_account_id'] = selected_account
-            with st.popover('账号详情', use_container_width=True):
-                current_account = next(row for row in mail_accounts if row['id']==selected_account)
-                st.text(current_account.get('address',''))
-                st.caption('账号已保存；连接和同步状态请在邮箱设置中查看。')
-                st.button('添加 / 管理邮箱', on_click=_open_workspace, args=('同步与设置',), use_container_width=True)
+def _run_app():
+    global mail_accounts, selected_account
+    st.set_page_config(
+        page_title="邮件智能助手",
+        page_icon="📧",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+    from frontend.theme import apply_theme, render_brand
+    from frontend.mailbox_view import render_mailboxes
+    apply_theme(st)
+    accounts_response = _get('/mailboxes')
+    mail_accounts = (accounts_response or {}).get('accounts', [])
+    with st.sidebar:
+        render_brand(st)
+        st.button('新对话', icon=':material/add:', on_click=_new_conversation, use_container_width=True)
+        with st.container(key='mail_nav'):
+            workspace_page = st.radio('工作区',['问答工作台','我的邮箱','同步与设置'],
+                format_func={'问答工作台':'助手对话','我的邮箱':'查看邮件','同步与设置':'邮箱设置'}.get,
+                key='workspace_page',label_visibility='collapsed')
+        with st.container(key='sidebar_account'):
+            st.caption('我的邮箱')
+            if mail_accounts:
+                account_ids = [row['id'] for row in mail_accounts]
+                saved_account = st.session_state.get('mail_account_id')
+                if saved_account not in account_ids:
+                    saved_account = account_ids[0]
+                if st.session_state.get('mail_account_picker') != saved_account:
+                    st.session_state['mail_account_picker'] = saved_account
+                def choose_mail_account():
+                    st.session_state['mail_account_id'] = st.session_state['mail_account_picker']
+                selected_account = st.selectbox('当前邮箱',account_ids,
+                    format_func=lambda aid:next((row.get('display_name') or row['address']) for row in mail_accounts if row['id']==aid),
+                    key='mail_account_picker',on_change=choose_mail_account,label_visibility='collapsed')
+                st.session_state['mail_account_id'] = selected_account
+                with st.popover('账号详情', use_container_width=True):
+                    current_account = next(row for row in mail_accounts if row['id']==selected_account)
+                    st.text(current_account.get('address',''))
+                    st.caption('账号已保存；连接和同步状态请在邮箱设置中查看。')
+                    st.button('添加 / 管理邮箱', on_click=_open_workspace, args=('同步与设置',), use_container_width=True)
+            else:
+                selected_account = None
+                st.caption('还没有连接账号' if accounts_response is not None else '暂时无法读取账号')
+            sidebar_health = _get('/health')
+            if not sidebar_health:
+                st.caption('服务未连接，请先启动服务')
+
+    def _render_mail_page():
+        if accounts_response is None:
+            st.title(workspace_page)
+            st.error('邮箱账号暂时无法读取，请确认本地服务正在运行后刷新。')
         else:
-            selected_account = None
-            st.caption('还没有连接账号' if accounts_response is not None else '暂时无法读取账号')
-        health = _get('/health')
-        if not health:
-            st.caption('服务未连接，请先启动服务')
+            with st.container(key='mail_settings' if workspace_page=='同步与设置' else 'mail_inbox'):
+                render_mailboxes(st,_get,_post,view='settings' if workspace_page=='同步与设置' else 'inbox',
+                                 accounts=mail_accounts,account_id=selected_account)
 
-def _render_mail_page():
-    if accounts_response is None:
-        st.title(workspace_page)
-        st.error('邮箱账号暂时无法读取，请确认本地服务正在运行后刷新。')
+    if workspace_page == '问答工作台':
+        if st.session_state.get('advanced_chat'):
+            st.button('返回助手对话', on_click=_open_chat_workspace)
+            _render_chat_workspace(health=sidebar_health)
+        else:
+            _render_agent_panel()
+    elif workspace_page == '我的邮箱':
+        _render_mail_page()
     else:
-        with st.container(key='mail_settings' if workspace_page=='同步与设置' else 'mail_inbox'):
-            render_mailboxes(st,_get,_post,view='settings' if workspace_page=='同步与设置' else 'inbox',
-                             accounts=mail_accounts,account_id=selected_account)
+        _render_mail_page()
+        if workspace_page == '同步与设置':
+            with st.container(key='settings_tools'), st.expander('后台任务与高级工具', expanded=False):
+                _render_job_toggle()
+                _render_jobs()
+                st.button('打开高级工具', on_click=_open_advanced_chat)
 
 
-if workspace_page == '问答工作台':
-    if st.session_state.get('advanced_chat'):
-        st.button('返回助手对话', on_click=_open_chat_workspace)
-        _render_chat_workspace()
-    else:
-        _render_agent_panel()
-elif workspace_page == '我的邮箱':
-    _render_mail_page()
-else:
-    _render_mail_page()
-    if workspace_page == '同步与设置':
-        with st.container(key='settings_tools'), st.expander('后台任务与高级工具', expanded=False):
-            _render_job_toggle()
-            _render_jobs()
-            st.button('打开高级工具', on_click=_open_advanced_chat)
+if __name__ == "__main__" or _in_streamlit_runtime():
+    _run_app()

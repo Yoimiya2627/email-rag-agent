@@ -1,6 +1,23 @@
 """Local mailbox setup and honest extraction coverage; never invokes chat."""
-import uuid
 from datetime import datetime
+from functools import lru_cache
+from html import escape
+import json
+import re
+import uuid
+
+ATTACHMENT_LOCATIONS_PREVIEW_LIMIT = 50
+_SYNC_ACTIVE_STATUSES = frozenset({'queued', 'running'})
+_SYNC_TERMINAL_STATUSES = frozenset({'succeeded', 'failed', 'cancelled', 'interrupted', 'incomplete'})
+_PLAIN_LABEL_RE = re.compile(r'([\\`*_{}\[\]()#+.!|<>~\-])')
+
+
+def _invalidate_http_cache(st):
+    state = getattr(st, 'session_state', None)
+    if state is None:
+        return
+    state['_http_read_cache_rev'] = int(state.get('_http_read_cache_rev', 0)) + 1
+    state['_http_read_cache'] = {}
 
 
 def _render_sync_progress(st, get, account_id, schedule=None):
@@ -10,15 +27,33 @@ def _render_sync_progress(st, get, account_id, schedule=None):
         return
     terminal_key = 'imap_terminal_job_'+account_id
     terminal_ids_key = 'imap_terminal_jobs_'+account_id
-    tracked_ids = {value for value in (manual_id,schedule.get('last_job_id')) if value}
-    known_terminal = set(st.session_state.get(terminal_ids_key,[]))
-    auto_polling = bool(schedule.get('enabled')) and schedule.get('worker_enabled',True)
-    polling = auto_polling or bool(tracked_ids-known_terminal)
+    succeeded_cache_key = 'imap_succeeded_jobs_'+account_id
+    tracked_ids = {value for value in (manual_id, schedule.get('last_job_id')) if value}
+    known_terminal = set(st.session_state.get(terminal_ids_key, []))
+    schedule_running = (
+        bool(schedule.get('enabled'))
+        and schedule.get('worker_enabled', True)
+        and schedule.get('state') in _SYNC_ACTIVE_STATUSES
+    )
+    # Only poll while a sync job or scheduled run is actively queued/running; stop when idle.
+    polling = schedule_running or bool(tracked_ids - known_terminal)
+    first_tick = [True]
 
-    @st.fragment(run_every=(5 if auto_polling else 2) if polling else None)
+    @st.fragment(run_every=2 if polling else None)
     def progress():
-        current = (get('/mailboxes/'+account_id+'/schedule') or schedule) if schedule.get('revision') else schedule
-        if (bool(current.get('enabled')) and current.get('worker_enabled',True)) != auto_polling:
+        is_first = first_tick[0]
+        first_tick[0] = False
+        if is_first:
+            current = schedule
+        else:
+            current = (get('/mailboxes/'+account_id+'/schedule') or schedule) if schedule.get('revision') else schedule
+        current_running = (
+            bool(current.get('enabled'))
+            and current.get('worker_enabled', True)
+            and current.get('state') in _SYNC_ACTIVE_STATUSES
+        )
+        if current_running != schedule_running:
+            _invalidate_http_cache(st)
             st.rerun()
         if current.get('enabled'):
             if current.get('worker_enabled') is False:
@@ -31,21 +66,40 @@ def _render_sync_progress(st, get, account_id, schedule=None):
                 st.caption('后台自动同步已启用 · 下次执行：'+when)
             if current.get('failure_count'):
                 st.caption('当前连续失败次数：'+str(current['failure_count'])+'；重试间隔会逐步延长。')
-        ids = list(dict.fromkeys(value for value in (manual_id,current.get('last_job_id')) if value))
-        jobs = [get('/jobs/'+value) or {} for value in ids]
+        ids = list(dict.fromkeys(value for value in (manual_id, current.get('last_job_id')) if value))
+        succeeded_cache = dict(st.session_state.get(succeeded_cache_key) or {})
+        jobs = []
+        cache_updated = False
+        for value in ids:
+            cached_job = succeeded_cache.get(value)
+            if cached_job is not None and not polling:
+                jobs.append(cached_job)
+                continue
+            fetched = get('/jobs/'+value) or {}
+            if fetched.get('status') == 'succeeded' and fetched.get('id') == value:
+                succeeded_cache[value] = fetched
+                cache_updated = True
+            jobs.append(fetched)
+        if cache_updated:
+            st.session_state[succeeded_cache_key] = succeeded_cache
         if not jobs:
+            if not polling and st.button('刷新同步状态', key='refresh_sync_'+account_id):
+                st.session_state.pop(succeeded_cache_key, None)
+                _invalidate_http_cache(st)
+                st.rerun()
             return
         terminal_ids = {job['id'] for job in jobs if job.get('id') and
-                        job.get('status') in {'succeeded','failed','cancelled','interrupted','incomplete'}}
-        active_jobs = [job for job in jobs if job.get('status') in {'queued','running'}]
-        job = max(active_jobs or jobs,key=lambda value:value.get('created',0))
+                        job.get('status') in _SYNC_TERMINAL_STATUSES}
+        active_jobs = [job for job in jobs if job.get('status') in _SYNC_ACTIVE_STATUSES]
+        job = max(active_jobs or jobs, key=lambda value: value.get('created', 0))
         job_id = job.get('id')
         status = job.get('status')
-        terminal = status in {'succeeded','failed','cancelled','interrupted','incomplete'}
-        if terminal_ids != set(st.session_state.get(terminal_ids_key,[])):
+        terminal = status in _SYNC_TERMINAL_STATUSES
+        if terminal_ids != set(st.session_state.get(terminal_ids_key, [])):
             st.session_state[terminal_ids_key] = sorted(terminal_ids)
             if terminal:
                 st.session_state[terminal_key] = job_id
+            _invalidate_http_cache(st)
             # Refresh the final report once, then remove the polling timer.
             st.rerun()
         labels = {'queued':'等待执行','running':'正在同步','succeeded':'本次处理完成',
@@ -55,27 +109,35 @@ def _render_sync_progress(st, get, account_id, schedule=None):
         if metrics:
             st.caption(f"本次已处理 {metrics.get('attempted',0)} 封 · "
                        f"解析成功 {metrics.get('parsed',0)} 封 · 失败 {metrics.get('failed',0)} 封")
-        if status in {'queued','running'}:
+        if status in _SYNC_ACTIVE_STATUSES:
             st.caption('进度自动刷新；任务结束后会自动更新下方报告。')
+        elif not polling and st.button('刷新同步状态', key='refresh_sync_'+account_id):
+            st.session_state.pop(succeeded_cache_key, None)
+            _invalidate_http_cache(st)
+            st.rerun()
 
     progress()
 
 
-def folder_label(name):
-    if str(name).upper() == 'INBOX':
+@lru_cache(maxsize=256)
+def _cached_folder_label(text: str) -> str:
+    if text.upper() == 'INBOX':
         return '收件箱'
     from agents.imap_readonly import _decode_utf7
     try:
-        return _decode_utf7(name)
+        return _decode_utf7(text)
     except (ValueError, RuntimeError, UnicodeError):
-        return str(name)
+        return text
+
+
+def folder_label(name):
+    return _cached_folder_label(str(name))
 
 
 def _plain_label(value, maximum=110):
     """Native button labels accept Markdown; escape all mail-authored syntax."""
-    import re
     value = ' '.join(str(value or '').split())[:maximum]
-    return re.sub(r'([\\`*_{}\[\]()#+.!|<>~\-])', r'\\\1', value)
+    return _PLAIN_LABEL_RE.sub(r'\\\1', value)
 
 
 def _date(value):
@@ -105,10 +167,10 @@ def body_for_display(email):
     Original text and extraction metadata remain unchanged in local storage.
     An unverified/malformed row falls back to escaped text, never HTML.
     """
-    from html import escape
-    import json
+    normalize_ws = None
 
     def canonical_text(row):
+        nonlocal normalize_ws
         if row.get('cells') == []:
             table_id, status = row.get('table_id'), row.get('status')
             if (not isinstance(table_id, str) or not isinstance(status, str)
@@ -128,9 +190,11 @@ def body_for_display(email):
                 carried = ' carried' if cell.get('carried') else ''
                 fields.append(f"{cell['source_id']}{relation}{carried} " + json.dumps(label, ensure_ascii=False)
                               + '=' + json.dumps(cell['text'], ensure_ascii=False))
-            from core.cleaner import _normalize_whitespace
-            return _normalize_whitespace('[Table ' + row['table_id'] + ' row ' + row['row_id']
-                                         + ' status=' + row['status'] + '] ' + ' | '.join(fields))
+            if normalize_ws is None:
+                from core.cleaner import _normalize_whitespace
+                normalize_ws = _normalize_whitespace
+            return normalize_ws('[Table ' + row['table_id'] + ' row ' + row['row_id']
+                                + ' status=' + row['status'] + '] ' + ' | '.join(fields))
         except (KeyError, TypeError, ValueError):
             return None
 
@@ -175,6 +239,8 @@ def _start_sync(st, post, account_id, folders, maximum=100, retry=False):
     else:
         st.session_state['job_submitted'] = True
         st.session_state['imap_job_'+account_id] = result['id']
+        st.session_state.pop('imap_succeeded_jobs_'+account_id, None)
+        _invalidate_http_cache(st)
         st.success('同步已开始，已有邮件仍可阅读。')
 
 
@@ -188,8 +254,27 @@ def _sync_description(schedule):
     return '自动同步未开启'
 
 
+def _render_attachment_locations(st, locations, key, preview_limit=ATTACHMENT_LOCATIONS_PREVIEW_LIMIT):
+    """Render bounded preview of attachment locations; load full payload only on explicit opt-in."""
+    if not locations:
+        return
+    if not isinstance(locations, list):
+        st.json(locations)
+        return
+    total = len(locations)
+    if total <= preview_limit:
+        st.caption(f'解析位置记录 · 共 {total} 条')
+        st.json(locations)
+        return
+    st.caption(f'解析位置记录 · 共 {total} 条（默认预览前 {preview_limit} 条）')
+    show_all = False
+    checkbox = getattr(st, 'checkbox', None)
+    if callable(checkbox):
+        show_all = bool(checkbox(f'显示全部 {total} 条位置记录', value=False, key=key))
+    st.json(locations if show_all else locations[:preview_limit])
+
+
 def _render_message(st, get, prefix, selected, namespace='imap'):
-    from html import escape
     record = get(prefix+'/messages/'+selected)
     if record is None:
         st.error('邮件暂时无法读取，请刷新页面后重试。')
@@ -224,7 +309,11 @@ def _render_message(st, get, prefix, selected, namespace='imap'):
             with st.expander('查看附件解析详情'):
                 st.json({k:v for k,v in part.items() if k not in {'text','locations'}})
                 if part.get('locations'):
-                    st.json(part['locations'])
+                    _render_attachment_locations(
+                        st,
+                        part['locations'],
+                        key=f'{namespace}_attachment_locations_all_{selected}_{index}',
+                    )
     with st.expander('邮件来源与解析详情'):
         st.caption('查看邮件不会改变服务器上的已读状态。')
         st.json({'source':email.get('source',{}),'decode_quality':email.get('decode_quality',{})})
@@ -354,6 +443,7 @@ def _render_account_form(st, get, post, configured):
             if result.get('error'):
                 st.error(result['error'])
             else:
+                _invalidate_http_cache(st)
                 st.success('账号已加密保存。测试连接后即可同步邮件。')
                 return result
     return None
@@ -421,6 +511,7 @@ def _render_settings(st, get, post, account, accounts):
                 if result.get('error'):
                     st.error(result['error'])
                 else:
+                    _invalidate_http_cache(st)
                     st.success('自动同步设置已保存。正在执行的批次会完成后应用新设置。')
                     schedule = result
         else:
@@ -430,11 +521,14 @@ def _render_settings(st, get, post, account, accounts):
             if result.get('error'):
                 st.error(result['error'])
             else:
+                _invalidate_http_cache(st)
                 st.session_state['imap_reset_auto_'+aid] = True
                 st.rerun()
     with report_tab:
         _render_sync_progress(st,get,aid,schedule)
         if st.button('刷新同步与解析报告'):
+            st.session_state.pop('imap_succeeded_jobs_'+aid, None)
+            _invalidate_http_cache(st)
             st.rerun()
         with st.expander('同步与解析报告'):
             report = get(prefix+'/report')
