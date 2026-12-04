@@ -1534,6 +1534,42 @@ def search_sidecar_fts(query: str, top_k: int = None, *, filters: FilterSpec | N
         return results
 
 
+_TABLE_HEADER_RE = re.compile(r"\[Table [^\]]*\]")
+_TABLE_CELL_META_RE = re.compile(
+    r"(?:^|\|\s*|\s+)[A-Za-z0-9_-]+:r\d+:c\d+(?:\s+\d+x\d+)?(?:\s+carried)?(?:\s+\"(?:column \d+|header)\"\s*=)?"
+)
+_NESTED_TABLE_PLACEHOLDER_RE = re.compile(r"\[nested table\]", re.IGNORECASE)
+_NON_SUBSTANTIVE_PUNCT_RE = re.compile(r"[\s\"'|:,;.\-–—·•/\\()\[\]{}=]+")
+_MAX_RECENT_EMAIL_CHUNKS_SCAN = 256
+
+
+def _is_substantive_recent_chunk(content: str, meta: dict) -> bool:
+    """Return True when a chunk carries readable body text beyond boilerplate.
+
+    Skips whitespace-only separators, subject-only headers, and pure HTML
+    ``[Table ...]`` / ``[nested table]`` wrapper rows with zero readable text.
+    """
+    if not isinstance(content, str):
+        return False
+    stripped = content.strip()
+    if not stripped:
+        return False
+    subject = meta.get("subject", "") if isinstance(meta, dict) else ""
+    if isinstance(subject, str) and stripped == f"Subject: {subject}".strip():
+        return False
+    if (
+        stripped.startswith("[Table ")
+        or "[nested table]" in stripped.lower()
+        or (isinstance(meta, dict) and meta.get("table_context"))
+    ):
+        text = _TABLE_HEADER_RE.sub(" ", stripped)
+        text = _TABLE_CELL_META_RE.sub(" ", text)
+        text = _NESTED_TABLE_PLACEHOLDER_RE.sub(" ", text)
+        text = _NON_SUBSTANTIVE_PUNCT_RE.sub("", text)
+        return bool(text)
+    return True
+
+
 def _chunk_date_sort_key(meta: dict, tz) -> tuple[int, int]:
     """Return (date_valid, utc_us) for deterministic chronological sorting."""
     raw = meta.get("date", "") if isinstance(meta, dict) else ""
@@ -1559,11 +1595,13 @@ def get_recent_chunks(
     filters: FilterSpec | None = None,
     tz=None,
 ) -> List[dict]:
-    """Return leading chunks of the chronologically newest matching emails.
+    """Return substantive leading chunks of the chronologically newest matching emails.
 
     Orders strictly by parsed UTC timestamp DESC with deterministic tie-breakers
     (``email_id DESC``, then ``chunk_index ASC, chunk_id ASC``), deduplicating per
-    ``email_id`` and respecting active ``FilterSpec`` scope & DST fail-closed rules.
+    ``email_id``, skipping blank/subject-only/pure ``[nested table]`` boilerplate
+    chunks when readable body chunks exist, and respecting active ``FilterSpec``
+    scope & DST fail-closed rules.
     """
     limit_emails = cfg.RERANK_TOP_N if limit_emails is None else limit_emails
     if isinstance(limit_emails, bool) or not isinstance(limit_emails, int) or limit_emails < 1:
@@ -1648,6 +1686,7 @@ def get_recent_chunks(
                         reverse=True,
                     )[:limit_emails]
                 ]
+            scan_cap = max(chunks_per_email, _MAX_RECENT_EMAIL_CHUNKS_SCAN)
             for eid in ordered_email_ids:
                 chunk_where = ["c.email_id = ?", *full_clauses] if active_filter else ["c.email_id = ?"]
                 chunk_params = [eid, *full_params] if active_filter else [eid]
@@ -1655,10 +1694,12 @@ def get_recent_chunks(
                     f"SELECT c.chunk_id, c.email_id, c.content, c.metadata_json, "
                     f"c.date_has_tz, c.date_naive_iso "
                     f"FROM chunks c WHERE {' AND '.join(chunk_where)} "
-                    f"ORDER BY (c.chunk_index IS NULL) ASC, COALESCE(c.chunk_index, 0) ASC, c.chunk_id ASC",
-                    chunk_params,
+                    f"ORDER BY (c.chunk_index IS NULL) ASC, COALESCE(c.chunk_index, 0) ASC, c.chunk_id ASC "
+                    f"LIMIT ?",
+                    [*chunk_params, scan_cap],
                 ).fetchall()
-                taken = 0
+                substantive: List[dict] = []
+                fallback: List[dict] = []
                 for cid, row_eid, content, meta_json, date_has_tz, date_naive_iso in rows:
                     if needs_boundary_verify and date_has_tz == 0:
                         if not _naive_row_in_scope(filters, date_naive_iso):
@@ -1668,16 +1709,22 @@ def get_recent_chunks(
                         raise FilterCoverageError("Index filter snapshot changed; retry the search")
                     if not isinstance(content, str) or not content.strip():
                         continue
-                    results.append({
+                    item = {
                         "chunk_id": cid,
                         "email_id": row_eid or meta.get("email_id", ""),
                         "content": content,
-                        "score": 1.0 / (len(results) + 1),
                         "metadata": meta,
-                    })
-                    taken += 1
-                    if taken >= chunks_per_email:
-                        break
+                    }
+                    if len(fallback) < chunks_per_email:
+                        fallback.append(item)
+                    if _is_substantive_recent_chunk(content, meta):
+                        substantive.append(item)
+                        if len(substantive) >= chunks_per_email:
+                            break
+                chosen = substantive if substantive else fallback
+                for item in chosen:
+                    item["score"] = 1.0 / (len(results) + 1)
+                    results.append(item)
         if revision is not None and get_corpus_revision() != revision:
             raise FilterCoverageError("Index changed during chronological search; retry the search")
         return results
@@ -1707,6 +1754,7 @@ def get_recent_chunks(
         )[:limit_emails]
     ]
     results = []
+    scan_cap = max(chunks_per_email, _MAX_RECENT_EMAIL_CHUNKS_SCAN)
     for eid in ordered_eids:
         chunks_for_email = sorted(
             grouped[eid],
@@ -1715,22 +1763,30 @@ def get_recent_chunks(
                 (row.get("metadata") or {}).get("chunk_index") or 0,
                 row.get("chunk_id", ""),
             ),
-        )
-        taken = 0
+        )[:scan_cap]
+        substantive = []
+        fallback = []
         for row in chunks_for_email:
             content = row.get("content", "")
+            meta = row.get("metadata") or {}
             if not isinstance(content, str) or not content.strip():
                 continue
-            results.append({
+            item = {
                 "chunk_id": row["chunk_id"],
                 "email_id": eid,
                 "content": content,
-                "score": 1.0 / (len(results) + 1),
-                "metadata": row.get("metadata") or {},
-            })
-            taken += 1
-            if taken >= chunks_per_email:
-                break
+                "metadata": meta,
+            }
+            if len(fallback) < chunks_per_email:
+                fallback.append(item)
+            if _is_substantive_recent_chunk(content, meta):
+                substantive.append(item)
+                if len(substantive) >= chunks_per_email:
+                    break
+        chosen = substantive if substantive else fallback
+        for item in chosen:
+            item["score"] = 1.0 / (len(results) + 1)
+            results.append(item)
     return results
 
 

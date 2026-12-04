@@ -19,16 +19,16 @@ LABEL_REQUEST_RE = re.compile(
 # Used ONLY for non-address, non-domain brand tokens; explicit email addresses,
 # domains, and person names remain strictly fail-closed.
 _BRAND_SENDER_ALIASES: dict[str, tuple[str, ...]] = {
-    "app store": ("app store", "appstore", "apple", "itunes", "icloud"),
-    "appstore": ("appstore", "app store", "apple", "itunes", "icloud"),
-    "apple store": ("apple store", "apple", "app store", "appstore", "itunes", "icloud"),
-    "apple pay": ("apple pay", "apple", "app store", "itunes", "icloud"),
-    "apple": ("apple", "app store", "appstore", "itunes", "icloud"),
+    "app store": ("app store", "appstore", "apple", "itunes"),
+    "appstore": ("appstore", "app store", "apple", "itunes"),
+    "apple store": ("apple store", "apple", "app store", "appstore", "itunes"),
+    "apple pay": ("apple pay", "apple", "app store", "itunes"),
+    "apple": ("apple", "app store", "appstore", "itunes"),
     "icloud": ("icloud", "apple", "itunes", "app store"),
-    "itunes": ("itunes", "apple", "app store", "icloud"),
-    "苹果": ("苹果", "apple", "app store", "appstore", "itunes", "icloud"),
-    "苹果商店": ("苹果商店", "apple", "app store", "appstore", "itunes", "icloud"),
-    "苹果应用商店": ("苹果应用商店", "apple", "app store", "appstore", "itunes", "icloud"),
+    "itunes": ("itunes", "apple", "app store"),
+    "苹果": ("苹果", "apple", "app store", "appstore", "itunes"),
+    "苹果商店": ("苹果商店", "apple", "app store", "appstore", "itunes"),
+    "苹果应用商店": ("苹果应用商店", "apple", "app store", "appstore", "itunes"),
     "chatgpt": ("chatgpt", "openai"),
     "openai": ("openai", "chatgpt"),
     "微信": ("微信", "wechat", "weixin", "tencent", "tenpay"),
@@ -64,7 +64,7 @@ _BRAND_SENDER_ALIASES: dict[str, tuple[str, ...]] = {
     "outlook": ("outlook", "microsoft"),
     "office 365": ("office 365", "microsoft"),
     "microsoft 365": ("microsoft 365", "microsoft"),
-    "微软": ("微软", "microsoft", "outlook", "azure", "xbox"),
+    "微软": ("微软", "microsoft", "azure", "xbox"),
     "claude": ("claude", "anthropic"),
     "anthropic": ("anthropic", "claude"),
     "cursor": ("cursor", "anysphere"),
@@ -81,9 +81,9 @@ _BRAND_SENDER_ALIASES: dict[str, tuple[str, ...]] = {
     "bilibili": ("bilibili", "哔哩哔哩", "b站"),
     "哔哩哔哩": ("哔哩哔哩", "bilibili", "b站"),
     "b站": ("b站", "bilibili", "哔哩哔哩"),
-    "网易": ("网易", "netease", "163.com", "126.com"),
-    "网易云音乐": ("网易云音乐", "网易", "netease", "163.com"),
-    "腾讯": ("腾讯", "tencent", "qq.com"),
+    "网易": ("网易", "netease", "service.netease.com"),
+    "网易云音乐": ("网易云音乐", "music.163.com", "netease"),
+    "腾讯": ("腾讯", "tencent", "service.qq.com"),
     "阿里云": ("阿里云", "aliyun", "alibabacloud", "alibaba"),
     "腾讯云": ("腾讯云", "tencent", "qcloud"),
     "华为": ("华为", "huawei"),
@@ -164,15 +164,25 @@ _BRAND_QUERY_ENRICHMENT: dict[str, tuple[str, ...]] = {
 _SERVICE_SENDER_EN_RE = re.compile(
     r"\b(?:store|cloud|pay|app|bank|shop|mall|music|video|games|gaming|play|plus|"
     r"labs|studio|tech|inc|corp|llc|ltd|team|support|billing|service|services|"
-    r"official|platform|network|express|airlines|hotel|notify|noreply|no-reply)\b",
+    r"official|platform|network|express|airlines|hotel|ai|pro|tv|bot)\b",
     re.IGNORECASE,
 )
-_SERVICE_SENDER_MULTI_EN_RE = re.compile(r"\b(?:ai|pro|tv|bot)\b", re.IGNORECASE)
-_SERVICE_SENDER_ZH_RE = re.compile(
-    r"商店|商城|应用|平台|服务|云服务|云计算|云盘|网盘|支付|钱包|银行|信用卡|"
-    r"客服|官方|团队|通知|系统|中心|快递|物流|航空|酒店|出行|外卖|视频|音乐|"
-    r"游戏|科技|公司|集团|网站|订阅|官网|客户端|公众号|小程序"
+_GENERIC_EN_ROLE_WORDS = frozenset({
+    "support", "team", "billing", "service", "services", "official", "customer",
+    "help", "info", "admin", "sales", "hr", "security", "account", "accounts",
+    "mail", "email", "alert", "alerts", "notification", "notifications",
+    "notify", "noreply", "no-reply", "system", "auto", "bot", "app", "pay",
+    "store", "cloud", "shop", "mall", "bank", "platform", "network", "company",
+    "corp", "inc", "llc", "ltd", "plus", "pro", "ai", "tv", "labs", "studio",
+    "tech", "express", "airlines", "hotel", "music", "video", "games", "gaming",
+    "play",
+})
+_SERVICE_SENDER_ZH_SUFFIX_RE = re.compile(
+    r"^(?P<prefix>.+?)(?:商店|商城|应用|平台|服务|云服务|云计算|云盘|网盘|支付|钱包|"
+    r"银行|信用卡|客服|官方|团队|通知|系统|中心|快递|物流|航空|酒店|出行|外卖|"
+    r"视频|音乐|游戏|科技|公司|集团|网站|订阅|官网|客户端|公众号|小程序)$"
 )
+_GENERIC_ZH_PREFIX_RE = re.compile(r"^(?:官方|客户|系统|自动|默认|消息|邮件|服务|通知|中心|团队)+$")
 
 
 def _normalize_brand_key(value: str) -> tuple[str, str]:
@@ -206,8 +216,10 @@ def expand_sender_terms(sender: str) -> tuple[str, ...]:
 def is_brand_or_service_sender(sender: str) -> bool:
     """Return True only for brand/product/service/org sender tokens.
 
-    Explicit email addresses, domains, and ordinary person names return False
-    so strict fail-closed sender isolation is never weakened.
+    Explicit email addresses, domains, ordinary person names, and generic
+    single-word role tokens (e.g. ``support``, ``team``, ``billing``,
+    ``noreply``, ``客服``, ``团队``, ``官方``, ``通知``) return False so
+    strict fail-closed sender isolation is never weakened.
     """
     if not isinstance(sender, str):
         return False
@@ -217,10 +229,18 @@ def is_brand_or_service_sender(sender: str) -> bool:
     spaced, collapsed = _normalize_brand_key(norm)
     if spaced in _BRAND_SENDER_ALIASES or collapsed in _BRAND_SENDER_ALIASES:
         return True
-    if _SERVICE_SENDER_EN_RE.search(spaced) or _SERVICE_SENDER_ZH_RE.search(spaced):
+    words = spaced.split()
+    if (
+        len(words) >= 2
+        and _SERVICE_SENDER_EN_RE.search(spaced)
+        and any(word not in _GENERIC_EN_ROLE_WORDS for word in words)
+    ):
         return True
-    if len(spaced.split()) >= 2 and _SERVICE_SENDER_MULTI_EN_RE.search(spaced):
-        return True
+    m_zh = _SERVICE_SENDER_ZH_SUFFIX_RE.match(spaced)
+    if m_zh:
+        prefix = m_zh.group("prefix").strip()
+        if prefix and not _GENERIC_ZH_PREFIX_RE.match(prefix):
+            return True
     return False
 
 
@@ -275,9 +295,9 @@ def is_brand_mail_inquiry(query: str, brand_key: str) -> bool:
     escaped = re.escape(brand_key)
     if re.search(
         rf"(?:收到|收过|来信|发来|发过|来自)[^，。？！,?!]{{0,12}}{escaped}"
-        rf"|{escaped}[^，。？！,?!]{{0,8}}(?:的|发来|发过|来的)[^，。？！,?!]{{0,6}}(?:电子邮件|邮件|信件|来信|信|通知|收据|账单)"
+        rf"|{escaped}[^，。？！,?!]{{0,12}}(?:电子邮件|邮件|信件|来信|信|通知|收据|账单)"
         rf"|(?:from|by)\s+{escaped}(?![a-z0-9])"
-        rf"|(?<![a-z0-9]){escaped}\s+(?:e-?mails?|mails?|messages?|receipts?|notifications?)\b",
+        rf"|(?<![a-z0-9]){escaped}\s+(?:(?:latest|most\s+recent|recent|newest|last)\s+)?(?:e-?mails?|mails?|messages?|receipts?|notifications?)\b",
         lowered,
         re.IGNORECASE,
     ):
@@ -293,6 +313,7 @@ class RecencyRequest:
 
     count: int | None = None
     explicit_count: bool = False
+    is_superlative: bool = False
 
 
 _CN_NUMERALS: dict[str, int] = {
@@ -321,34 +342,38 @@ _RECENCY_ZH_INVERTED_RE = re.compile(
 )
 _RECENCY_EN_RE = re.compile(
     r"\b(?:(?:the\s+)?(?:top\s+)?(?P<pre>\d+|one|two|three|four|five|six|seven|eight|nine|ten|few|several)\s+)?"
-    r"(?:latest|most\s+recent|newest|last|just\s+received|newly\s+received|recently\s+received|recent)\s+"
+    r"(?P<qual>latest|most\s+recent|newest|last|just\s+received|newly\s+received|recently\s+received|recent)\s+"
     r"(?:(?P<post>\d+|one|two|three|four|five|six|seven|eight|nine|ten|few|several)\s+)?"
     r"(?:received\s+|incoming\s+)?(?P<noun>e-?mails?|mails?|messages?)\b",
     re.IGNORECASE,
 )
 
 _RECENCY_ZH_BOILERPLATE_RE = re.compile(
-    r"(?:\d+|[一二两三四五六七八九十几数若干这那]+)\s*[封条篇](?:信)?|"
-    + "|".join(
+    "|".join(
         sorted(
             (
                 "说的是什么", "说的是啥", "说了什么", "讲的是什么", "讲了什么",
                 "写的是什么", "写了什么", "内容是什么", "内容是啥", "是什么内容",
                 "主要内容", "具体内容", "有什么内容", "说了啥", "讲了啥", "写了啥",
+                "什么时候收到的", "什么时候发的", "什么时候来的", "几点收到的", "几点发的",
+                "发件人是谁", "是谁发来的", "是谁发的", "谁发来的", "谁发的", "谁寄的",
+                "发送时间", "发件时间", "收件时间", "时间是什么", "日期是什么",
+                "标题是什么", "主题是什么", "什么时候", "何时发的", "何时收到",
                 "总结一下", "概括一下", "梳理一下", "查一下", "看一下", "列一下",
                 "列出一下", "找一下", "读一下", "告诉我", "帮我看看", "帮我查",
                 "帮我找", "帮我读", "帮我回复", "帮我总结", "电子邮件", "收件箱",
                 "发过来的", "发来的", "收到的", "给我的", "刚刚收到", "刚收到",
                 "新收到", "刚刚来", "刚来", "新来", "有没有", "有哪些", "有什么",
-                "是什么", "是啥", "是不是", "请问", "帮我", "帮忙", "麻烦", "给我",
-                "能不能", "可以", "能否", "我想", "我要", "看看", "看下", "查找",
-                "查看", "找出", "列出", "展示", "显示", "说说", "总结", "概括",
-                "摘要", "梳理", "读取", "打开", "获取", "回复", "内容", "信息",
-                "主题", "标题", "详情", "情况", "里面", "邮箱", "我的", "这个",
-                "那个", "这些", "那些", "哪些", "一下", "最近", "最新", "最后",
-                "刚刚", "收到", "发来", "来的", "发的", "邮件", "信件", "来信",
-                "若干", "请", "的", "了", "着", "过", "都", "下", "里", "中",
-                "内", "我", "这", "那", "哪", "吗", "呢", "啊", "呀", "吧",
+                "是什么", "是啥", "是不是", "是谁", "请问", "帮我", "帮忙", "麻烦",
+                "给我", "能不能", "可以", "能否", "我想", "我要", "看看", "看下",
+                "查找", "查看", "找出", "列出", "展示", "显示", "说说", "总结",
+                "概括", "摘要", "梳理", "读取", "打开", "获取", "回复", "内容",
+                "信息", "主题", "标题", "详情", "情况", "里面", "邮箱", "我的",
+                "这个", "那个", "这些", "那些", "哪些", "一下", "何时", "几点",
+                "最近", "最新", "最后", "刚刚", "收到", "发来", "来的", "发的",
+                "邮件", "信件", "来信", "若干", "请", "的", "了", "着", "过",
+                "都", "下", "里", "中", "内", "我", "这", "那", "哪", "吗",
+                "呢", "啊", "呀", "吧",
             ),
             key=len,
             reverse=True,
@@ -359,17 +384,25 @@ _RECENCY_EN_BOILERPLATE_RE = re.compile(
     r"\b(?:"
     r"please|can|could|would|you|show|tell|give|list|find|get|read|open|check|"
     r"summarize|summary|describe|explain|reply|to|me|my|i|the|a|an|of|in|on|"
-    r"for|about|what's|whats|what|is|are|was|were|did|does|do|say|says|said|"
-    r"content|contents|subject|details|inbox|mailbox|latest|most|recent|"
-    r"recently|newest|last|just|newly|received|incoming|e-?mails?|mails?|"
-    r"messages?|top|few|several|one|two|three|four|five|six|seven|eight|nine|ten"
+    r"for|about|what's|whats|what|who's|who|when|is|are|was|were|did|does|do|"
+    r"say|says|said|sent|from|sender|time|date|title|content|contents|subject|"
+    r"details|inbox|mailbox|latest|most|recent|recently|newest|last|just|"
+    r"newly|received|incoming|e-?mails?|mails?|messages?|top|few|several"
     r")\b",
     re.IGNORECASE,
 )
-_RECENCY_PUNCT_AND_NUM_RE = re.compile(
-    r"[，。？！、；：\"\"''（）()【】\[\]{}<>《》,.?!;:'\"~·\-—…/\\|\s]+|\d+"
+_RECENCY_PUNCT_RE = re.compile(
+    r"[，。？！、；：\"\"''（）()【】\[\]{}<>《》,.?!;:'\"~·\-—…/\\|\s]+"
 )
-_ZH_NUM_RUN_RE = re.compile(r"[一二两三四五六七八九十]+")
+_RELATIVE_DATE_PHRASES: tuple[str, ...] = (
+    "今天", "今日", "当天", "today",
+    "昨天", "昨日", "yesterday",
+    "本周", "这周", "这一周", "this week",
+    "上周", "上一周", "last week",
+    "本月", "这个月", "this month",
+    "上月", "上个月", "last month",
+    "今年", "本年", "this year",
+)
 
 
 def _parse_recency_count(raw: str | None) -> int | None:
@@ -447,52 +480,119 @@ def _strip_active_filter_terms(text: str, filters: Mapping[str, Any] | None) -> 
                 cleaned,
                 flags=re.IGNORECASE,
             )
+        is_iso_hint = False
         if re.fullmatch(r"\d{4}-\d{2}-\d{2}", hint):
+            is_iso_hint = True
             y, m, d = (int(part) for part in hint.split("-"))
             cleaned = re.sub(rf"{y}\s*年\s*0?{m}\s*月\s*0?{d}\s*[日号]?", " ", cleaned)
         elif re.fullmatch(r"\d{4}-\d{2}", hint):
+            is_iso_hint = True
             y, m = (int(part) for part in hint.split("-"))
             cleaned = re.sub(rf"{y}\s*年\s*0?{m}\s*月", " ", cleaned)
+        elif re.fullmatch(r"\d{4}-\d{2}-\d{2}\s*(?:至|到|to|~|—)\s*\d{4}-\d{2}-\d{2}", hint):
+            is_iso_hint = True
+        if is_iso_hint:
+            for phrase in _RELATIVE_DATE_PHRASES:
+                cleaned = re.sub(
+                    rf"\b{re.escape(phrase)}\b" if phrase.isascii() else re.escape(phrase),
+                    " ",
+                    cleaned,
+                    flags=re.IGNORECASE,
+                )
     return cleaned
 
 
-def _recency_residual(text: str, filters: Mapping[str, Any] | None) -> str:
-    cleaned = _strip_active_filter_terms(text.strip().lower(), filters)
-    cleaned = _RECENCY_EN_BOILERPLATE_RE.sub(" ", cleaned)
-    cleaned = _RECENCY_ZH_BOILERPLATE_RE.sub(" ", cleaned)
-    cleaned = _ZH_NUM_RUN_RE.sub(" ", cleaned)
-    cleaned = _RECENCY_PUNCT_AND_NUM_RE.sub("", cleaned)
-    return cleaned.strip()
-
-
-def _extract_recency_cue(text: str) -> RecencyRequest | None:
+def _extract_recency_cue_with_span(text: str) -> tuple[RecencyRequest, tuple[int, int]] | None:
     lowered = text.strip().lower()
     if not lowered:
         return None
     m_zh_count = _RECENCY_ZH_COUNT_RE.search(lowered) or _RECENCY_ZH_INVERTED_RE.search(lowered)
     if m_zh_count:
         raw_num = m_zh_count.group(1)
+        if raw_num in {"几", "数", "若干"}:
+            return (
+                RecencyRequest(count=None, explicit_count=False, is_superlative=True),
+                m_zh_count.span(),
+            )
         count = _parse_recency_count(raw_num)
-        return RecencyRequest(count=count, explicit_count=count is not None)
+        if count is None:
+            return None
+        return (
+            RecencyRequest(count=count, explicit_count=True, is_superlative=True),
+            m_zh_count.span(),
+        )
     m_zh_mail = _RECENCY_ZH_MAIL_RE.search(lowered)
     if m_zh_mail:
         matched = m_zh_mail.group(0)
+        is_superlative = any(
+            marker in matched
+            for marker in ("最新", "最后", "刚收到", "刚刚收到", "新收到", "刚来", "刚刚来", "新来", "这封", "那封")
+        )
         if _RECENCY_PLURAL_ZH_RE.search(lowered):
-            return RecencyRequest(count=None, explicit_count=False)
-        if any(marker in matched for marker in ("刚收到", "刚刚收到", "新收到", "这封", "那封")):
-            return RecencyRequest(count=1, explicit_count=False)
-        return RecencyRequest(count=None, explicit_count=False)
+            return (
+                RecencyRequest(count=None, explicit_count=False, is_superlative=is_superlative),
+                m_zh_mail.span(),
+            )
+        if any(marker in matched for marker in ("刚收到", "刚刚收到", "新收到", "刚来", "刚刚来", "新来", "这封", "那封")):
+            return (
+                RecencyRequest(count=1, explicit_count=False, is_superlative=True),
+                m_zh_mail.span(),
+            )
+        return (
+            RecencyRequest(count=None, explicit_count=False, is_superlative=is_superlative),
+            m_zh_mail.span(),
+        )
     m_en = _RECENCY_EN_RE.search(lowered)
     if m_en:
         raw_num = m_en.group("pre") or m_en.group("post")
+        qual = " ".join((m_en.group("qual") or "").lower().split())
         noun = (m_en.group("noun") or "").lower()
         if raw_num:
+            if raw_num.lower() in {"few", "several"}:
+                return (
+                    RecencyRequest(count=None, explicit_count=False, is_superlative=True),
+                    m_en.span(),
+                )
             count = _parse_recency_count(raw_num)
-            return RecencyRequest(count=count, explicit_count=count is not None)
+            if count is None:
+                return None
+            return (
+                RecencyRequest(count=count, explicit_count=True, is_superlative=True),
+                m_en.span(),
+            )
+        is_superlative = qual not in {"recent", "recently received"}
         if not noun.endswith("s"):
-            return RecencyRequest(count=1, explicit_count=True)
-        return RecencyRequest(count=None, explicit_count=False)
+            return (
+                RecencyRequest(count=1, explicit_count=True, is_superlative=is_superlative),
+                m_en.span(),
+            )
+        return (
+            RecencyRequest(count=None, explicit_count=False, is_superlative=is_superlative),
+            m_en.span(),
+        )
     return None
+
+
+def _recency_residual(
+    text: str,
+    filters: Mapping[str, Any] | None,
+    *,
+    cue_span: tuple[int, int] | None = None,
+) -> str:
+    lowered = text.strip().lower()
+    if cue_span is not None:
+        start, end = cue_span
+        lowered = lowered[:start] + " " + lowered[end:]
+    else:
+        sub = _extract_recency_cue_with_span(lowered)
+        if sub is not None:
+            start, end = sub[1]
+            lowered = lowered[:start] + " " + lowered[end:]
+    cleaned = _strip_active_filter_terms(lowered, filters)
+    cleaned = _RECENCY_EN_BOILERPLATE_RE.sub(" ", cleaned)
+    cleaned = _RECENCY_ZH_BOILERPLATE_RE.sub(" ", cleaned)
+    cleaned = _RECENCY_PUNCT_RE.sub("", cleaned)
+    return cleaned.strip()
 
 
 def detect_recency_request(
@@ -503,17 +603,17 @@ def detect_recency_request(
 ) -> RecencyRequest | None:
     """Detect a pure chronological latest-N email request without topical terms.
 
-    Returns ``None`` whenever any topical/content/entity residual remains in
-    either ``query`` or ``search_query``, preventing topical queries such as
-    ``"最近关于面试的邮件"`` or ``"最近半个月有收到app store的信件吗？"`` from
-    being hijacked into chronological mode.
+    Returns ``None`` whenever any topical/content/entity residual (including
+    numbers such as form/year identifiers like ``1099`` or ``2025``) remains in
+    either ``query`` or ``search_query``.
     """
     if not isinstance(query, str) or not query.strip():
         return None
-    cue = _extract_recency_cue(query)
-    if cue is None:
+    extracted = _extract_recency_cue_with_span(query)
+    if extracted is None:
         return None
-    if _recency_residual(query, filters):
+    cue, span = extracted
+    if _recency_residual(query, filters, cue_span=span):
         return None
     if isinstance(search_query, str) and search_query.strip():
         if _recency_residual(search_query, filters):
@@ -561,17 +661,17 @@ def sanitize_extracted_filters(
         filters["labels"] = []
         if not history:
             filters["query"] = query
-    # Pure latest-N recency queries ("最近一封邮件说的是什么？", "最新3封邮件",
-    # "latest email") ask for chronological order rather than a 14-day cutoff.
-    # Clear an LLM-inferred generic "最近"/"recent" hint while strictly keeping
-    # explicit calendar windows ("今天", "本周", "2026-12-04", etc.).
+    # Pure superlative / counted latest-N recency queries ("最近一封邮件说的是什么？",
+    # "最新3封邮件", "刚收到的邮件", "latest email", "most recent 3 emails") ask for
+    # chronological order rather than a 14-day cutoff. Clear an LLM-inferred generic
+    # "最近"/"recent" hint ONLY on superlative/counted cues while strictly keeping
+    # explicit calendar windows ("今天", "本周", "2026-12-04") AND windowed generic
+    # requests ("总结最近的邮件", "最近收到的邮件有哪些", "Summarize my recent emails").
     raw_hint = filters.get("date_hint", "")
-    if (
-        isinstance(raw_hint, str)
-        and raw_hint.strip().lower() in {"最近", "recent", "recently"}
-        and detect_recency_request(query, search_query=filters.get("query"), filters=filters) is not None
-    ):
-        filters["date_hint"] = ""
+    if isinstance(raw_hint, str) and raw_hint.strip().lower() in {"最近", "recent", "recently"}:
+        recency = detect_recency_request(query, search_query=filters.get("query"), filters=filters)
+        if recency is not None and recency.is_superlative:
+            filters["date_hint"] = ""
     return filters
 
 
