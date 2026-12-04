@@ -187,6 +187,32 @@ def _normalize_dtype_label(value) -> str | None:
     return None
 
 
+def _extract_model_device(model) -> str | None:
+    if model is None:
+        return None
+    label = _normalize_device_label(getattr(model, "device", None))
+    if label is not None:
+        return label
+    inner = getattr(model, "model", None)
+    if inner is not None:
+        label = _normalize_device_label(getattr(inner, "device", None))
+        if label is not None:
+            return label
+    return _normalize_device_label(getattr(model, "_target_device", None))
+
+
+def _extract_model_dtype(model) -> str | None:
+    if model is None:
+        return None
+    label = _normalize_dtype_label(getattr(model, "dtype", None))
+    if label is not None:
+        return label
+    inner = getattr(model, "model", None)
+    if inner is not None:
+        return _normalize_dtype_label(getattr(inner, "dtype", None))
+    return None
+
+
 def _collect_runtime_metadata(reranker_mod=None, *, mock_cross_encoder: bool = False) -> dict:
     """Capture active device, dtype, and batch_size without triggering model loads."""
     configured_device = str(getattr(cfg, "CROSS_ENCODER_DEVICE", "cpu") or "cpu").strip()
@@ -205,16 +231,7 @@ def _collect_runtime_metadata(reranker_mod=None, *, mock_cross_encoder: bool = F
         resolved_device = "mock"
         resolved_dtype = "mock"
     else:
-        resolved_device = None
-        if model is not None:
-            for candidate in (
-                getattr(model, "device", None),
-                getattr(model, "_target_device", None),
-                getattr(getattr(model, "model", None), "device", None),
-            ):
-                resolved_device = _normalize_device_label(candidate)
-                if resolved_device is not None:
-                    break
+        resolved_device = _extract_model_device(model)
         if resolved_device is None and reranker_slot is not None:
             for key in ("resident_device", "device", "resolved_device"):
                 resolved_device = _normalize_device_label(reranker_slot.get(key))
@@ -224,15 +241,7 @@ def _collect_runtime_metadata(reranker_mod=None, *, mock_cross_encoder: bool = F
             low_dev = configured_device.lower()
             resolved_device = "cpu" if low_dev in ("", "auto") else low_dev
 
-        resolved_dtype = None
-        if model is not None:
-            for candidate in (
-                getattr(model, "dtype", None),
-                getattr(getattr(model, "model", None), "dtype", None),
-            ):
-                resolved_dtype = _normalize_dtype_label(candidate)
-                if resolved_dtype is not None:
-                    break
+        resolved_dtype = _extract_model_dtype(model)
         if resolved_dtype is None and reranker_slot is not None:
             for key in ("resident_dtype", "dtype"):
                 resolved_dtype = _normalize_dtype_label(reranker_slot.get(key))

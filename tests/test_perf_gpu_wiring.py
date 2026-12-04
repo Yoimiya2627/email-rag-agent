@@ -258,6 +258,141 @@ def test_warm_cross_encoder_kernel_leases_gpu_coordinator_for_torch_model(monkey
     assert mock_predict.call_count == 1
 
 
+def test_warm_components_leases_gpu_coordinator_around_real_loader_and_preserves_mock_fast_path(monkeypatch):
+    import core.reranker as reranker_mod
+
+    monkeypatch.setattr(cfg, "ENABLE_RERANKER", True)
+    monkeypatch.setattr(cfg, "RERANKER_BACKEND", "cross_encoder", raising=False)
+    monkeypatch.setattr(cfg, "CROSS_ENCODER_DEVICE", "auto", raising=False)
+    monkeypatch.setattr(cfg, "CROSS_ENCODER_DTYPE", "auto", raising=False)
+    monkeypatch.setattr(cfg, "ENABLE_BM25", True)
+
+    events = []
+    lease_calls = []
+    lease_state = {"device": "cuda:0"}
+
+    class LoadedEncoder:
+        device = _FakeTorchDevice("cuda:0")
+
+        def predict(self, pairs, batch_size=32, show_progress_bar=None):
+            events.append(("predict_warmup", list(pairs), batch_size, show_progress_bar))
+            return [0.5]
+
+    loaded = LoadedEncoder()
+
+    def real_loader(*, target_device=None, target_dtype=None):
+        events.append(("load_reranker", target_device, target_dtype))
+        return loaded
+
+    current_fn = lambda dev, dt: None
+    sync_fn = lambda model, dev, dt: None
+
+    @contextmanager
+    def fake_lease(slot_name, **kwargs):
+        lease_calls.append((slot_name, kwargs))
+        events.append("lease_enter")
+        model = kwargs["load_model"](lease_state["device"], "float16")
+        try:
+            yield SimpleNamespace(model=model, device=lease_state["device"], dtype="float16")
+        finally:
+            events.append("lease_exit")
+
+    fake_runtime = ModuleType("core.gpu_runtime")
+    fake_runtime.gpu_coordinator = SimpleNamespace(lease=fake_lease)
+    fake_runtime.is_torch_model = lambda _m: False
+    monkeypatch.setitem(sys.modules, "core.gpu_runtime", fake_runtime)
+
+    monkeypatch.setattr(api, "verify_collection_readiness", lambda: events.append("verify") or {"chunk_count": 3})
+    monkeypatch.setattr("core.embedder.embed_texts", lambda texts: events.append("embed") or [[0.0]])
+    monkeypatch.setattr("core.generator._get_client", lambda: events.append("client") or object())
+    monkeypatch.setattr("core.retriever._get_bm25_index", lambda: events.append("bm25") or ("idx", [], []))
+    monkeypatch.setattr(reranker_mod, "_REAL_GET_CROSS_ENCODER", real_loader, raising=False)
+    monkeypatch.setattr(reranker_mod, "_get_cross_encoder", real_loader)
+    monkeypatch.setattr(reranker_mod, "_current_cross_encoder_for", current_fn, raising=False)
+    monkeypatch.setattr(reranker_mod, "_sync_cross_encoder_ready", sync_fn, raising=False)
+
+    result = api._warm_components()
+    assert result["reranker"] == "initialized"
+    assert events == [
+        "verify",
+        "embed",
+        "client",
+        "lease_enter",
+        ("load_reranker", "cuda:0", "float16"),
+        ("predict_warmup", [("warmup", "warmup")], 1, False),
+        "lease_exit",
+        "bm25",
+    ]
+    assert len(lease_calls) == 1
+    slot_name, kw = lease_calls[0]
+    assert slot_name == "reranker"
+    assert kw["configured_device"] == "auto"
+    assert kw["configured_dtype"] == "auto"
+    assert kw["current_model_fn"] is current_fn
+    assert kw["on_model_ready"] is sync_fn
+    assert kw["priority"] == 2
+    assert kw["release_to_cpu_on_exit"] is False
+
+    # When lease resolves to CPU, load still runs inside lease while 1-pair warmup predict is skipped.
+    events.clear()
+    lease_calls.clear()
+    lease_state["device"] = "cpu"
+    assert api._warm_components()["reranker"] == "initialized"
+    assert events == [
+        "verify",
+        "embed",
+        "client",
+        "lease_enter",
+        ("load_reranker", "cpu", "float16"),
+        "lease_exit",
+        "bm25",
+    ]
+
+    # When _get_cross_encoder is monkeypatched (mock fast path), coordinator lease is bypassed for loading.
+    events.clear()
+    lease_calls.clear()
+    mock_predict = Mock(return_value=[0.1])
+    monkeypatch.setattr(
+        reranker_mod,
+        "_get_cross_encoder",
+        lambda: events.append("mock_loader") or SimpleNamespace(device="cuda:0", predict=mock_predict),
+    )
+    assert api._warm_components()["reranker"] == "initialized"
+    assert lease_calls == []
+    assert events == ["verify", "embed", "client", "mock_loader", "bm25"]
+    assert mock_predict.call_count == 1
+
+
+def test_lazy_device_resolution_skips_deprecated_target_device(monkeypatch):
+    monkeypatch.setitem(sys.modules, "core.gpu_runtime", None)
+
+    class DeviceFirstModel:
+        device = _FakeTorchDevice("cuda:0")
+        dtype = _FakeDtype("torch.float16")
+
+        @property
+        def _target_device(self):
+            raise AssertionError("deprecated _target_device must not be accessed when .device resolves")
+
+    class InnerDeviceModel:
+        device = None
+        model = SimpleNamespace(device=_FakeTorchDevice("cuda:0"), dtype=_FakeDtype("torch.float16"))
+
+        @property
+        def _target_device(self):
+            raise AssertionError("deprecated _target_device must not be accessed when .model.device resolves")
+
+    class LegacyTargetDeviceModel:
+        device = None
+        model = None
+        _target_device = _FakeTorchDevice("cuda:0")
+
+    for model in (DeviceFirstModel(), InnerDeviceModel(), LegacyTargetDeviceModel()):
+        assert api._reranker_target_device(model) == "cuda:0"
+        rt = bench_mod._collect_runtime_metadata(SimpleNamespace(_cross_encoder=model), mock_cross_encoder=False)
+        assert rt["device"] == "cuda:0"
+
+
 def test_sys_modules_override_and_none_work_when_core_attribute_already_bound(monkeypatch):
     import core as core_pkg
 
