@@ -1408,6 +1408,68 @@ def test_finding_6_chronological_skips_nested_table_boilerplate_and_selects_subs
         client.close()
 
 
+@pytest.mark.parametrize(
+    "query,search_query,expected_count",
+    [
+        ("最近一封邮件是什么时候", "最近一封邮件 时间", 1),
+        ("最近一封邮件是什么时候？", "最近一封邮件 发件时间", 1),
+        ("最近一封邮件是什么时候发的", "最近一封邮件 收到时间", 1),
+        ("最近一封邮件是什么时候收到的", "最近一封邮件", 1),
+        ("最近一封邮件是什么时间", "最近一封邮件 时间", 1),
+        ("最近一封邮件是哪天", "最近一封邮件 日期", 1),
+        ("最近一封邮件是哪一天收到的", "最近一封邮件", 1),
+        ("最近一封邮件是几月几号发的", "最近一封邮件 日期", 1),
+        ("最近一封邮件的时间", "最近一封邮件 时间", 1),
+        ("最近的一封邮件是什么时候", "最近一封邮件", 1),
+        ("最近一封邮件发了什么", "最近一封邮件 正文", 1),
+        ("最近一封邮件发件人是谁", "最近一封邮件 发件人", 1),
+        ("最新邮件是什么时候", "最新邮件 时间", None),
+        ("when did the latest email arrive?", "latest email time", 1),
+        ("what time was the latest email sent?", "latest email timestamp", 1),
+    ],
+)
+def test_recency_time_and_metadata_phrasings_avoid_prefix_collision(query, search_query, expected_count):
+    """Regression: '是什么时候' / '是什么时间' / '是哪天' / '发了什么' must not collide with '是什么'."""
+    req = detect_recency_request(query, search_query=search_query, filters={"query": search_query})
+    assert req is not None, f"Expected recency detection for {query!r} (search_query={search_query!r})"
+    assert req.count == expected_count
+    assert req.is_superlative is True
+
+
+@pytest.mark.parametrize(
+    "topical_query,search_query",
+    [
+        ("最近关于面试时间的邮件", "面试时间"),
+        ("最近一封关于发票的邮件是什么时候", "发票 时间"),
+        ("最新一封 1099 邮件是什么时候", "1099 时间"),
+        ("最近一封里提到的会议是什么时候", "会议 时间"),
+        ("latest email about meeting time", "meeting time"),
+    ],
+)
+def test_recency_time_metadata_additions_keep_topical_queries_safe(topical_query, search_query):
+    assert detect_recency_request(topical_query, search_query=search_query, filters={}) is None
+
+
+def test_recency_when_query_end_to_end_returns_newest_email(real_mailbox_env):
+    """Regression: '最近一封邮件是什么时候' hits the newest email via chronological shortcut."""
+    diag = {}
+    cleaned = sanitize_extracted_filters(
+        {"query": "最近一封邮件 时间", "sender": "", "date_hint": "最近", "labels": []},
+        "最近一封邮件是什么时候",
+        now=REF_TIME,
+    )
+    assert cleaned["date_hint"] == ""
+    out = pipeline_mod.retrieve(
+        "最近一封邮件是什么时候",
+        filters=cleaned,
+        top_n=3,
+        reference_time=REF_TIME,
+        diagnostics=diag,
+    )
+    assert diag.get("retrieval_mode") == "chronological"
+    assert out and out[0].email_id == "cocoduck_latest"
+
+
 # ── 6. Prompt Contracts & Python 3.10 AST Compliance ─────────────────────────
 
 
