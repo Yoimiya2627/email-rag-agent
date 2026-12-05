@@ -1,6 +1,7 @@
 import os
 import json
 import math
+from datetime import timedelta, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -294,3 +295,21 @@ CONTEXT_SUMMARY_MAX_ATTEMPTS = int(os.getenv('CONTEXT_SUMMARY_MAX_ATTEMPTS', '2'
 TOOL_RESULT_STORE_PATH = os.getenv('TOOL_RESULT_STORE_PATH', str(BASE_DIR / 'data' / 'sessions' / 'tool_results.sqlite3'))
 CONTEXT_TOOL_RESULTS_ENABLED = os.getenv('CONTEXT_TOOL_RESULTS_ENABLED', 'true').lower() == 'true'
 CONTEXT_TOOL_COMPACTION_ENABLED = os.getenv('CONTEXT_TOOL_COMPACTION_ENABLED', 'true').lower() == 'true'
+
+
+def display_timezone():
+    """Return the configured display/retrieval timezone (defaults to UTC+08:00)."""
+    name = str(globals().get('RETRIEVAL_TIMEZONE', '') or '').strip()
+    if name:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    try:
+        offset = float(globals().get('RETRIEVAL_TIMEZONE_OFFSET_HOURS', 8))
+    except (TypeError, ValueError):
+        offset = 8.0
+    if not math.isfinite(offset) or not (-24.0 < offset < 24.0):
+        offset = 8.0
+    return timezone(timedelta(hours=offset))

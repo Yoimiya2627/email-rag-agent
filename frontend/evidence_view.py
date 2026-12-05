@@ -1,10 +1,26 @@
 """Evidence display is independent of chat submission and approval controls."""
+from datetime import datetime
 from functools import lru_cache
 import hashlib
 import json
 from urllib.parse import urlencode
 
+import config.settings as cfg
 from core.evidence import source_coverage
+
+
+def _format_evidence_date(value) -> str:
+    text = str(value or '')
+    if not text:
+        return ''
+    try:
+        tz = cfg.display_timezone()
+        parsed = datetime.fromisoformat(text.replace('Z', '+00:00'))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=tz)
+        return parsed.astimezone(tz).isoformat()
+    except (ValueError, TypeError):
+        return text
 
 
 @lru_cache(maxsize=512)
@@ -52,7 +68,11 @@ def render_evidence(st,sources,metadata,get,post,key):
         details = source.get('metadata') or {}
         coverage = source_coverage(details)
         _coverage_caption(st,coverage)
-        st.text(' · '.join(str(details.get(field,'')) for field in ('sender','date','subject')))
+        st.text(' · '.join((
+            str(details.get('sender', '')),
+            _format_evidence_date(details.get('date', '')),
+            str(details.get('subject', '')),
+        )))
         st.caption('回答引用了此范围。' if ref in cited else '此条没有经过回答引用匹配；请核对正文。')
         token = key+'-'+_ref_digest(ref)
         valid = all(ref.get(field) is not None for field in ('source_version','visible_start','visible_end','visible_hash'))

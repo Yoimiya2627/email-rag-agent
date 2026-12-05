@@ -6,6 +6,8 @@ import json
 import re
 import uuid
 
+import config.settings as cfg
+
 ATTACHMENT_LOCATIONS_PREVIEW_LIMIT = 50
 _SYNC_ACTIVE_STATUSES = frozenset({'queued', 'running'})
 _SCHEDULE_ACTIVE_STATES = frozenset({'active', 'queued', 'running'})
@@ -75,7 +77,7 @@ def _render_sync_progress(st, get, account_id, schedule=None):
                 st.warning('连续同步失败，自动同步已暂停。检查网络或授权后重新保存设置可恢复。')
             else:
                 due = current.get('next_due')
-                when = datetime.fromtimestamp(due).strftime('%m-%d %H:%M:%S') if due else '即将执行'
+                when = datetime.fromtimestamp(due, tz=cfg.display_timezone()).strftime('%m-%d %H:%M:%S') if due else '即将执行'
                 st.caption('后台自动同步已启用 · 下次执行：'+when)
             if current.get('failure_count'):
                 st.caption('当前连续失败次数：'+str(current['failure_count'])+'；重试间隔会逐步延长。')
@@ -155,7 +157,11 @@ def _plain_label(value, maximum=110):
 
 def _date(value):
     try:
-        return datetime.fromisoformat(str(value).replace('Z','+00:00')).astimezone().strftime('%m-%d %H:%M')
+        tz = cfg.display_timezone()
+        parsed = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=tz)
+        return parsed.astimezone(tz).strftime('%m-%d %H:%M')
     except (ValueError, TypeError):
         return '日期未知'
 
@@ -354,7 +360,7 @@ def _render_inbox(st, get, post, account, schedule, report):
             st.title('我的邮箱')
             last = report.get('last_run') or {}
             finished = last.get('finished')
-            stamp = datetime.fromtimestamp(finished).strftime('%m-%d %H:%M') if finished else '尚未同步'
+            stamp = datetime.fromtimestamp(finished, tz=cfg.display_timezone()).strftime('%m-%d %H:%M') if finished else '尚未同步'
             st.caption(f"已同步 {report.get('parsed',0)} 封 · {_sync_description(schedule)} · 最近同步 {stamp}")
         with action:
             if st.button('立即同步',use_container_width=True,type='primary'):

@@ -140,7 +140,7 @@ def read_mailbox_status(owner, account_id=None, provider=None):
 
 def _when(timestamp):
     try:
-        return datetime.fromtimestamp(timestamp).astimezone().strftime('%m-%d %H:%M:%S')
+        return datetime.fromtimestamp(timestamp, tz=cfg.display_timezone()).strftime('%m-%d %H:%M:%S')
     except (TypeError, ValueError, OSError, OverflowError):
         return '时间未知'
 

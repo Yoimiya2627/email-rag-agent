@@ -120,3 +120,25 @@ def test_mail_authored_markdown_uses_html_only_renderer():
     for call in st.html.call_args_list: parsed.feed(call.args[0])
     assert not {'img','a','script'}.intersection(parsed.tags)
     assert payload in ''.join(parsed.text)
+
+
+def test_display_timestamps_consistently_use_configured_utc_plus_8(monkeypatch):
+    from datetime import datetime, timezone
+    import config.settings as cfg
+    from core.mailbox_status import _when
+    from frontend.evidence_view import _format_evidence_date
+    from frontend.mailbox_view import _date
+
+    monkeypatch.setattr(cfg, 'RETRIEVAL_TIMEZONE', '')
+    monkeypatch.setattr(cfg, 'RETRIEVAL_TIMEZONE_OFFSET_HOURS', 8)
+
+    # 2026-12-04T17:29:17Z == 2026-12-05T01:29:17+08:00 regardless of host OS timezone
+    utc_iso = '2026-12-04T17:29:17+00:00'
+    epoch = datetime(2026, 12, 4, 17, 29, 17, tzinfo=timezone.utc).timestamp()
+
+    assert _date(utc_iso) == '12-05 01:29'
+    assert _date('2026-12-04T17:07:17Z') == '12-05 01:07'
+    assert _date('2026-12-05T01:29:17') == '12-05 01:29'
+    assert _format_evidence_date(utc_iso) == '2026-12-05T01:29:17+08:00'
+    assert _format_evidence_date('not-a-date') == 'not-a-date'
+    assert _when(epoch) == '12-05 01:29:17'
