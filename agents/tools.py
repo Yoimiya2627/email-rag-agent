@@ -9,14 +9,21 @@ from core.pipeline import retrieve
 from core.embedder import get_indexed_email, get_corpus_revision, get_all_metadata, index_snapshot
 from core.evidence import table_context_note, evidence_reference, with_visible_reference, source_coverage
 from core.evidence_pages import (SEARCH_PAGES, read_email_page, read_thread_evidence,
-                                 compute_scoped_stats, EvidenceVersionMismatch, EvidenceCursorError)
+                                 compute_scoped_stats, EvidenceVersionMismatch, EvidenceCursorError,
+                                 InvalidPageOffsetError)
+from core.filters import InvalidDateHintError
 from core.model_errors import PermanentModelProviderError
 from core.model_clients import ModelBudgetExceeded
 from agents.runtime import RunCancelled
 from core.model_outcomes import text_from_response
+from core.state_machines import (
+    APPROVAL_TERMINAL_STATES,
+    APPROVAL_UNCERTAIN_STATES,
+    compact_state_info,
+    describe_approval_state,
+)
 from agents.summarizer_agent import SummarizerAgent
 from agents.writer_agent import WriterAgent, draft_reply_for_email
-from agents.analyzer_agent import compute_email_stats
 from agents.approvals import ApprovalStore
 from agents.execution_scope import current_execution_scope
 from agents.runtime import (add_evidence, content_digest, current_run, normalize_tool_result,
@@ -46,7 +53,7 @@ def search_emails(query: str, sender: str = "", date_hint: str = "",
                   labels: List[str] | None = None, limit: int | None = None,
                   cursor: str | None = None) -> dict:
     """Page one fixed ranked candidate snapshot, explicitly not the whole mailbox."""
-    limit = cfg.RERANK_TOP_N if limit is None else limit
+    limit = max(int(cfg.RERANK_TOP_N), 5) if limit is None else limit
     if type(limit) is not int or not 1 <= limit <= 50:
         raise ValueError("limit must be an integer between 1 and 50")
     filters = {"sender": sender, "date_hint": date_hint, "labels": labels or []}
@@ -126,21 +133,33 @@ def send_email(to: List[str], subject: str, body: str, rationale: str) -> dict:
     if request_id is None:
         request_id = f"{context.run_id}:send:{content_digest(payload)}" if context else None
     store = ApprovalStore(path=scope.approval_store_path) if scope and scope.approval_store_path else ApprovalStore()
-    item = store.create(
-        action_type="send_email", payload=payload, requested_by="agent", risk_level="high",
-        owner_id=owner,
-        session_id=context.session_id if context else None, request_id=request_id,
-    )
+    try:
+        item = store.create(
+            action_type="send_email", payload=payload, requested_by="agent", risk_level="high",
+            owner_id=owner,
+            session_id=context.session_id if context else None, request_id=request_id,
+        )
+    finally:
+        close_thread = getattr(store, "close_thread", None)
+        if callable(close_thread):
+            close_thread()
     state = item.get("status", "pending")
-    if state in {"unknown", "executing"}:
-        return tool_error("approval_outcome_unknown", "Existing approval requires outcome reconciliation.", unknown=True)
-    if state in {"rejected", "expired", "failed"}:
-        return tool_error("approval_not_pending", "The existing action is no longer pending; create a new request explicitly.")
+    state_info = compact_state_info(describe_approval_state(item))
+    if state in APPROVAL_UNCERTAIN_STATES:
+        err = tool_error("approval_outcome_unknown", "Existing approval requires outcome reconciliation.", unknown=True)
+        err["state_info"] = state_info
+        return err
+    if state in (APPROVAL_TERMINAL_STATES - {"approved"}):
+        err = tool_error("approval_not_pending", "The existing action is no longer pending; create a new request explicitly.")
+        err["state_info"] = state_info
+        return err
     if state == "approved":
         return {"status": "approved", "approval_id": item["approval_id"],
-                "result": item.get("result"), "message": "此请求已经执行，返回原有执行结果。"}
+                "result": item.get("result"), "message": "此请求已经执行，返回原有执行结果。",
+                "state_info": state_info}
     return {"status": "pending_approval", "approval_id": item["approval_id"],
-            "message": "已创建待审批的草稿请求，需要人工确认后才会执行；此工具不会发送邮件。"}
+            "message": "已创建待审批的草稿请求，需要人工确认后才会执行；此工具不会发送邮件。",
+            "state_info": state_info}
 
 
 def email_stats(sender: str = "", date_hint: str = "", labels: List[str] | None = None,
@@ -212,10 +231,26 @@ def get_tool_result(result_id: str, start: int = 0, limit: int = 1200) -> dict:
         return tool_error('tool_result_unavailable', 'Tool result is missing, changed or invalidated.')
 
 
-from agents.tool_registry import TOOL_REGISTRY, openai_tool_schemas, tool_dispatch
+from agents.tool_registry import TOOL_REGISTRY, openai_tool_schemas, tool_dispatch  # noqa: E402
 
 TOOL_SCHEMAS = openai_tool_schemas()
 TOOL_DISPATCH = tool_dispatch()
+
+
+_INVALID_DATE_HINT_MESSAGE = (
+    'Unsupported date_hint. Leave date_hint as "" for no time filter, or use one of: '
+    "今天/today, 昨天/yesterday, 前天/day before yesterday, 本周/this week, 上周/last week, "
+    "本月/this month, 上月/last month, 本季度/this quarter, 上季度/last quarter, "
+    "今年/this year, 去年/last year, 最近/recent, "
+    "最近N天/近N天/过去N天/last N days/past N days/last_N_days/past_N_days/Nd (1-365), "
+    "最近一周/past week, 最近N周/last N weeks/past N weeks/last_N_weeks/past_N_weeks (1-52), "
+    "最近一个月/past month, YYYY (1970-2100), YYYY-MM, YYYY-MM-DD, or "
+    "YYYY-MM-DD..YYYY-MM-DD (also 至/到/to/~/—/ - )."
+)
+_INVALID_PAGE_OFFSET_MESSAGE = (
+    "Page offset start exceeded available length. Pass start=0 to read from the beginning, "
+    "or pass next_start returned by the previous get_email/get_thread result."
+)
 
 
 def call_tool(name: str, arguments: Any) -> dict:
@@ -243,6 +278,10 @@ def call_tool(name: str, arguments: Any) -> dict:
         return tool_error("source_version_changed", "Evidence changed; retrieve and inspect the current source explicitly.")
     except EvidenceCursorError:
         return tool_error("search_cursor_invalid", "Search cursor expired or scope changed; start a new search.")
+    except InvalidDateHintError:
+        return tool_error("invalid_date_hint", _INVALID_DATE_HINT_MESSAGE)
+    except InvalidPageOffsetError:
+        return tool_error("invalid_page_offset", _INVALID_PAGE_OFFSET_MESSAGE)
     except TimeoutError:
         return tool_error("tool_timeout", "The tool timed out; check its outcome before retrying.",
                           unknown=spec.risk_level != "low")

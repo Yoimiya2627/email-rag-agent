@@ -7,11 +7,21 @@ import re
 import uuid
 
 import config.settings as cfg
+from core.state_machines import (
+    JOB_ACTIVE_STATES,
+    JOB_MACHINE,
+    JOB_TERMINAL_STATES,
+    MAIL_AI_INDEX_ATTENTION_STATES,
+    describe_job_state,
+    describe_mail_ai_index_state,
+    describe_mail_schedule_state,
+    resolve_state_info,
+)
 
 ATTACHMENT_LOCATIONS_PREVIEW_LIMIT = 50
-_SYNC_ACTIVE_STATUSES = frozenset({'queued', 'running'})
-_SCHEDULE_ACTIVE_STATES = frozenset({'active', 'queued', 'running'})
-_SYNC_TERMINAL_STATUSES = frozenset({'succeeded', 'failed', 'cancelled', 'interrupted', 'incomplete'})
+_SYNC_ACTIVE_STATUSES = JOB_ACTIVE_STATES
+_SYNC_TERMINAL_STATUSES = JOB_TERMINAL_STATES
+_SYNC_JOB_LABELS = {'queued': '等待执行', 'running': '正在同步', 'succeeded': '本次处理完成'}
 _PLAIN_LABEL_RE = re.compile(r'([\\`*_{}\[\]()#+.!|<>~\-])')
 
 
@@ -41,11 +51,12 @@ def _render_sync_progress(st, get, account_id, schedule=None):
     succeeded_cache_key = 'imap_succeeded_jobs_'+account_id
     tracked_ids = {value for value in (manual_id, schedule.get('last_job_id')) if value}
     known_terminal = set(st.session_state.get(terminal_ids_key, []))
-    schedule_running = (
-        bool(schedule.get('enabled'))
-        and schedule.get('worker_enabled', True)
-        and schedule.get('state') in _SCHEDULE_ACTIVE_STATES
+    schedule_info = resolve_state_info(
+        schedule,
+        describe_mail_schedule_state,
+        required_keys=('label', 'effective_state', 'next_step'),
     )
+    schedule_running = bool(schedule.get('enabled')) and schedule_info['effective_state'] == 'active'
     # Only poll while a sync job or scheduled run is actively in progress; stop when idle.
     polling = schedule_running or bool(tracked_ids - known_terminal)
     first_tick = [True]
@@ -56,25 +67,25 @@ def _render_sync_progress(st, get, account_id, schedule=None):
         first_tick[0] = False
         if is_first:
             current = schedule
+            current_info = schedule_info
         else:
             current = (
                 (_get_fresh(get, '/mailboxes/'+account_id+'/schedule') or schedule)
                 if (schedule.get('revision') or schedule_running)
                 else schedule
             )
-        current_running = (
-            bool(current.get('enabled'))
-            and current.get('worker_enabled', True)
-            and current.get('state') in _SCHEDULE_ACTIVE_STATES
-        )
+            current_info = resolve_state_info(
+                current,
+                describe_mail_schedule_state,
+                required_keys=('label', 'effective_state', 'next_step'),
+            )
+        current_running = bool(current.get('enabled')) and current_info['effective_state'] == 'active'
         if current_running != schedule_running:
             _invalidate_http_cache(st)
             st.rerun()
         if current.get('enabled'):
-            if current.get('worker_enabled') is False:
-                st.warning('后台自动同步服务未启用，已保存的计划当前不会执行。手动同步任务仍可单独运行。')
-            elif current.get('state') == 'blocked':
-                st.warning('连续同步失败，自动同步已暂停。检查网络或授权后重新保存设置可恢复。')
+            if current_info['effective_state'] in {'worker_disabled', 'blocked'}:
+                st.warning(current_info['next_step'])
             else:
                 due = current.get('next_due')
                 when = datetime.fromtimestamp(due, tz=cfg.display_timezone()).strftime('%m-%d %H:%M:%S') if due else '即将执行'
@@ -117,9 +128,11 @@ def _render_sync_progress(st, get, account_id, schedule=None):
             _invalidate_http_cache(st)
             # Refresh the final report once, then remove the polling timer.
             st.rerun()
-        labels = {'queued':'等待执行','running':'正在同步','succeeded':'本次处理完成',
-                  'failed':'任务失败','cancelled':'已停止','interrupted':'服务中断','incomplete':'尚未完成'}
-        st.info(labels.get(status,'正在查询任务状态'))
+        job_info = resolve_state_info(job, describe_job_state, required_keys=('label', 'effective_state'))
+        if job_info.get('effective_state') == 'cancelling':
+            st.info(job_info['label'])
+        else:
+            st.info(_SYNC_JOB_LABELS.get(status) or JOB_MACHINE.label_for(status, default='正在查询任务状态'))
         metrics = job.get('progress') or {}
         if metrics:
             st.caption(f"本次已处理 {metrics.get('attempted',0)} 封 · "
@@ -264,12 +277,18 @@ def _start_sync(st, post, account_id, folders, maximum=100, retry=False):
 
 
 def _sync_description(schedule):
-    if schedule.get('enabled') and schedule.get('worker_enabled') is False:
-        return '后台同步服务未启用'
-    if schedule.get('state') == 'blocked':
-        return '自动同步已暂停 · 需要检查设置'
-    if schedule.get('enabled'):
-        return f"自动同步 · 每 {max(1,int(schedule.get('interval_seconds',300))//60)} 分钟检查"
+    info = resolve_state_info(
+        schedule,
+        describe_mail_schedule_state,
+        required_keys=('label', 'effective_state'),
+    )
+    eff = info['effective_state']
+    if eff == 'worker_disabled':
+        return info['label']
+    if eff == 'blocked':
+        return f"自动同步（{info['label']}） · 需要检查设置"
+    if eff != 'disabled' and (schedule or {}).get('enabled'):
+        return f"自动同步 · 每 {max(1,int((schedule or {}).get('interval_seconds',300))//60)} 分钟检查"
     return '自动同步未开启'
 
 
@@ -339,17 +358,18 @@ def _render_message(st, get, prefix, selected, namespace='imap'):
 
 
 def _render_ai_index(st, value):
-    state = value.get('state')
-    if state == 'ready':
-        st.caption(f"AI 索引已更新 · {value.get('email_count',0)} 封正文可参与问答")
-    elif state in {'error', 'unavailable', 'needs_sync'}:
-        st.warning('AI 索引尚未确认更新，问答可能使用上一版资料。请再次同步并检查报告。')
-    elif state == 'running':
-        st.caption('邮件已保存，正在更新 AI 索引；已有资料仍可查询。')
-    elif state == 'disabled':
-        st.caption('自动 AI 索引未开启。开启 MAIL_AI_INDEX_ENABLED 后重启服务并同步即可生效；关闭不会删除已有索引。')
-    elif value.get('enabled'):
-        st.caption('已启用自动 AI 索引，等待首次同步完成。')
+    if not value:
+        return
+    info = resolve_state_info(
+        value,
+        describe_mail_ai_index_state,
+        required_keys=('next_step', 'effective_state'),
+    )
+    eff = info['effective_state']
+    if eff in MAIL_AI_INDEX_ATTENTION_STATES:
+        st.warning(info['next_step'])
+    elif eff in {'ready', 'running', 'disabled', 'not_started'} or value.get('enabled'):
+        st.caption(info['next_step'])
 
 
 def _render_inbox(st, get, post, account, schedule, report):
@@ -369,7 +389,12 @@ def _render_inbox(st, get, post, account, schedule, report):
     _render_ai_index(st, report.get('ai_index', {}))
     if report.get('failed') or report.get('not_downloaded'):
         st.warning(f"还有 {report.get('not_downloaded',0)} 封未下载、{report.get('failed',0)} 封未成功解析，可在「同步与设置」查看。")
-    if schedule.get('state') == 'blocked' or (schedule.get('enabled') and schedule.get('worker_enabled') is False):
+    schedule_info = resolve_state_info(
+        schedule,
+        describe_mail_schedule_state,
+        required_keys=('label', 'effective_state'),
+    )
+    if schedule_info['effective_state'] in {'blocked', 'worker_disabled'}:
         st.warning(_sync_description(schedule)+'，请前往「同步与设置」处理。')
     request_key = 'imap_search_request_'+aid
     saved_search = st.session_state.get(request_key) or {}

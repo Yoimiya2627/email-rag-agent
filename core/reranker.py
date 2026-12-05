@@ -14,6 +14,7 @@ from core.model_errors import PermanentModelProviderError
 from core.model_clients import get_model_client, create_completion, ModelBudgetExceeded
 from core.memory import build_model_messages
 from core import gpu_runtime
+from core.state_machines import RERANKER_CIRCUIT_MACHINE
 from agents.runtime import RunCancelled
 
 import config.settings as cfg
@@ -38,10 +39,19 @@ _half_open_inflight = False
 _breaker_generation = 0
 
 
+def _breaker_state_locked() -> str:
+    if _half_open_inflight:
+        return "half_open"
+    if _consecutive_failures >= _FAILURE_THRESHOLD:
+        return "open"
+    return "closed"
+
+
 def reset_circuit_breaker() -> None:
     """Reset failure counter between RAGAS ablation versions."""
     global _consecutive_failures, _open_until, _half_open_inflight, _breaker_generation
     with _breaker_lock:
+        RERANKER_CIRCUIT_MACHINE.validate_transition(_breaker_state_locked(), "closed", action="reset")
         _consecutive_failures = 0
         _open_until = 0.0
         _half_open_inflight = False
@@ -56,8 +66,7 @@ def _cooldown():
 def get_circuit_breaker_state() -> dict:
     """Small diagnostic snapshot; no model initialization or backend calls."""
     with _breaker_lock:
-        return {"state": "half_open" if _half_open_inflight else
-                ("open" if _consecutive_failures >= _FAILURE_THRESHOLD else "closed"),
+        return {"state": _breaker_state_locked(),
                 "consecutive_failures": _consecutive_failures,
                 "retry_after_seconds": max(0.0, _open_until - time.monotonic())}
 
@@ -72,6 +81,7 @@ def _claim_attempt():
             _open_until = now + _cooldown()
         if now < _open_until or _half_open_inflight:
             return None
+        RERANKER_CIRCUIT_MACHINE.validate_transition(_breaker_state_locked(), "half_open", action="enter_half_open")
         _half_open_inflight = True
         return (_breaker_generation, True)
 
@@ -83,21 +93,29 @@ def _finish_attempt(ticket, success):
         # Calls started before an opening/reset cannot undo its newer state.
         if generation != _breaker_generation:
             return
+        current_state = _breaker_state_locked()
         if success is True:
+            if half_open:
+                RERANKER_CIRCUIT_MACHINE.validate_transition(current_state, "closed", action="probe_succeeded")
             _consecutive_failures = 0
             _open_until = 0.0
             _half_open_inflight = False
             if half_open:
                 _breaker_generation += 1
         elif success is False:
-            _consecutive_failures += 1
-            if _consecutive_failures >= _FAILURE_THRESHOLD:
+            next_failures = _consecutive_failures + 1
+            if next_failures >= _FAILURE_THRESHOLD:
+                RERANKER_CIRCUIT_MACHINE.validate_transition(current_state, "open", action="trip_open")
+                _consecutive_failures = next_failures
                 _open_until = time.monotonic() + _cooldown()
                 _half_open_inflight = False
                 _breaker_generation += 1
+            else:
+                _consecutive_failures = next_failures
         elif half_open:
             # Deadline/context cancellation is not a backend failure, but must
             # release the probe slot without allowing a retry storm.
+            RERANKER_CIRCUIT_MACHINE.validate_transition(current_state, "open", action="probe_aborted")
             _half_open_inflight = False
             _open_until = time.monotonic() + _cooldown()
 

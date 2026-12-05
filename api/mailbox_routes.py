@@ -13,6 +13,12 @@ import core.mail_accounts as _mail_accounts_mod
 from core.mail_accounts import MailAccountStore, get_data_dir
 from core.mail_sync import MailSyncStore, ImapSyncError, sync_mailbox
 from core.jobs import CapacityExceeded, _file_identity
+from core.state_machines import (
+    describe_job_state,
+    describe_mail_ai_index_state,
+    describe_mail_schedule_state,
+    describe_mail_search_index_state,
+)
 from agents.runtime import current_run
 
 _STORE_CACHE_LOCK = threading.Lock()
@@ -224,7 +230,8 @@ def mailbox_router(admission, manager):
             account = accounts().get(identity.owner_id, account_id)
             payload = request.model_dump(exclude={'operation_key'})
             payload.update(account_id=account_id,credential_version=account['credential_version'])
-            return manager().submit(identity.owner_id,'imap_sync',payload,request.operation_key)
+            job = manager().submit(identity.owner_id,'imap_sync',payload,request.operation_key)
+            return {**job, 'state_info': describe_job_state(job)}
         except Exception as exc:
             raise mailbox_error(exc) from None
 
@@ -233,7 +240,15 @@ def mailbox_router(admission, manager):
         try:
             from core.mail_index import index_status
             store = mailbox(identity.owner_id, account_id)
-            return {**store.report(), 'ai_index': index_status(store)}
+            ai_index = index_status(store)
+            payload = store.report()
+            local_search = payload.get('local_search')
+            if isinstance(local_search, dict):
+                payload['local_search'] = {
+                    **local_search,
+                    'state_info': describe_mail_search_index_state(local_search),
+                }
+            return {**payload, 'ai_index': {**ai_index, 'state_info': describe_mail_ai_index_state(ai_index)}}
         except Exception as exc:
             raise mailbox_error(exc) from None
 
@@ -249,7 +264,8 @@ def mailbox_router(admission, manager):
     def schedule(account_id: str, identity: Identity = Depends(require_identity)):
         try:
             accounts().get(identity.owner_id,account_id)
-            return {**schedules().get(identity.owner_id,account_id),'worker_enabled':cfg.MAIL_SCHEDULER_ENABLED}
+            payload = {**schedules().get(identity.owner_id,account_id),'worker_enabled':cfg.MAIL_SCHEDULER_ENABLED}
+            return {**payload, 'state_info': describe_mail_schedule_state(payload)}
         except Exception as exc:
             raise mailbox_error(exc) from None
 
@@ -266,7 +282,8 @@ def mailbox_router(admission, manager):
                         available = {row['name'] for row in provider.list_folders() if row['selectable']}
                 if any(folder not in available for folder in request.folders):
                     raise ImapSyncError('folder_not_available')
-            return schedules().upsert(identity.owner_id,account_id,**request.model_dump())
+            saved = schedules().upsert(identity.owner_id,account_id,**request.model_dump())
+            return {**saved, 'state_info': describe_mail_schedule_state({**saved, 'worker_enabled': cfg.MAIL_SCHEDULER_ENABLED})}
         except Exception as exc:
             raise mailbox_error(exc) from None
 

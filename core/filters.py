@@ -508,7 +508,7 @@ def _strip_active_filter_terms(text: str, filters: Mapping[str, Any] | None) -> 
             is_iso_hint = True
             y, m = (int(part) for part in hint.split("-"))
             cleaned = re.sub(rf"{y}\s*年\s*0?{m}\s*月", " ", cleaned)
-        elif re.fullmatch(r"\d{4}-\d{2}-\d{2}\s*(?:至|到|to|~|—)\s*\d{4}-\d{2}-\d{2}", hint):
+        elif _ISO_DATE_RANGE_RE.fullmatch(hint):
             is_iso_hint = True
         if is_iso_hint:
             for phrase in _RELATIVE_DATE_PHRASES:
@@ -698,47 +698,123 @@ class FilterCoverageError(ValueError):
     """The bounded scope scan cannot establish complete filter coverage."""
 
 
+class InvalidDateHintError(ValueError):
+    """The supplied date_hint is unsupported, invalid, or ambiguous."""
+
+
+_ISO_DATE_RANGE_RE = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2})(?:\s*(?:至|到|to|~|—|\.\.)\s*|\s+-\s+)([0-9]{4}-[0-9]{2}-[0-9]{2})"
+)
+_RELATIVE_DAYS_RE = re.compile(
+    r"(?:(?:最近|近|过去)\s*([0-9]+)\s*天|(?:last|past)\s+([0-9]+)\s+days?|(?:last|past)_([0-9]+)_days?|([0-9]+)d)"
+)
+_RELATIVE_WEEKS_RE = re.compile(
+    r"(?:(?:最近|近|过去)\s*([0-9]+)\s*周|(?:last|past)\s+([0-9]+)\s+weeks?|(?:last|past)_([0-9]+)_weeks?)"
+)
+
+
 def _next_month(value):
     return value.replace(year=value.year + 1, month=1) if value.month == 12 else value.replace(month=value.month + 1)
 
 
 def date_window(date_hint: str, now: datetime):
     """Return a timezone-aware [start, end) interval; reject unknown date hints."""
-    hint = date_hint.strip().lower()
+    if not isinstance(date_hint, str):
+        raise InvalidDateHintError("不支持的 date_hint，请使用日历关键词、相对天数/周数或 ISO 日期/日期区间")
+    hint = " ".join(date_hint.strip().lower().split())
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     week = today - timedelta(days=today.weekday())
     month = today.replace(day=1)
     previous_month = (month - timedelta(days=1)).replace(day=1)
+    quarter_month = ((today.month - 1) // 3) * 3 + 1
+    this_quarter = month.replace(month=quarter_month)
+    next_quarter = (
+        month.replace(year=today.year + 1, month=1)
+        if quarter_month == 10
+        else month.replace(month=quarter_month + 3)
+    )
+    previous_quarter = (
+        month.replace(year=today.year - 1, month=10)
+        if quarter_month == 1
+        else month.replace(month=quarter_month - 3)
+    )
+    this_year = month.replace(month=1)
+    previous_year = month.replace(year=today.year - 1, month=1)
+    next_year = month.replace(year=today.year + 1, month=1)
     aliases = {
         "今天": (today, today + timedelta(days=1)), "today": (today, today + timedelta(days=1)),
         "昨天": (today - timedelta(days=1), today), "yesterday": (today - timedelta(days=1), today),
+        "前天": (today - timedelta(days=2), today - timedelta(days=1)),
+        "day before yesterday": (today - timedelta(days=2), today - timedelta(days=1)),
         "本周": (week, week + timedelta(days=7)), "这周": (week, week + timedelta(days=7)),
         "this week": (week, week + timedelta(days=7)),
         "上周": (week - timedelta(days=7), week), "last week": (week - timedelta(days=7), week),
         "本月": (month, _next_month(month)), "这个月": (month, _next_month(month)),
         "this month": (month, _next_month(month)),
         "上月": (previous_month, month), "上个月": (previous_month, month), "last month": (previous_month, month),
-        "今年": (today.replace(month=1, day=1), today.replace(year=today.year + 1, month=1, day=1)),
-        "this year": (today.replace(month=1, day=1), today.replace(year=today.year + 1, month=1, day=1)),
+        "本季度": (this_quarter, next_quarter), "这个季度": (this_quarter, next_quarter),
+        "this quarter": (this_quarter, next_quarter),
+        "上季度": (previous_quarter, this_quarter), "上个季度": (previous_quarter, this_quarter),
+        "last quarter": (previous_quarter, this_quarter),
+        "今年": (this_year, next_year), "本年": (this_year, next_year), "this year": (this_year, next_year),
+        "去年": (previous_year, this_year), "last year": (previous_year, this_year),
         "最近": (now - timedelta(days=14), now), "recent": (now - timedelta(days=14), now),
         "recently": (now - timedelta(days=14), now),
+        "最近一周": (now - timedelta(days=7), now), "近一周": (now - timedelta(days=7), now),
+        "过去一周": (now - timedelta(days=7), now), "past week": (now - timedelta(days=7), now),
+        "past_week": (now - timedelta(days=7), now),
+        "最近一个月": (now - timedelta(days=30), now), "近一个月": (now - timedelta(days=30), now),
+        "过去一个月": (now - timedelta(days=30), now), "最近1个月": (now - timedelta(days=30), now),
+        "近1个月": (now - timedelta(days=30), now), "过去1个月": (now - timedelta(days=30), now),
+        "past month": (now - timedelta(days=30), now), "past_month": (now - timedelta(days=30), now),
     }
     if hint in aliases:
         return aliases[hint]
-    dates = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\s*(?:至|到|to|~|—)\s*(\d{4}-\d{2}-\d{2})", hint)
+    rel_days = _RELATIVE_DAYS_RE.fullmatch(hint)
+    if rel_days:
+        days = int(next(group for group in rel_days.groups() if group is not None))
+        if not 1 <= days <= 365:
+            raise InvalidDateHintError("date_hint 相对天数必须在 1 到 365 之间")
+        return now - timedelta(days=days), now
+    rel_weeks = _RELATIVE_WEEKS_RE.fullmatch(hint)
+    if rel_weeks:
+        weeks = int(next(group for group in rel_weeks.groups() if group is not None))
+        if not 1 <= weeks <= 52:
+            raise InvalidDateHintError("date_hint 相对周数必须在 1 到 52 之间")
+        return now - timedelta(days=7 * weeks), now
+    if re.fullmatch(r"[0-9]{4}", hint):
+        year = int(hint)
+        if not 1970 <= year <= 2100:
+            raise InvalidDateHintError("date_hint 年份必须在 1970 到 2100 之间")
+        return (
+            datetime(year, 1, 1, tzinfo=now.tzinfo),
+            datetime(year + 1, 1, 1, tzinfo=now.tzinfo),
+        )
+    dates = _ISO_DATE_RANGE_RE.fullmatch(hint)
     if dates:
-        start = datetime.fromisoformat(dates[1]).replace(tzinfo=now.tzinfo)
-        end = datetime.fromisoformat(dates[2]).replace(tzinfo=now.tzinfo) + timedelta(days=1)
+        try:
+            start = datetime.fromisoformat(dates[1]).replace(tzinfo=now.tzinfo)
+            end = datetime.fromisoformat(dates[2]).replace(tzinfo=now.tzinfo) + timedelta(days=1)
+        except (ValueError, OverflowError) as exc:
+            raise InvalidDateHintError("date_hint 包含无效的 ISO 日期区间") from exc
         if start >= end:
-            raise ValueError("date_hint 起始日期不能晚于结束日期")
+            raise InvalidDateHintError("date_hint 起始日期不能晚于结束日期")
         return start, end
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", hint):
-        start = datetime.fromisoformat(hint).replace(tzinfo=now.tzinfo)
-        return start, start + timedelta(days=1)
-    if re.fullmatch(r"\d{4}-\d{2}", hint):
-        start = datetime.fromisoformat(hint + "-01").replace(tzinfo=now.tzinfo)
-        return start, _next_month(start)
-    raise ValueError("不支持的 date_hint，请使用日历关键词或 ISO 日期/日期区间")
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", hint):
+        try:
+            start = datetime.fromisoformat(hint).replace(tzinfo=now.tzinfo)
+            end = start + timedelta(days=1)
+        except (ValueError, OverflowError) as exc:
+            raise InvalidDateHintError("date_hint 包含无效的 ISO 日期") from exc
+        return start, end
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}", hint):
+        try:
+            start = datetime.fromisoformat(hint + "-01").replace(tzinfo=now.tzinfo)
+            end = _next_month(start)
+        except (ValueError, OverflowError) as exc:
+            raise InvalidDateHintError("date_hint 包含无效的 ISO 年月") from exc
+        return start, end
+    raise InvalidDateHintError("不支持的 date_hint，请使用日历关键词、相对天数/周数或 ISO 日期/日期区间")
 
 
 @dataclass(frozen=True)

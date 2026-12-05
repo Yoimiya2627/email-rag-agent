@@ -2,16 +2,16 @@
 Sliding-window conversation memory for multi-turn chat.
 Keeps the last max_turns (user, assistant) pairs in context.
 """
-import json
 import logging
 import threading
 import copy
 import uuid
 import sys
 from datetime import datetime, timezone
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import List
 from core.context_budget import measure_context, within_budget, model_profile
+from core.state_machines import AGENT_RUN_HISTORY_COMMITTABLE_STATES
 
 logger = logging.getLogger(__name__)
 
@@ -229,7 +229,7 @@ class ConversationMemory:
             if outcome["status"] != "success":
                 metadata.update(outcome)
         status = metadata.get("status", "success")
-        include = (bool(include_in_context) and status == "success" and bool(answer.strip())
+        include = (bool(include_in_context) and status in AGENT_RUN_HISTORY_COMMITTABLE_STATES and bool(answer.strip())
                    and metadata.get("completion_status", "complete") == "complete")
         record = {"turn_id": turn_id or str(uuid.uuid4()), "query": query, "answer": answer,
                   "metadata": metadata, "include_in_context": include,

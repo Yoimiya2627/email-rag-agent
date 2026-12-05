@@ -17,6 +17,20 @@ from frontend.client import StreamAccumulator, http_error
 from frontend.evidence_view import render_evidence
 from frontend.context_view import render_context_metrics, render_task_context, render_history_hit
 from core.mail_capabilities import CHAT_SCOPE_LABEL
+from core.state_machines import (
+    AGENT_RUN_COMMITTABLE_STATES,
+    APPROVAL_ATTENTION_STATES,
+    APPROVAL_MACHINE,
+    JOB_ACTIVE_STATES,
+    JOB_KIND_LABELS,
+    JOB_RECOVERABLE_STATES,
+    TOOL_STEP_LABELS,
+    describe_agent_run_state,
+    describe_approval_state,
+    describe_job_state,
+    describe_readiness_state,
+    resolve_state_info,
+)
 
 API_URL = cfg.API_URL
 
@@ -34,7 +48,7 @@ _HTTP_CACHE_REV_KEY = "_http_read_cache_rev"
 _CACHEABLE_EXACT_ENDPOINTS = frozenset({"/mailboxes", "/health", "/index/status", "/chat/sessions"})
 _CACHEABLE_MAILBOX_SUFFIXES = frozenset({"/report", "/schedule", "/messages"})
 _NON_MUTATING_POST_ENDPOINTS = frozenset({"/chat", "/chat/graph", "/chat/stream"})
-_ACTIVE_JOB_STATUSES = frozenset({"queued", "running"})
+_ACTIVE_JOB_STATUSES = JOB_ACTIVE_STATES
 _SIDEBAR_MD_ESCAPE_RE = re.compile(r"([\\`*_[\]()!<>~$])")
 _UNSET = object()
 
@@ -467,6 +481,7 @@ def _render_session_controls():
 def _render_index_metrics(progress=None, metrics=None):
     """Show only bounded numeric diagnostics and known stage labels."""
     import math
+    from core.state_machines import INDEX_OUTCOME_LABELS, INDEX_STAGE_LABELS
     progress = progress if isinstance(progress, dict) else {}
     metrics = metrics if isinstance(metrics, dict) else {}
     counts = metrics.get('counts') if isinstance(metrics.get('counts'),dict) else {}
@@ -485,12 +500,8 @@ def _render_index_metrics(progress=None, metrics=None):
     if completed is not None and total is not None and total > 0:
         st.progress(min(1.0,completed/total),text=f'已处理 {completed:g} / {total:g} 个片段')
     values = []
-    stages = {'validating':'校验输入','indexing':'构建索引','embedding':'计算向量','copying':'复用索引',
-              'verifying':'验证索引','publishing':'发布索引','unchanged':'索引无需更新','reusing':'复用向量',
-              'index_copy':'复用索引','index_embed':'计算向量','index_verify':'验证索引',
-              'index_complete':'索引完成','index_unchanged':'索引无需更新'}
-    if isinstance(progress.get('stage'),str) and progress['stage'] in stages:
-        values.append(stages[progress['stage']])
+    if isinstance(progress.get('stage'),str) and progress['stage'] in INDEX_STAGE_LABELS:
+        values.append(INDEX_STAGE_LABELS[progress['stage']])
     for key,label in (('reused_chunks','复用'),('embedded_chunks','新编码'),('copied_chunks','复制')):
         value = number(progress,key)
         if value is None:
@@ -503,10 +514,8 @@ def _render_index_metrics(progress=None, metrics=None):
         values.append(f'{rate:.1f} 片段/秒')
     if remaining is not None:
         values.append(f'预计剩余 {remaining:.1f} 秒')
-    outcomes = {'unchanged':'索引未变化，已跳过重建','published':'索引已发布','failed':'索引未完成',
-                'cancelled':'索引已停止','pending':'等待索引结果'}
-    if isinstance(metrics.get('outcome'),str) and metrics['outcome'] in outcomes:
-        values.append(outcomes[metrics['outcome']])
+    if isinstance(metrics.get('outcome'),str) and metrics['outcome'] in INDEX_OUTCOME_LABELS:
+        values.append(INDEX_OUTCOME_LABELS[metrics['outcome']])
     elapsed = number(metrics,'total_seconds')
     if elapsed is None:
         elapsed = number(progress,'elapsed_seconds')
@@ -556,9 +565,11 @@ def _render_jobs_content(data, *, polling: bool):
             st.session_state['job_list_offset'] = data['next_offset']
             st.rerun()
         for job in jobs:
-            st.write(f"{job['kind']} · {job['status']} · {job['id'][:12]}")
+            job_info = resolve_state_info(job, describe_job_state)
+            kind_label = JOB_KIND_LABELS.get(job['kind'], job['kind'])
+            st.write(f"{kind_label} · {job_info['label']}（{job['status']}） · {job['id'][:12]}")
             if job['status']=='succeeded' and job.get('cancel_requested'):
-                st.caption('停止请求到达时，本次结果已经完成并保存。')
+                st.caption(job_info['next_step'])
             progress = job.get('progress') or {}
             if job.get('kind') == 'index':
                 _render_index_metrics(progress,(job.get('result') or {}).get('index_metrics'))
@@ -566,7 +577,7 @@ def _render_jobs_content(data, *, polling: bool):
                 st.caption(' · '.join(f'{key}: {value}' for key,value in progress.items()))
             if job['status'] in _ACTIVE_JOB_STATUSES:
                 if job.get('cancel_requested'):
-                    st.info('停止请求已送达；正在等待当前调用返回，期间不会启动后续操作。')
+                    st.info(job_info['next_step'])
                 elif st.button('停止后续执行',key=f"cancel-{job['id']}"):
                     result = _post(f"/jobs/{job['id']}/cancel")
                     if result.get('error'):
@@ -579,13 +590,8 @@ def _render_jobs_content(data, *, polling: bool):
                     else:
                         st.session_state['_jobs_polling_active'] = True
                         st.rerun()
-            elif job['status'] in {'interrupted','failed','incomplete','cancelled'}:
-                if job.get('resume_block_reason')=='recovery_budget_exhausted':
-                    st.warning('这项任务已达到恢复次数上限。请核对已有结果，再明确创建新任务。')
-                elif job.get('resume_block_reason')=='checkpoint_reference_requires_restart':
-                    st.warning('旧任务未保存可靠的检索参考时间，无法继续恢复。请先核对已完成的步骤和审批状态，再创建新任务。')
-                else:
-                    st.warning('没有可安全恢复的检查点。请先核对已有步骤和审批状态。')
+            elif job['status'] in JOB_RECOVERABLE_STATES:
+                st.warning(job_info['next_step'])
             result = job.get('result') or {}
             if result.get('answer'):
                 st.markdown(result['answer'])
@@ -665,8 +671,10 @@ def _render_history_tools():
                             and item.get('scope','task')==fact.get('scope','task')
                             and item.get('task_id')==fact.get('task_id')),
                         'scope':fact.get('scope','task'),'task_id':fact.get('task_id')})
-                    if result.get('error'): st.error(result['error'])
-                    else: st.rerun()
+                    if result.get('error'):
+                        st.error(result['error'])
+                    else:
+                        st.rerun()
             if rows:
                 source = st.selectbox('约束来自哪次用户要求',[row['turn_id'] for row in rows],
                     format_func=lambda tid:next(row['query'][:80] for row in rows if row['turn_id']==tid))
@@ -695,7 +703,8 @@ def _render_submission_recovery():
                 st.session_state['job_submitted'] = True
                 st.session_state.setdefault('agent_job_by_session', {})[pending['session_id']] = job['id']
                 st.session_state.pop('unconfirmed_submission',None)
-                st.info('已找到上次任务，可在原会话或高级工具中查看结果。')
+                recovered_info = resolve_state_info(job, describe_job_state)
+                st.info(f"已找到上次任务（{recovered_info['label']}），可在原会话或高级工具中查看结果。")
             else:
                 st.warning('暂未查到或服务不可用；不会自动重新提交。')
         if st.button('使用原操作标识重试提交'):
@@ -706,7 +715,8 @@ def _render_submission_recovery():
                 st.session_state['job_submitted'] = True
                 st.session_state.setdefault('agent_job_by_session', {})[pending['session_id']] = job['id']
                 st.session_state.pop('unconfirmed_submission',None)
-                st.info('上次任务已提交，可在原会话或高级工具中查看结果。')
+                retried_info = resolve_state_info(job, describe_job_state)
+                st.info(f"上次任务已提交（{retried_info['label']}），可在原会话或高级工具中查看结果。")
 
 
 def _render_approvals():
@@ -714,7 +724,11 @@ def _render_approvals():
         st.caption('批准按审批绑定的执行方式和邮箱账号执行；账号或授权变化后需重新创建审批。现有功能不会直接发送邮件。')
         if not st.checkbox('加载审批待办', key='load_approvals'):
             return
-        status_filter = st.selectbox('审批状态',['pending','unknown','executing'])
+        status_filter = st.selectbox(
+            '审批状态',
+            ['pending', 'unknown', 'executing'],
+            format_func=lambda s: f"{APPROVAL_MACHINE.label_for(s)}（{s}）",
+        )
         page_key = 'approval_cursor_'+status_filter
         data = _get('/agent/approvals',params={'status':status_filter,'limit':50,
                                               'cursor':st.session_state.get(page_key)})
@@ -722,7 +736,7 @@ def _render_approvals():
             st.warning('审批列表加载失败。')
             return
         pending = [row for row in data.get('approvals', [])
-                   if row.get('status') in {'pending', 'executing', 'unknown'}]
+                   if row.get('status') in APPROVAL_ATTENTION_STATES]
         if not pending:
             st.caption('没有待审批或待核对的动作。')
         if st.session_state.get(page_key) and st.button('返回第一页'):
@@ -734,7 +748,8 @@ def _render_approvals():
         for item in pending[:50]:
             identifier = item['approval_id']
             payload = item.get('payload') or {}
-            with st.expander(f"{item.get('status')} · {payload.get('subject', '无主题')}"):
+            info = resolve_state_info(item, describe_approval_state)
+            with st.expander(f"{info['label']}（{item.get('status')}） · {payload.get('subject', '无主题')}"):
                 binding = payload.get('execution_binding') or {}
                 if binding.get('provider') == 'gmail':
                     st.write('草稿所属邮箱：' + str(binding.get('account_id', '未知')))
@@ -746,8 +761,9 @@ def _render_approvals():
                 st.text(payload.get('body', ''))
                 st.caption(f"审批：{identifier} · 内容校验：{item.get('payload_hash', '')}")
                 if item.get('expires_at'):
-                    st.caption(f"有效期（Unix时间）：{item['expires_at']}")
+                    st.caption(f"有效期（UTC）：{item['expires_at']}")
                 if item['status'] == 'pending':
+                    st.caption(info['next_step'])
                     note = st.text_input('备注', key=f'note-{identifier}', max_chars=2000)
                     approve, reject = st.columns(2)
                     action = None
@@ -760,22 +776,73 @@ def _render_approvals():
                         if response.get('error'):
                             st.error(response['error'])
                         else:
-                            st.write({'status':response.get('status'), 'result':response.get('result')})
+                            res_info = resolve_state_info(response, describe_approval_state)
+                            st.success(f"审批状态：{res_info['label']}（{response.get('status')}）。{res_info['next_step']}")
+                            res_detail = response.get('result')
+                            if isinstance(res_detail, dict) and res_detail.get('draft_id'):
+                                st.caption(f"草稿 ID：{res_detail['draft_id']}")
                 else:
-                    st.warning('不要重复提交。请先在邮箱草稿中核对这一次操作的结果。')
-                    choice = st.selectbox('核对结论', ['仍无法确认', '已找到草稿', '已确认没有执行'], key=f'outcome-{identifier}')
+                    st.warning(info['next_step'])
+                    reconcile_info = (
+                        info
+                        if ('allowed_actions' in info and 'blocked_actions' in info)
+                        else describe_approval_state(item)
+                    )
+                    allowed_actions = {
+                        a.get('action') if isinstance(a, dict) else a
+                        for a in (reconcile_info.get('allowed_actions') or [])
+                        if (isinstance(a, dict) and a.get('action')) or (isinstance(a, str) and a)
+                    }
+                    blocked_actions = {}
+                    for b in (reconcile_info.get('blocked_actions') or []):
+                        if isinstance(b, dict) and b.get('action'):
+                            blocked_actions[b['action']] = b
+                        elif isinstance(b, str) and b:
+                            blocked_actions[b] = {'action': b}
+                    observed_result = item.get('result')
+                    observed_draft_id = (
+                        str(observed_result.get('draft_id')).strip()
+                        if isinstance(observed_result, dict) and observed_result.get('draft_id')
+                        else ''
+                    )
+                    option_specs = [
+                        ('仍无法确认', 'unresolved', 'reconcile_unresolved'),
+                        ('已找到草稿', 'succeeded', 'reconcile_succeeded'),
+                        ('已确认没有执行', 'not_executed', 'reconcile_not_executed'),
+                    ]
+                    options = []
+                    for label_text, outcome_val, action_name in option_specs:
+                        if action_name in blocked_actions:
+                            continue
+                        if allowed_actions and action_name not in allowed_actions:
+                            continue
+                        if outcome_val == 'not_executed' and observed_draft_id:
+                            continue
+                        options.append((label_text, outcome_val))
+                    if not options:
+                        options = [('仍无法确认', 'unresolved')]
+                    blocked_not_exec = blocked_actions.get('reconcile_not_executed')
+                    if blocked_not_exec and blocked_not_exec.get('message'):
+                        st.caption(blocked_not_exec['message'])
+                    elif observed_draft_id:
+                        st.caption('已观测到远端草稿 ID，不能核对为未执行；请核对为已找到草稿或仍无法确认。')
+                    option_labels = [label_text for label_text, _ in options]
+                    outcome_by_label = dict(options)
+                    choice = st.selectbox('核对结论', option_labels, key=f'outcome-{identifier}')
                     evidence = st.text_area('核对依据', key=f'evidence-{identifier}', max_chars=2000)
-                    draft_id = st.text_input('已找到的草稿ID', key=f'draft-{identifier}')
+                    draft_id = st.text_input('已找到的草稿ID', value=observed_draft_id, key=f'draft-{identifier}')
                     stopped = st.checkbox('已确认原执行进程停止，不会继续创建草稿', key=f'stopped-{identifier}')
                     if st.button('保存核对结果', key=f'reconcile-{identifier}'):
-                        outcome = {'仍无法确认':'unresolved','已找到草稿':'succeeded','已确认没有执行':'not_executed'}[choice]
+                        outcome = outcome_by_label[choice]
+                        clean_draft_id = draft_id.strip()
                         response = _post(f'/agent/approvals/{identifier}/reconcile',
                             {'outcome':outcome,'evidence':evidence,'expected_payload_hash':item.get('payload_hash'),
-                             'execution_stopped':stopped,'result':{'draft_id':draft_id,'sent':False} if draft_id else None})
+                             'execution_stopped':stopped,'result':{'draft_id':clean_draft_id,'sent':False} if clean_draft_id else None})
                         if response.get('error'):
                             st.error(response['error'])
                         else:
-                            st.write({'status':response.get('status'),'execution_state':response.get('execution_state')})
+                            res_info = resolve_state_info(response, describe_approval_state)
+                            st.info(f"核对已保存：{res_info['label']}（{response.get('status')} / {response.get('execution_state')}）。{res_info['next_step']}")
 
 
 def _render_metadata(metadata: dict | None, *, compact=False):
@@ -786,11 +853,17 @@ def _render_metadata(metadata: dict | None, *, compact=False):
         st.caption('邮箱状态 · 根据本地记录查询')
     if not compact:
         render_context_metrics(st,metadata)
-    status = metadata.get('status', 'success')
-    if status not in {'success', 'approval_required'}:
-        st.warning(f"任务状态：{status}。此结果尚未完整完成，请先核对已有结果。")
-    elif status == 'approval_required':
-        st.info('草稿请求待人工审批。')
+    run_info = resolve_state_info(
+        metadata,
+        describe_agent_run_state,
+        required_keys=('label', 'next_step', 'effective_state'),
+    )
+    effective_state = run_info['effective_state']
+    pending_approvals = metadata.get('pending_approval_ids') or []
+    if effective_state not in AGENT_RUN_COMMITTABLE_STATES:
+        st.warning(f"任务状态：{run_info['label']}（{effective_state}）。{run_info['next_step']}")
+    elif effective_state == 'approval_required' or pending_approvals:
+        st.info(run_info['next_step'])
     if metadata.get('run_id') and not compact:
         st.caption(f"任务编号：{metadata['run_id']}")
     if metadata.get('finish_reason') == 'length' or metadata.get('output_truncated'):
@@ -802,7 +875,9 @@ def _render_metadata(metadata: dict | None, *, compact=False):
         with st.expander(f"🛠️ Agent 工具调用（{len(steps)} 步）", expanded=False):
             for i, s in enumerate(steps, 1):
                 blocked = "  ⚠️ 调用被拦截" if s.get("blocked") else ""
-                st.markdown(f"**{i}. `{s.get('tool', '?')}`** · {s.get('status', 'unknown')}{blocked}")
+                step_status = s.get('status', 'unknown')
+                step_label = TOOL_STEP_LABELS.get(step_status, step_status)
+                st.markdown(f"**{i}. `{s.get('tool', '?')}`** · {step_label}（{step_status}）{blocked}")
                 if s.get("error_code"):
                     st.caption(s['error_code'])
             if metadata.get("max_steps_reached"):
@@ -930,7 +1005,8 @@ def _render_chat_workspace(health=_UNSET):
                 if result.get('error'):
                     st.error(result['error'])
                 else:
-                    st.info(f"预热状态：{result.get('status')}")
+                    warm_info = resolve_state_info(result, describe_readiness_state)
+                    st.info(f"预热状态：{warm_info['label']}（{result.get('status')}）。{warm_info['next_step']}")
             status = _get("/index/status")
             if status:
                 ec = status.get("email_count", 0)

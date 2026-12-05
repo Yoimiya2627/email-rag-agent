@@ -15,6 +15,7 @@ import time
 from typing import Any, Callable
 
 import config.settings as cfg
+from core.state_machines import GPU_SLOT_MACHINE
 
 logger = logging.getLogger(__name__)
 
@@ -617,6 +618,46 @@ class GPUModelCoordinator:
             self._slots[name] = slot
         return slot
 
+    @staticmethod
+    def _slot_state(slot: _ModelSlot) -> str:
+        if slot.transitioning:
+            return "transitioning"
+        if slot.model is None:
+            return "unloaded"
+        if slot.draining_waiters > 0 and is_gpu_device(slot.resident_device):
+            return "draining"
+        if is_gpu_device(slot.resident_device):
+            return "resident_gpu"
+        return "resident_cpu"
+
+    @classmethod
+    def _begin_transition(cls, slot: _ModelSlot, pending_device: str, *, evict: bool = False) -> None:
+        prev = cls._slot_state(slot)
+        action = (
+            "evict_to_cpu"
+            if (evict or (prev == "draining" and not is_gpu_device(pending_device)))
+            else "load_or_move"
+        )
+        GPU_SLOT_MACHINE.validate_transition(prev, "transitioning", action=action)
+        slot.transitioning = True
+        slot.pending_device = pending_device
+
+    @classmethod
+    def _finish_transition(cls, slot: _ModelSlot) -> None:
+        prev = cls._slot_state(slot)
+        if slot.model is None:
+            target, action = "unloaded", "load_failed"
+        elif is_gpu_device(slot.resident_device):
+            if slot.draining_waiters > 0:
+                target, action = "draining", "ready_draining"
+            else:
+                target, action = "resident_gpu", "ready_gpu"
+        else:
+            target, action = "resident_cpu", "ready_cpu"
+        GPU_SLOT_MACHINE.validate_transition(prev, target, action=action)
+        slot.transitioning = False
+        slot.pending_device = None
+
     def register_model(
         self,
         slot_name: str,
@@ -634,6 +675,20 @@ class GPUModelCoordinator:
             eff_dtype = inferred_dtype
         with self._cond:
             slot = self._get_slot(slot_name)
+            if not slot.transitioning:
+                prev = self._slot_state(slot)
+                if model is None:
+                    if prev != "unloaded":
+                        GPU_SLOT_MACHINE.validate_transition(prev, "unloaded", action="unregister")
+                else:
+                    next_dev = eff_dev if eff_dev is not None else slot.resident_device
+                    if is_gpu_device(next_dev):
+                        if not (slot.draining_waiters > 0 and prev == "draining"):
+                            GPU_SLOT_MACHINE.validate_transition(prev, "resident_gpu", action="register_resident")
+                            if slot.draining_waiters > 0:
+                                GPU_SLOT_MACHINE.validate_transition("resident_gpu", "draining", action="mark_draining")
+                    else:
+                        GPU_SLOT_MACHINE.validate_transition(prev, "resident_cpu", action="register_resident")
             slot.model = model
             if eff_dev is not None:
                 slot.resident_device = eff_dev
@@ -648,7 +703,9 @@ class GPUModelCoordinator:
             slot = self._slots.get(slot_name)
             if slot is None:
                 return
-            if model is None or slot.model is model:
+            if slot.model is not None and (model is None or slot.model is model):
+                if not slot.transitioning:
+                    GPU_SLOT_MACHINE.validate_transition(self._slot_state(slot), "unloaded", action="unregister")
                 slot.model = None
                 slot.resident_device = None
                 slot.resident_dtype = None
@@ -700,8 +757,7 @@ class GPUModelCoordinator:
                     and not slot.transitioning
                     and is_torch_model(slot.model)
                 ):
-                    slot.transitioning = True
-                    slot.pending_device = "cpu"
+                    self._begin_transition(slot, "cpu", evict=True)
                     to_offload.append(slot)
 
         offloaded_any = False
@@ -716,8 +772,7 @@ class GPUModelCoordinator:
                     if moved_ok:
                         slot.resident_device = "cpu"
                         offloaded_any = True
-                    slot.transitioning = False
-                    slot.pending_device = None
+                    self._finish_transition(slot)
                     self._cond.notify_all()
 
         if offloaded_any or _cuda_is_available(_import_torch()):
@@ -731,8 +786,7 @@ class GPUModelCoordinator:
             self._cond.notify_all()
             while slot.transitioning or slot.busy > 0:
                 self._cond.wait(timeout=0.25)
-            slot.transitioning = True
-            slot.pending_device = "cpu"
+            self._begin_transition(slot, "cpu")
 
         try:
             if is_torch_model(model):
@@ -743,8 +797,7 @@ class GPUModelCoordinator:
                 slot.model = model
                 slot.resident_device = "cpu"
                 slot.resident_dtype = "float32"
-                slot.transitioning = False
-                slot.pending_device = None
+                self._finish_transition(slot)
                 slot.busy += 1
                 self._cond.notify_all()
         return ("cpu", "float32")
@@ -777,8 +830,7 @@ class GPUModelCoordinator:
                 if slot.busy > 0:
                     self._cond.wait(timeout=0.25)
                     continue
-                slot.transitioning = True
-                slot.pending_device = "cpu"
+                self._begin_transition(slot, "cpu")
                 break
 
         try:
@@ -795,8 +847,7 @@ class GPUModelCoordinator:
                 on_model_ready(model, "cpu", "float32")
         except BaseException:
             with self._cond:
-                slot.transitioning = False
-                slot.pending_device = None
+                self._finish_transition(slot)
                 self._cond.notify_all()
             raise
 
@@ -804,8 +855,7 @@ class GPUModelCoordinator:
             slot.model = model
             slot.resident_device = "cpu"
             slot.resident_dtype = "float32"
-            slot.transitioning = False
-            slot.pending_device = None
+            self._finish_transition(slot)
             slot.busy += 1
             self._cond.notify_all()
         return (model, "cpu", "float32")
@@ -959,17 +1009,36 @@ class GPUModelCoordinator:
                             )
                             fallback_cpu = True
                             break
-                        slot.transitioning = True
-                        slot.pending_device = target_device
+                        self._begin_transition(slot, target_device)
                         to_evict = []
                         break
 
                     for other in candidates:
                         if other not in marked_draining:
+                            if (
+                                other.draining_waiters == 0
+                                and not other.transitioning
+                                and other.model is not None
+                                and is_gpu_device(other.resident_device)
+                            ):
+                                GPU_SLOT_MACHINE.validate_transition(
+                                    self._slot_state(other), "draining", action="mark_draining"
+                                )
                             other.draining_waiters += 1
                             marked_draining.append(other)
 
                     if all(not other.transitioning and other.busy == 0 for other in candidates):
+                        slot_prev = self._slot_state(slot)
+                        slot_action = (
+                            "evict_to_cpu"
+                            if (slot_prev == "draining" and not is_gpu_device(target_device))
+                            else "load_or_move"
+                        )
+                        GPU_SLOT_MACHINE.validate_transition(slot_prev, "transitioning", action=slot_action)
+                        for other in candidates:
+                            GPU_SLOT_MACHINE.validate_transition(
+                                self._slot_state(other), "transitioning", action="evict_to_cpu"
+                            )
                         slot.transitioning = True
                         slot.pending_device = target_device
                         for other in candidates:
@@ -992,6 +1061,15 @@ class GPUModelCoordinator:
             finally:
                 if marked_draining:
                     for other in marked_draining:
+                        if (
+                            other.draining_waiters == 1
+                            and not other.transitioning
+                            and other.model is not None
+                            and is_gpu_device(other.resident_device)
+                        ):
+                            GPU_SLOT_MACHINE.validate_transition(
+                                self._slot_state(other), "resident_gpu", action="drain_cancelled"
+                            )
                         other.draining_waiters = max(0, other.draining_waiters - 1)
                     self._cond.notify_all()
 
@@ -1037,8 +1115,7 @@ class GPUModelCoordinator:
                         with self._cond:
                             if moved_ok:
                                 other.resident_device = "cpu"
-                            other.transitioning = False
-                            other.pending_device = None
+                            self._finish_transition(other)
                             if other in remaining_evict:
                                 remaining_evict.remove(other)
                             self._cond.notify_all()
@@ -1107,10 +1184,8 @@ class GPUModelCoordinator:
         except BaseException:
             with self._cond:
                 for leftover in remaining_evict:
-                    leftover.transitioning = False
-                    leftover.pending_device = None
-                slot.transitioning = False
-                slot.pending_device = None
+                    self._finish_transition(leftover)
+                self._finish_transition(slot)
                 self._cond.notify_all()
             raise
 
@@ -1118,8 +1193,7 @@ class GPUModelCoordinator:
             slot.model = model
             slot.resident_device = active_device
             slot.resident_dtype = active_dtype
-            slot.transitioning = False
-            slot.pending_device = None
+            self._finish_transition(slot)
             slot.busy += 1
             self._cond.notify_all()
 
@@ -1141,8 +1215,7 @@ class GPUModelCoordinator:
                 and is_cuda_device(slot.resident_device)
                 and is_torch_model(slot.model)
             ):
-                slot.transitioning = True
-                slot.pending_device = "cpu"
+                self._begin_transition(slot, "cpu", evict=True)
                 offload_model = slot.model
             else:
                 self._cond.notify_all()
@@ -1162,8 +1235,7 @@ class GPUModelCoordinator:
                 with self._cond:
                     if moved_ok:
                         slot.resident_device = "cpu"
-                    slot.transitioning = False
-                    slot.pending_device = None
+                    self._finish_transition(slot)
                     self._cond.notify_all()
 
 

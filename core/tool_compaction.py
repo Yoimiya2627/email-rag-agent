@@ -86,6 +86,143 @@ def revalidate_restored_evidence(context, *, loader=None):
     context.context_metrics['restored_evidence_invalidated'] = context.context_metrics.get('restored_evidence_invalidated', 0) + len(invalid)
 
 
+def _dedup_coverage_rows(rows):
+    deduped = []
+    seen = set()
+    for row in rows:
+        key = json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(',', ':'), default=str)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(row)
+    return deduped
+
+
+def _collapse_ws(text: str) -> str:
+    return ' '.join(text.split())
+
+
+def _format_item_previews(items: list, *, max_chars: int) -> str:
+    parts = []
+    used = 0
+    for row in items:
+        if not isinstance(row, dict):
+            continue
+        email_id = row.get('email_id')
+        turn_id = row.get('turn_id')
+        if isinstance(email_id, str) and email_id:
+            meta = row.get('metadata') if isinstance(row.get('metadata'), dict) else {}
+            subject = row.get('subject') or meta.get('subject') or ''
+            subject_clean = _collapse_ws(str(subject))[:30] if subject else ''
+            entry = f'{email_id}:{subject_clean}' if subject_clean else email_id
+        elif isinstance(turn_id, str) and turn_id:
+            entry = f'turn:{turn_id}'
+        else:
+            continue
+        sep = 2 if parts else 0
+        if used + sep + len(entry) > max_chars:
+            if not parts:
+                parts.append(entry[:max_chars])
+            break
+        parts.append(entry)
+        used += sep + len(entry)
+    return '; '.join(parts)
+
+
+def _build_compact_preview(result: dict, *, max_chars: int = 280) -> str:
+    """Build a short non-authoritative index hint so the model remembers compacted calls."""
+    if not isinstance(result, dict):
+        return ''
+    data = result.get('data')
+    if isinstance(data, str):
+        text = _collapse_ws(data)[:200]
+        candidates = result.get('candidate_sources')
+        if isinstance(candidates, list) and candidates:
+            ids = []
+            seen = set()
+            for row in candidates:
+                eid = row.get('email_id') if isinstance(row, dict) else None
+                if isinstance(eid, str) and eid and eid not in seen:
+                    seen.add(eid)
+                    ids.append(eid)
+            if ids:
+                suffix = ' | sources:' + ','.join(ids)
+                if len(text) + len(suffix) <= max_chars:
+                    return text + suffix
+                if max_chars - len(text) > len(' | sources:') + 4:
+                    return (text + suffix)[:max_chars]
+        return text[:max_chars]
+    if isinstance(data, list):
+        return _format_item_previews(data, max_chars=max_chars)[:max_chars]
+    if isinstance(data, dict):
+        page_kind = data.get('page_kind')
+        if page_kind == 'search_candidates' and isinstance(data.get('items'), list):
+            items_preview = _format_item_previews(data['items'], max_chars=max_chars - 8)
+            if items_preview:
+                return ('search: ' + items_preview)[:max_chars]
+        if page_kind == 'thread_metadata' and isinstance(data.get('items'), list):
+            tid = str(data.get('thread_id') or '')[:40]
+            prefix = f'thread {tid}: ' if tid else 'thread: '
+            items_preview = _format_item_previews(data['items'], max_chars=max(20, max_chars - len(prefix)))
+            if items_preview:
+                return (prefix + items_preview)[:max_chars]
+        if page_kind == 'email_text' or (isinstance(data.get('email_id'), str) and data.get('email_id')):
+            eid = str(data.get('email_id') or '')
+            subject = _collapse_ws(str(data.get('subject') or ''))[:30]
+            chunks = data.get('chunks')
+            body = ''
+            if isinstance(chunks, list) and chunks and isinstance(chunks[0], dict):
+                body = str(chunks[0].get('content') or '')
+            elif isinstance(data.get('body'), str):
+                body = data['body']
+            body_head = _collapse_ws(body)[:180]
+            header = f'{eid}:{subject}' if subject else eid
+            if header and body_head:
+                return f'{header} | {body_head}'[:max_chars]
+            return (header or body_head)[:max_chars]
+        if 'total_emails' in data:
+            parts = [f"total_emails={data.get('total_emails')}"]
+            top = data.get('top5_senders')
+            if isinstance(top, list) and top:
+                senders = [
+                    f"{row.get('sender')}({row.get('count')})"
+                    for row in top[:3]
+                    if isinstance(row, dict) and row.get('sender') is not None
+                ]
+                if senders:
+                    parts.append('top=' + ','.join(senders))
+            return '; '.join(parts)[:max_chars]
+        if isinstance(data.get('items'), list):
+            items_preview = _format_item_previews(data['items'], max_chars=max_chars)
+            if items_preview:
+                return items_preview[:max_chars]
+        if isinstance(data.get('text'), str) and data['text'].strip():
+            return _collapse_ws(data['text'])[:min(200, max_chars)]
+    return ''
+
+
+def _encode_compacted_stub(value: dict, preview: str, original_len: int) -> str | None:
+    if preview:
+        preview = preview[:280]
+        encoded = json.dumps({**value, 'compact_preview': preview}, ensure_ascii=False, separators=(',', ':'))
+        if len(encoded) < original_len:
+            return encoded
+        base_encoded = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+        if len(base_encoded) >= original_len:
+            return None
+        budget = original_len - len(base_encoded) - len(',"compact_preview":""') - 1
+        if budget >= 20:
+            shrunk = preview[:budget]
+            while shrunk:
+                encoded = json.dumps({**value, 'compact_preview': shrunk}, ensure_ascii=False, separators=(',', ':'))
+                if len(encoded) < original_len:
+                    return encoded
+                step = max(1, len(encoded) - original_len + 1)
+                shrunk = shrunk[:-step] if step < len(shrunk) else ''
+        return base_encoded
+    base_encoded = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+    return base_encoded if len(base_encoded) < original_len else None
+
+
 def compact_tool_messages(messages, context, *, history_message_count=0, keep_groups=1):
     """Never remove calls, user text, pending actions, or backend execution state.
 
@@ -94,6 +231,7 @@ def compact_tool_messages(messages, context, *, history_message_count=0, keep_gr
     """
     if not context.tool_result_store or not context.tool_result_refs:
         return messages
+    from agents.tool_registry import TOOL_REGISTRY
     groups = []
     index = 2 + history_message_count
     while index < len(messages):
@@ -106,7 +244,8 @@ def compact_tool_messages(messages, context, *, history_message_count=0, keep_gr
         end = index + 1
         results = []
         while end < len(messages) and messages[end].get('role') == 'tool':
-            results.append(messages[end]); end += 1
+            results.append(messages[end])
+            end += 1
         if not ids or len(set(ids)) != len(ids) or [str(row.get('tool_call_id', '')) for row in results] != ids:
             # No compaction crosses an unresolved protocol boundary.
             break
@@ -115,16 +254,24 @@ def compact_tool_messages(messages, context, *, history_message_count=0, keep_gr
             decoded = [json.loads(row.get('content', '{}')) for row in results]
         except (ValueError, TypeError):
             break
-        if any(row.get('status') != 'success' or row.get('side_effect_state', 'none') != 'none' for row in decoded):
+        if any(not isinstance(row, dict) for row in decoded):
             break
         # Risk classification comes from the trusted local registry, not result text.
-        from agents.tool_registry import TOOL_REGISTRY
         if any(call.get('function', {}).get('name') not in TOOL_REGISTRY or
                TOOL_REGISTRY[call['function']['name']].risk_level != 'low' for call in calls):
             break
+        if any(row.get('side_effect_state', 'none') != 'none' for row in decoded):
+            break
+        if any(row.get('status') not in {'success', 'error'} for row in decoded):
+            break
+        if any(row.get('status') == 'error' for row in decoded):
+            # Low-risk read-only errors have no side effects; keep them verbatim
+            # without preventing compaction of subsequent successful read-only groups.
+            index = end
+            continue
         groups.append((index, end, ids, decoded))
         index = end
-    selected = groups[:-keep_groups] if keep_groups else groups
+    selected = groups[:-keep_groups] if keep_groups > 0 else groups
     if not selected:
         return messages
     scope = trusted_result_scope(context)
@@ -157,9 +304,11 @@ def compact_tool_messages(messages, context, *, history_message_count=0, keep_gr
                     for child in item:
                         rows.extend(coverage_rows(child))
                 return rows
-            value['source_coverage'] = coverage_rows(result)
-            encoded = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
-            if len(encoded) < len(output[offset]['content']):
+            value['source_coverage'] = _dedup_coverage_rows(coverage_rows(result))
+            encoded = _encode_compacted_stub(
+                value, _build_compact_preview(result), len(output[offset]['content'])
+            )
+            if encoded is not None:
                 output[offset]['content'] = encoded
                 replaced += 1
     context.context_metrics['compacted_tool_results'] = context.context_metrics.get('compacted_tool_results', 0) + replaced

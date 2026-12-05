@@ -52,6 +52,10 @@ class EvidenceCursorError(ValueError):
     """A cursor expired or does not belong to this exact search snapshot."""
 
 
+class InvalidPageOffsetError(ValueError):
+    """The requested page start offset exceeds the available text or item length."""
+
+
 def _integer(value, name, minimum=0, maximum=100000000):
     if type(value) is not int or not minimum <= value <= maximum:
         raise ValueError(f"invalid {name}")
@@ -109,7 +113,7 @@ def _read_email_page(email, *, chunk_id=None, start=0, limit=1200,
     else:
         text = email.get("body", "")
     if start > len(text):
-        raise ValueError("start exceeds indexed text length")
+        raise InvalidPageOffsetError("start exceeds indexed text length")
     meta = chunks[0].get("metadata", {}) if chunks else email
     if chunk_id is not None:
         ref = evidence_reference(chunks[0])
@@ -386,7 +390,7 @@ def read_thread_evidence(thread_id, *, start=0, limit=10, source_version=None, m
             return float("-inf")
     ordered = sorted(selected.values(), key=lambda row: (date_key(row), row["email_id"]))
     if start > len(ordered):
-        raise ValueError("start exceeds thread metadata length")
+        raise InvalidPageOffsetError("start exceeds thread metadata length")
     message_ids = {row["message_id"] for row in ordered if row["message_id"]}
     for row in ordered:
         row["reply_parent_present_in_index"] = row["in_reply_to"] in message_ids if row["in_reply_to"] else None

@@ -1,5 +1,6 @@
 """Transport-independent response handling. Failed output is display-only."""
 from core.model_outcomes import display_text, outcome_metadata
+from core.state_machines import AGENT_RUN_COMMITTABLE_STATES
 
 
 def response_metadata(response) -> dict:
@@ -15,7 +16,7 @@ def response_metadata(response) -> dict:
 def can_commit_answer(answer: str, metadata: dict) -> bool:
     return (bool(str(answer).strip())
             and metadata.get('completion_status', 'complete') == 'complete'
-            and metadata.get('status', 'success') in {'success', 'approval_required'})
+            and metadata.get('status', 'success') in AGENT_RUN_COMMITTABLE_STATES)
 
 
 def finalize_response(response):

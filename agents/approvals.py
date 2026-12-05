@@ -21,6 +21,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 import config.settings as cfg
+from core.state_machines import (
+    APPROVAL_MACHINE,
+    APPROVAL_STATUS_TO_EXECUTION_STATE,
+    APPROVAL_UNCERTAIN_STATES,
+)
 
 
 _APPROVAL_SCHEMA_LOCK = threading.Lock()
@@ -210,6 +215,20 @@ class _ApprovalSQLitePool:
             except Exception:
                 pass
 
+    def close_idle(self) -> None:
+        stale = []
+        with self._lock:
+            for tid in list(self._conns):
+                entry = self._conns.get(tid)
+                if entry is not None and entry[2] == 0:
+                    self._conns.pop(tid, None)
+                    stale.append(entry[0])
+        for conn in stale:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def close(self) -> None:
         _close_approval_conns(self._lock, self._conns)
 
@@ -231,7 +250,17 @@ class ApprovalStore:
         self.ttl_seconds = _valid_ttl(getattr(cfg, "APPROVAL_TTL_SECONDS", 86400) if ttl_seconds is None else ttl_seconds)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._pool = _ApprovalSQLitePool(self.db_path, timeout=30.0, owner=self)
-        self._initialize()
+        try:
+            self._initialize()
+        except BaseException:
+            self._pool.close()
+            raise
+
+    def close_thread(self) -> None:
+        self._pool.close_thread()
+
+    def close_idle(self) -> None:
+        self._pool.close_idle()
 
     def close(self) -> None:
         self._pool.close()
@@ -314,8 +343,7 @@ class ApprovalStore:
             created = _parse_timestamp(item.get("created_at"), time.time())
             updated = _parse_timestamp(item.get("updated_at"), created)
             status = item.get("status", "pending")
-            states = {"pending": "not_started", "approved": "succeeded", "rejected": "not_started",
-                      "expired": "not_started", "failed": "not_started", "executing": "executing", "unknown": "unknown"}
+            states = APPROVAL_STATUS_TO_EXECUTION_STATE
             if status not in states or status == "executing":
                 status = "unknown"
             result = item.get("result")
@@ -498,9 +526,11 @@ class ApprovalStore:
             else:
                 _, actual_hash = _payload(row["action_type"], json.loads(row["payload_json"]))
                 if actual_hash != row["payload_hash"]:
+                    APPROVAL_MACHINE.validate_transition(row["status"], "failed", action="payload_integrity_failed")
                     connection.execute("UPDATE approvals SET status='failed',error_code='payload_integrity',updated_at=? WHERE approval_id=?", (time.time(), approval_id))
                     conflict = "approval payload integrity check failed"
                 else:
+                    APPROVAL_MACHINE.validate_transition(row["status"], "executing", action="approve")
                     connection.execute("UPDATE approvals SET status='executing',execution_state='executing',claim_token=?, "
                                        "reviewer=?,review_note=?,updated_at=? WHERE approval_id=? AND status='pending'",
                                        (claim_token, reviewer, note, time.time(), approval_id))
@@ -526,6 +556,7 @@ class ApprovalStore:
             raise
 
     def _complete(self, approval_id: str, owner_id: str, claim_token: str, result: dict[str, Any]) -> dict[str, Any]:
+        APPROVAL_MACHINE.validate_transition("executing", "approved", action="complete")
         with self._transaction() as connection:
             updated = connection.execute("UPDATE approvals SET status='approved',execution_state='succeeded',result_json=?, "
                                          "updated_at=?,claim_token=NULL WHERE approval_id=? AND status='executing' AND claim_token=?",
@@ -537,12 +568,15 @@ class ApprovalStore:
     def _record_failure(self, approval_id: str, claim_token: str, error: BaseException,
                         observed_result: dict[str, Any] | None = None) -> None:
         precondition = isinstance(error, ApprovalPreconditionError)
+        target_status = "failed" if precondition else "unknown"
+        action = "precondition_failed" if precondition else "mark_unknown"
+        APPROVAL_MACHINE.validate_transition("executing", target_status, action=action)
         try:
             with self._transaction() as connection:
                 connection.execute("UPDATE approvals SET status=?,execution_state=?,error_code=?,updated_at=?,claim_token=NULL, "
                                    "result_json=COALESCE(?,result_json) "
                                    "WHERE approval_id=? AND status='executing' AND claim_token=?",
-                                   ("failed" if precondition else "unknown", "not_started" if precondition else "unknown",
+                                   (target_status, APPROVAL_STATUS_TO_EXECUTION_STATE[target_status],
                                     "precondition_failed" if precondition else "reconciliation_required", time.time(),
                                     _json(observed_result) if observed_result is not None else None, approval_id, claim_token))
         except Exception:
@@ -561,6 +595,7 @@ class ApprovalStore:
             if row["status"] != "pending":
                 conflict = f"approval is {row['status']}; cannot reject"
             else:
+                APPROVAL_MACHINE.validate_transition(row["status"], "rejected", action="reject")
                 connection.execute("UPDATE approvals SET status='rejected',execution_state='not_started',reviewer=?,review_note=?, "
                                    "result_json=?,updated_at=? WHERE approval_id=? AND status='pending'",
                                    (reviewer, note, _json({"mode": "blocked_by_human", "sent": False}), time.time(), approval_id))
@@ -601,16 +636,17 @@ class ApprovalStore:
             row = self._find(connection, approval_id, owner_id)
             if not expected_payload_hash or row['payload_hash'] != expected_payload_hash:
                 raise ValueError('approval payload does not match the reviewed content')
-            if row['status'] not in {'executing', 'unknown'}:
+            if row['status'] not in APPROVAL_UNCERTAIN_STATES:
                 raise ValueError(f"approval is {row['status']}; only uncertain outcomes can be reconciled")
             observed = json.loads(row['result_json']) if row['result_json'] else {}
             if outcome == 'not_executed' and isinstance(observed, dict) and observed.get('draft_id'):
                 raise ValueError('a remote draft was already observed; reconcile its success instead')
-            status, execution_state, error_code = {
-                'succeeded': ('approved', 'succeeded', None),
-                'not_executed': ('failed', 'not_started', 'manually_confirmed_not_executed'),
-                'unresolved': ('unknown', 'unknown', 'reconciliation_required'),
+            status, execution_state, error_code, action_name = {
+                'succeeded': ('approved', 'succeeded', None, 'reconcile_succeeded'),
+                'not_executed': ('failed', 'not_started', 'manually_confirmed_not_executed', 'reconcile_not_executed'),
+                'unresolved': ('unknown', 'unknown', 'reconciliation_required', 'reconcile_unresolved'),
             }[outcome]
+            APPROVAL_MACHINE.validate_transition(row['status'], status, action=action_name)
             now = time.time()
             connection.execute("""INSERT INTO approval_reconciliations
                 (approval_id,owner_id,outcome,evidence,reviewer,execution_stopped,created_at,result_json)

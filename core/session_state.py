@@ -1,10 +1,15 @@
 """Versioned, session-scoped task memory. Derived records confer no authority."""
-import hashlib
 import json
 import re
 import sqlite3
-import uuid
 from datetime import datetime, timezone
+
+from core.state_machines import (
+    CONTEXT_EVENT_CHANGE_MACHINE,
+    SEMANTIC_SUMMARY_MACHINE,
+    TASK_FACT_MACHINE,
+    TASK_FACT_WRITABLE_STATES,
+)
 
 
 def now():
@@ -83,7 +88,8 @@ class ContextRepositoryMixin:
                 try:
                     pending=db.execute('SELECT t.seq,length(t.query)+length(t.answer) AS chars FROM session_turns t LEFT JOIN history_documents d ON d.seq=t.seq WHERE d.seq IS NULL ORDER BY t.seq LIMIT 100').fetchall()
                 except sqlite3.OperationalError as exc:
-                    if 'interrupt' not in str(exc).lower():raise
+                    if 'interrupt' not in str(exc).lower():
+                        raise
                     pending=[]
                     self.history_index_degraded='migration_scan_time_budget_exhausted'
                 finally:
@@ -91,7 +97,8 @@ class ContextRepositoryMixin:
                 total=0
                 to_migrate=[]
                 for item in pending:
-                    if total+item['chars']>2_000_000:break
+                    if total+item['chars']>2_000_000:
+                        break
                     to_migrate.append(item)
                     total+=item['chars']
                 if to_migrate:
@@ -99,14 +106,17 @@ class ContextRepositoryMixin:
                     rows_by_seq={r['seq']:r for r in db.execute('SELECT * FROM session_turns WHERE seq IN ('+placeholders+')',[item['seq'] for item in to_migrate])}
                     for item in to_migrate:
                         row=rows_by_seq.get(item['seq'])
-                        if row is None:continue
+                        if row is None:
+                            continue
                         db.execute('SAVEPOINT migrate_history_index')
                         try:
                             index_turn(db,row)
                             db.execute('RELEASE migrate_history_index')
                         except (sqlite3.OperationalError,ValueError) as exc:
-                            db.execute('ROLLBACK TO migrate_history_index');db.execute('RELEASE migrate_history_index')
-                            if any(word in str(exc).lower() for word in ('disk','readonly','locked','i/o','malformed')):raise
+                            db.execute('ROLLBACK TO migrate_history_index')
+                            db.execute('RELEASE migrate_history_index')
+                            if any(word in str(exc).lower() for word in ('disk','readonly','locked','i/o','malformed')):
+                                raise
                             db.execute('INSERT OR REPLACE INTO history_index_failures VALUES (?,?,?)',(row['seq'],type(exc).__name__,now()))
                             self.history_index_degraded=type(exc).__name__
             except sqlite3.OperationalError as exc:
@@ -142,6 +152,7 @@ class ContextRepositoryMixin:
     def _bump_context(self, db, identity, *, invalidate=True):
         db.execute('UPDATE sessions SET revision=revision+1,updated_at=? WHERE owner_id=? AND session_id=?',(now(),*identity))
         if invalidate:
+            SEMANTIC_SUMMARY_MACHINE.validate_transition('valid', 'stale', action='invalidate')
             db.execute('UPDATE semantic_summaries SET status="stale" WHERE owner_id=? AND session_id=? AND status="valid"',identity)
         db.execute('UPDATE session_epochs SET revision=(SELECT revision FROM sessions WHERE owner_id=? AND session_id=?) WHERE owner_id=? AND session_id=?',(*identity,*identity))
         return db.execute('SELECT revision FROM sessions WHERE owner_id=? AND session_id=?',identity).fetchone()[0]
@@ -189,7 +200,7 @@ class ContextRepositoryMixin:
         _key(owner_id,key)
         if explicit_user is not True and status!='candidate':
             raise PermissionError('task facts require an explicit user action')
-        if scope not in {'task','session'} or status not in {'active','candidate','revoked'} or kind not in {'fact','constraint'} or type(expected_version) is not int or expected_version<0:
+        if scope not in {'task','session'} or status not in TASK_FACT_WRITABLE_STATES or kind not in {'fact','constraint'} or type(expected_version) is not int or expected_version<0:
             raise ValueError('invalid fact update')
         encoded=json.dumps(value,ensure_ascii=False,allow_nan=False)
         if len(encoded)>8000:
@@ -202,15 +213,32 @@ class ContextRepositoryMixin:
             if not source or not source[0].strip():
                 raise KeyError('source user turn not found')
             params=(*identity,task_id,scope,key)
-            old=db.execute('SELECT max(version) FROM context_facts WHERE owner_id=? AND session_id=? AND task_id=? AND scope=? AND fact_key=?',params).fetchone()[0] or 0
+            old_row=db.execute('SELECT version,status FROM context_facts WHERE owner_id=? AND session_id=? AND task_id=? AND scope=? AND fact_key=? ORDER BY version DESC LIMIT 1',params).fetchone()
+            old=old_row['version'] if old_row is not None else 0
+            old_status=old_row['status'] if old_row is not None else None
             if old!=expected_version:
                 raise SessionConflictError('task fact changed; inspect its current version')
             # Pending candidates never displace confirmed facts. A confirmed
             # replacement supersedes every prior active/candidate version.
             if status!='candidate':
+                prior_statuses = [
+                    row[0]
+                    for row in db.execute(
+                        'SELECT DISTINCT status FROM context_facts WHERE owner_id=? AND session_id=? AND task_id=? AND scope=? AND fact_key=? AND status IN ("active","candidate")',
+                        params,
+                    )
+                ]
+                for prior_status in prior_statuses:
+                    TASK_FACT_MACHINE.validate_transition(prior_status, 'superseded', action='supersede')
+                if old_status is not None:
+                    if status == 'active':
+                        TASK_FACT_MACHINE.validate_transition(old_status, 'active', action='set_fact')
+                    elif status == 'revoked':
+                        TASK_FACT_MACHINE.validate_transition(old_status, 'revoked', action='revoke')
                 db.execute('UPDATE context_facts SET status="superseded" WHERE owner_id=? AND session_id=? AND task_id=? AND scope=? AND fact_key=? AND status IN ("active","candidate")',params)
             if status in {'active','revoked'}:
-                db.execute('UPDATE context_event_changes SET status="resolved" WHERE owner_id=? AND session_id=? AND fact_key=? AND event_id IN (SELECT event_id FROM context_events WHERE owner_id=? AND session_id=? AND task_id=?)',(*identity,key,*identity,task_id))
+                CONTEXT_EVENT_CHANGE_MACHINE.validate_transition('active', 'resolved', action='resolve_by_fact_update')
+                db.execute('UPDATE context_event_changes SET status="resolved" WHERE owner_id=? AND session_id=? AND fact_key=? AND status="active" AND event_id IN (SELECT event_id FROM context_events WHERE owner_id=? AND session_id=? AND task_id=?)',(*identity,key,*identity,task_id))
             stamp=now()
             db.execute('INSERT INTO context_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                        (*identity,task_id,scope,key,old+1,status,kind,encoded,source_turn_id,source[0],stamp))
@@ -226,8 +254,12 @@ class ContextRepositoryMixin:
         legacy=db.execute('SELECT * FROM task_facts WHERE owner_id=? AND session_id=? ORDER BY fact_key,version',identity).fetchall() if not rows and task_id=='default' else []
         values=[]
         for row in rows:
-            item=dict(row); item['key']=item.pop('fact_key'); item['value']=json.loads(item['value'])
-            item.pop('owner_id');item.pop('session_id');item['authority']='user_note_not_execution_permission'
+            item=dict(row)
+            item['key']=item.pop('fact_key')
+            item['value']=json.loads(item['value'])
+            item.pop('owner_id')
+            item.pop('session_id')
+            item['authority']='user_note_not_execution_permission'
             if include_history or item['status']=='active' or (include_candidates and item['status']=='candidate'):
                 values.append(item)
         if legacy:
@@ -257,7 +289,8 @@ class ContextRepositoryMixin:
         Ambiguous corrections remain events and cannot establish a new fact.
         """
         from core.session_repository import _key,SessionConflictError
-        identity=_key(owner_id,session_id);_key(owner_id,request_id)
+        identity=_key(owner_id,session_id)
+        _key(owner_id,request_id)
         if not isinstance(text,str) or not text.strip() or len(text)>200000:
             raise ValueError('invalid current request')
         correction=bool(re.search(r'改为|改成|更正|取消|撤销|不要再|不再|换个任务|新任务|instead|correction|no longer|revoke|cancel',text,re.I))
@@ -265,7 +298,8 @@ class ContextRepositoryMixin:
             db.execute('BEGIN IMMEDIATE')
             old=db.execute('SELECT * FROM context_events WHERE owner_id=? AND session_id=? AND event_id=?',(*identity,request_id)).fetchone()
             if old:
-                if old['text']!=text: raise SessionConflictError('request ID already has different text')
+                if old['text']!=text:
+                    raise SessionConflictError('request ID already has different text')
                 event=dict(old)
                 event['event_revision']=event['revision']
                 event['revision']=self._require_session(db,identity,expected_revision)
@@ -285,9 +319,11 @@ class ContextRepositoryMixin:
                     words=[key]+aliases.get(key.casefold(),[])
                     if any(word.casefold() in text.casefold() for word in words):
                         affected.add(key)
+                        TASK_FACT_MACHINE.validate_transition('active', 'superseded', action='supersede')
                         db.execute('UPDATE context_facts SET status="superseded" WHERE owner_id=? AND session_id=? AND (task_id=? OR scope="session") AND fact_key=? AND kind="constraint" AND status="active"',(*identity,task_id,key))
                 for key in affected:
-                    db.execute('UPDATE context_event_changes SET status="superseded" WHERE owner_id=? AND session_id=? AND fact_key=? AND event_id IN (SELECT event_id FROM context_events WHERE owner_id=? AND session_id=? AND task_id=?)',(*identity,key,*identity,task_id))
+                    CONTEXT_EVENT_CHANGE_MACHINE.validate_transition('active', 'superseded', action='supersede_by_correction')
+                    db.execute('UPDATE context_event_changes SET status="superseded" WHERE owner_id=? AND session_id=? AND fact_key=? AND status="active" AND event_id IN (SELECT event_id FROM context_events WHERE owner_id=? AND session_id=? AND task_id=?)',(*identity,key,*identity,task_id))
                     db.execute('INSERT INTO context_event_changes VALUES (?,?,?,?,?,?)',(*identity,request_id,key,'active',db.execute('SELECT coalesce(max(seq),0) FROM session_turns WHERE owner_id=? AND session_id=?',identity).fetchone()[0]))
         return {'event_id':request_id,'task_id':task_id,'event_type':kind,'text':text,'revision':revision}
 
@@ -305,7 +341,9 @@ class ContextRepositoryMixin:
             active=db.execute(projection+'AND '+active_predicate+' ORDER BY e.revision DESC LIMIT 101',(*identity,task_id)).fetchall()
             inactive=db.execute(projection+'AND e.event_type="current_user_correction" AND NOT '+active_predicate+' ORDER BY e.revision DESC LIMIT 20',(*identity,task_id)).fetchall()
             ordinary=db.execute(projection+'AND e.event_type="current_user_request" ORDER BY e.revision DESC LIMIT 5',(*identity,task_id)).fetchall()
-            events=[];required_omissions=[];event_chars=0
+            events=[]
+            required_omissions=[]
+            event_chars=0
             if len(active)>100:
                 required_omissions.append({'material_id':'active_user_events','reason':'active_user_event_count_limit',
                     'required':True,'limit':100,'omitted_count_at_least':len(active)-100})
@@ -381,13 +419,20 @@ class ContextRepositoryMixin:
         with self._connect() as db:
             db.execute('BEGIN IMMEDIATE')
             rows=db.execute('SELECT seq,length(query)+length(answer) AS chars FROM session_turns WHERE seq>? ORDER BY seq LIMIT ?',(after,batch_size+1)).fetchall()
-            count=0;processed=0;size=0;last=after;deadline=time.monotonic()+1.0
+            count=0
+            processed=0
+            size=0
+            last=after
+            deadline=time.monotonic()+1.0
             to_index=[]
             for item in rows[:batch_size]:
                 if item['chars']>max_chars:
                     db.execute('INSERT OR REPLACE INTO history_index_failures VALUES (?,?,?)',(item['seq'],'document_exceeds_rebuild_budget',now()))
-                    last=item['seq'];processed+=1;continue
-                if size+item['chars']>max_chars or time.monotonic()>deadline:break
+                    last=item['seq']
+                    processed+=1
+                    continue
+                if size+item['chars']>max_chars or time.monotonic()>deadline:
+                    break
                 to_index.append(item)
                 size+=item['chars']
             if to_index:
@@ -399,10 +444,13 @@ class ContextRepositoryMixin:
                         rows_by_seq[r['seq']]=r
                 for item in to_index:
                     row=rows_by_seq.get(item['seq'])
-                    if row is None:continue
+                    if row is None:
+                        continue
                     index_turn(db,row)
                     db.execute('DELETE FROM history_index_failures WHERE seq=?',(item['seq'],))
-                    count+=1;processed+=1;last=item['seq']
+                    count+=1
+                    processed+=1
+                    last=item['seq']
         return {'indexed_turns':count,'analyzer_version':'cjk-bigram-v1','has_more':processed<len(rows),
                 'next_after':last,'scan_chars':size,'degraded_reason':'rebuild_budget_exhausted' if count<len(rows) else None,'processed_turns':processed}
 
@@ -414,22 +462,28 @@ class ContextRepositoryMixin:
 
     def select_task(self, owner_id, session_id, *, task_id, expected_revision, explicit_user=False):
         from core.session_repository import _key
-        if explicit_user is not True: raise PermissionError('task selection requires explicit user action')
+        if explicit_user is not True:
+            raise PermissionError('task selection requires explicit user action')
         identity=_key(owner_id,session_id)
         with self._connect() as db:
-            db.execute('BEGIN IMMEDIATE');self._require_session(db,identity,expected_revision)
+            db.execute('BEGIN IMMEDIATE')
+            self._require_session(db,identity,expected_revision)
             row=db.execute('SELECT state FROM context_tasks WHERE owner_id=? AND session_id=? AND task_id=?',(*identity,task_id)).fetchone()
-            if row is None: raise KeyError('task not found')
+            if row is None:
+                raise KeyError('task not found')
             db.execute('UPDATE context_tasks SET active=0 WHERE owner_id=? AND session_id=?',identity)
             revision=self._bump_context(db,identity)
-            state=json.loads(row[0]);state['revision']=revision
+            state=json.loads(row[0])
+            state['revision']=revision
             db.execute('UPDATE context_tasks SET active=1,revision=?,state=? WHERE owner_id=? AND session_id=? AND task_id=?',(revision,json.dumps(state,ensure_ascii=False),*identity,task_id))
         return state
 
     def confirm_task_fact(self, owner_id, session_id, key, *, expected_version, source_turn_id, explicit_user=False, scope='task', task_id=None):
         candidates=self.task_facts(owner_id,session_id,include_history=True,task_id=task_id)
         fact=next((f for f in candidates if f['key']==key and f['version']==expected_version and f['scope']==scope and f['status']=='candidate'),None)
-        if fact is None: raise KeyError('candidate not found')
+        if fact is None:
+            raise KeyError('candidate not found')
+        TASK_FACT_MACHINE.validate_transition(fact['status'], 'active', action='confirm')
         return self.set_task_fact(owner_id,session_id,key,fact['value'],source_turn_id=source_turn_id,
             expected_version=expected_version,explicit_user=explicit_user,scope=scope,task_id=task_id,kind=fact['kind'])
 

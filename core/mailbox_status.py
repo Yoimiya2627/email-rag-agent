@@ -10,6 +10,7 @@ import time
 import config.settings as cfg
 from core.mail_accounts import get_data_dir
 from core.mail_capabilities import CHAT_SCOPE_EXPLANATION
+from core.state_machines import JOB_ALL_STATES
 
 
 @contextmanager
@@ -78,8 +79,7 @@ def _latest_job(owner, account_id, credential_version):
             ORDER BY updated DESC, created DESC, id DESC LIMIT 1''', (owner, account_id)).fetchone()
     if row is None:
         return {'state': 'no_record'}
-    allowed = {'queued', 'running', 'succeeded', 'failed', 'incomplete', 'cancelled', 'interrupted'}
-    return {'state': row['status'] if row['status'] in allowed else 'unavailable',
+    return {'state': row['status'] if row['status'] in JOB_ALL_STATES else 'unavailable',
             'updated': _timestamp(row['updated']),
             'current_authorization': row['credential_version'] == credential_version}
 

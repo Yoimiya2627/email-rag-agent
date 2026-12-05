@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import uuid
 from pathlib import Path
@@ -17,6 +16,7 @@ from agents.runtime import current_run, remaining_timeout
 from core.index_delta import verified_reuse_lookup
 from core.index_metrics import (add_count, current_metrics, index_operation,
                                measure_stage, set_outcome, timed_stage)
+from core.state_machines import INDEX_GENERATION_MACHINE
 
 _VALID_SCALAR_TYPES = frozenset({
     int, float,
@@ -389,6 +389,7 @@ def _resume_body(state, reuse):
             backend.invalidate_sidecar_caches()
             set_outcome("published")
             return state["source_chunk_count"]
+        INDEX_GENERATION_MACHINE.validate_transition(state["status"], "building")
         state["status"] = "building"
         if state["phase"] == "copy":
             if state["base_collection"] and not state["replace"]:
@@ -465,6 +466,7 @@ def _resume_body(state, reuse):
                 builder.abort()
                 raise
             state.update(metrics)
+            INDEX_GENERATION_MACHINE.validate_transition(state["status"], "ready", action="verify_and_publish")
             state["status"] = "ready"
             state["phase"] = "complete"
             # Check cancellation immediately before publication. No await/model
@@ -484,6 +486,8 @@ def _resume_body(state, reuse):
         # Persist a safe resume point, never exception text or body fragments.
         # Do not mutate a ready manifest after its hash may have been published.
         if state.get("status") != "ready":
+            if state.get("status") != "paused":
+                INDEX_GENERATION_MACHINE.validate_transition(state.get("status", "building"), "paused", action="pause_on_error")
             state["status"] = "paused"
             state["last_error_type"] = type(exc).__name__
             manifests.write_generation(state)
