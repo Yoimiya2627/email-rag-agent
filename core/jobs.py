@@ -17,6 +17,15 @@ import weakref
 from contextlib import contextmanager
 from pathlib import Path
 
+from core.state_machines import (
+    AGENT_RUN_COMMITTABLE_STATES,
+    JOB_ACTIVE_STATES,
+    JOB_FINISH_STATES,
+    JOB_MACHINE,
+    JOB_RECOVERABLE_STATES,
+    job_resume_block_reason,
+)
+
 
 _SCHEMA_CACHE_LOCK = threading.Lock()
 _SCHEMA_CACHE: set[tuple] = set()
@@ -356,11 +365,12 @@ class JobStore:
         for key in ('request', 'progress', 'checkpoint', 'result'):
             result[key] = json.loads(result[key]) if result[key] is not None else None
         result['cancel_requested'] = bool(result['cancel_requested'])
-        recoverable = result['status'] in {'interrupted', 'cancelled', 'failed', 'incomplete'}
-        reason = ('checkpoint_reference_requires_restart' if result.get('error_code') == 'checkpoint_reference_requires_restart' else
-                  'session_invalidated' if result.get('error_code') == 'session_invalidated' else
-                  'recovery_budget_exhausted' if result['attempt'] >= 10 else
-                  'unsafe_checkpoint' if not (result['checkpoint'] or {}).get('safe') else None)
+        recoverable = result['status'] in JOB_RECOVERABLE_STATES
+        reason = job_resume_block_reason(
+            error_code=result.get('error_code'),
+            attempt=result['attempt'],
+            checkpoint_safe=bool((result['checkpoint'] or {}).get('safe')),
+        )
         result['resumable'] = recoverable and reason is None
         result['resume_block_reason'] = reason if recoverable else None
         if not private:
@@ -423,6 +433,7 @@ class JobStore:
         return [self._format_row(row) for row in rows]
 
     def claim(self, owner, job_id):
+        JOB_MACHINE.validate_transition('queued', 'running', action='claim')
         with self._db() as db:
             changed = db.execute("UPDATE jobs SET status='running',updated=? WHERE id=? AND owner=? AND status='queued' AND cancel_requested=0", (time.time(), job_id, owner)).rowcount
         if changed:
@@ -501,8 +512,9 @@ class JobStore:
                 raise JobConflict('Job no longer owns its checkpoint')
 
     def finish(self, owner, job_id, status, *, result=None, error_code=None):
-        if status not in {'succeeded', 'incomplete', 'cancelled', 'failed'}:
+        if status not in JOB_FINISH_STATES:
             raise ValueError('Invalid terminal status')
+        JOB_MACHINE.validate_transition('running', status)
         encoded = _encode(result) if result is not None else None
         completed_checkpoint = (_encode({'safe': True, 'kind': 'completed_result', 'result': result})
                                 if status == 'succeeded' else None)
@@ -518,9 +530,13 @@ class JobStore:
 
     def cancel(self, owner, job_id):
         with self._db() as db:
+            db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT status FROM jobs WHERE owner=? AND id=?', (owner, job_id)).fetchone()
             if row is None:
                 raise KeyError('Job not found')
+            if row['status'] in JOB_ACTIVE_STATES:
+                target = 'cancelled' if row['status'] == 'queued' else 'running'
+                JOB_MACHINE.validate_transition(row['status'], target, action='cancel')
             db.execute("UPDATE jobs SET cancel_requested=1,status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END,updated=? WHERE id=? AND owner=? AND status IN ('queued','running')", (time.time(), job_id, owner))
             updated = db.execute('SELECT * FROM jobs WHERE owner=? AND id=?', (owner, job_id)).fetchone()
         if updated['status'] == 'cancelled':
@@ -534,11 +550,17 @@ class JobStore:
             row = db.execute('SELECT status,checkpoint,attempt,error_code FROM jobs WHERE id=? AND owner=?', (job_id, owner)).fetchone()
             if row is None:
                 raise KeyError('Job not found')
-            if row['error_code'] == 'checkpoint_reference_requires_restart':
-                raise JobConflict('This checkpoint has no reliable reference time; inspect completed work and start a new task')
             checkpoint = json.loads(row['checkpoint'] or '{}')
-            if row['status'] not in {'interrupted', 'cancelled', 'failed', 'incomplete'} or not checkpoint.get('safe') or row['attempt'] >= 10:
+            block_reason = job_resume_block_reason(
+                error_code=row['error_code'],
+                attempt=row['attempt'],
+                checkpoint_safe=bool(checkpoint.get('safe')),
+            )
+            if block_reason == 'checkpoint_reference_requires_restart':
+                raise JobConflict('This checkpoint has no reliable reference time; inspect completed work and start a new task')
+            if row['status'] not in JOB_RECOVERABLE_STATES or block_reason is not None:
                 raise JobConflict('No safe checkpoint is available, or the recovery budget is exhausted')
+            JOB_MACHINE.validate_transition(row['status'], 'queued', action='resume')
             db.execute("UPDATE jobs SET status='queued',cancel_requested=0,error_code=NULL,result=NULL,attempt=attempt+1,updated=? WHERE id=? AND owner=?", (time.time(), job_id, owner))
             updated = db.execute('SELECT * FROM jobs WHERE owner=? AND id=?', (owner, job_id)).fetchone()
         with self._progress_lock:
@@ -546,6 +568,8 @@ class JobStore:
         return self._format_row(updated)
 
     def recover_interrupted(self):
+        for src in JOB_ACTIVE_STATES:
+            JOB_MACHINE.validate_transition(src, 'interrupted', action='recover_interrupted')
         with self._progress_lock:
             self._progress_state.clear()
         with self._db() as db:
@@ -644,9 +668,9 @@ class JobManager:
             # Once a complete result is returned, its transcript/side effects
             # have already been committed by the runner. A late cancellation
             # cannot move that completed work back to a replayable checkpoint.
-            complete = metadata.get('status') in {'success','approval_required'} and metadata.get('completion_status','complete')=='complete'
+            complete = metadata.get('status') in AGENT_RUN_COMMITTABLE_STATES and metadata.get('completion_status','complete')=='complete'
             status = ('succeeded' if complete else 'cancelled' if event.is_set() else
-                      'succeeded' if metadata.get('status','success') in {'success','approval_required'} else 'incomplete')
+                      'succeeded' if metadata.get('status','success') in AGENT_RUN_COMMITTABLE_STATES else 'incomplete')
             self.store.finish(owner,job_id,status,result=result)
         except Exception as exc:
             # Only known recovery codes may cross this boundary; never store arbitrary error text.

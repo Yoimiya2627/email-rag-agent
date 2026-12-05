@@ -32,6 +32,7 @@ from agents.gmail_readonly import (
     is_missing_message_error,
     GmailPageTokenError,
 )
+from core.state_machines import GMAIL_SYNC_MACHINE, InvalidStateTransition
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -204,7 +205,19 @@ def _sync_gmail_locked(provider, output: Path, state_file: Path, query: str,
             or type(pagination["cursor_resets"]) is not int or pagination["cursor_resets"] < 0):
         raise ValueError("Invalid Gmail pagination state")
 
-    def checkpoint(status: str) -> None:
+    raw_initial_status = state.get("status")
+    current_status = "backfilling" if raw_initial_status is None else str(raw_initial_status)
+    if current_status not in GMAIL_SYNC_MACHINE.states:
+        raise InvalidStateTransition(
+            f"Unknown Gmail sync state {current_status!r}",
+            machine="gmail_sync",
+            from_state=current_status,
+            reason="unknown_state",
+        )
+
+    def checkpoint(status: str, *, action: str | None = None) -> None:
+        nonlocal current_status
+        GMAIL_SYNC_MACHINE.validate_transition(current_status, status, action=action)
         # Corpus commits first: a state failure can always be repaired from it.
         _dump_json(output, existing)
         _dump_json(state_file, {
@@ -227,6 +240,7 @@ def _sync_gmail_locked(provider, output: Path, state_file: Path, query: str,
             "backfill_complete": bool(callable(page_reader) and pagination.get("completed")
                                       and not pending and not failures),
         })
+        current_status = status
 
     def archive_message(path: Path, envelope: dict[str, Any]) -> None:
         try:
@@ -234,7 +248,7 @@ def _sync_gmail_locked(provider, output: Path, state_file: Path, query: str,
         except Exception:
             # A failed archive volume need not prevent committing prior messages
             # to a separate corpus volume. The current ID remains pending.
-            checkpoint("aborted")
+            checkpoint("aborted", action="abort_on_error")
             raise
 
     def select_capture(root_file, capture_file, message_id):
@@ -242,7 +256,7 @@ def _sync_gmail_locked(provider, output: Path, state_file: Path, query: str,
         try:
             record = selection_record(archive, root_file, capture_file, message_id)
         except Exception:
-            checkpoint('aborted')
+            checkpoint('aborted', action='abort_on_error')
             raise
         archive_message(archive / 'selections' / root_file.name, record)
 
@@ -270,7 +284,7 @@ def _sync_gmail_locked(provider, output: Path, state_file: Path, query: str,
                     pagination["cursor_resets"] += 1
                     pagination["next_page_token"] = None
                     pagination["seen_page_tokens"] = []
-                    checkpoint("backfilling")
+                    checkpoint("backfilling", action="list_page")
                     continue
                 ids = page.get("message_ids")
                 next_token = page.get("next_page_token")
@@ -296,14 +310,14 @@ def _sync_gmail_locked(provider, output: Path, state_file: Path, query: str,
                 pagination["completed"] = next_token is None
                 # The cursor and every newly listed pending ID commit together.
                 # A crash must not advance past an unrecorded work queue.
-                checkpoint("backfilling")
+                checkpoint("backfilling", action="list_page")
                 if next_token is None or len(message_ids) >= max_results:
                     break
             else:
                 # Keep the committed queue/cursor for a later bounded run.
                 logger.info("Gmail page budget reached; continuation retained")
     except Exception:
-        checkpoint("aborted")
+        checkpoint("aborted", action="abort_on_error")
         raise
     # Failed/interrupted IDs remain eligible even after falling outside the list
     # window. Retrying them first also prevents starvation in a busy mailbox.
@@ -311,7 +325,7 @@ def _sync_gmail_locked(provider, output: Path, state_file: Path, query: str,
     pending = [mid for mid in candidates if mid not in seen and mid not in missing]
     # Record the work queue before fetching: even a kill in the first batch can
     # be resumed when those IDs no longer appear in the latest list window.
-    checkpoint("running")
+    checkpoint("running", action="checkpoint_running" if current_status == "running" else "begin_fetch")
     processed = 0
     for message_id in candidates:
         from agents.runtime import remaining_timeout
@@ -326,7 +340,7 @@ def _sync_gmail_locked(provider, output: Path, state_file: Path, query: str,
                     remote = provider.get_message_metadata(message_id)
                 except Exception as exc:
                     if not is_missing_message_error(exc):
-                        checkpoint("aborted")
+                        checkpoint("aborted", action="abort_on_error")
                         raise
                     existing[:] = [row for row in existing if row.get("id") != local_id]
                     existing_ids.discard(local_id)
@@ -354,9 +368,9 @@ def _sync_gmail_locked(provider, output: Path, state_file: Path, query: str,
                 pending.remove(message_id)
                 processed += 1
                 if processed % checkpoint_size == 0:
-                    checkpoint("running")
+                    checkpoint("running", action="checkpoint_running")
                 continue
-            checkpoint("aborted")
+            checkpoint("aborted", action="abort_on_error")
             raise
         # The identifier cannot influence the archive path, even for fake or
         # malformed provider responses. Never put raw content in the state file.
@@ -370,7 +384,7 @@ def _sync_gmail_locked(provider, output: Path, state_file: Path, query: str,
             try:
                 envelope = capture(raw_message)
             except Exception:
-                checkpoint("aborted")
+                checkpoint("aborted", action="abort_on_error")
                 raise
             # Content-addressed copies preserve each fetched original version; the
         # stable legacy filename remains a convenience pointer for old tooling.
@@ -396,10 +410,10 @@ def _sync_gmail_locked(provider, output: Path, state_file: Path, query: str,
             pending.remove(message_id)
             processed += 1
             if processed % checkpoint_size == 0:
-                checkpoint("running")
+                checkpoint("running", action="checkpoint_running")
             continue
         except Exception:
-            checkpoint("aborted")
+            checkpoint("aborted", action="abort_on_error")
             raise
         existing.append(normalized)
         existing_ids.add(email.id)
@@ -411,7 +425,7 @@ def _sync_gmail_locked(provider, output: Path, state_file: Path, query: str,
         added += 1
         processed += 1
         if processed % checkpoint_size == 0:
-            checkpoint("running")
+            checkpoint("running", action="checkpoint_running")
 
     if reconcile and callable(page_reader) and pagination["completed"] and not pending and not metadata_pending and not failures:
         in_scope = set(pagination["scope_message_ids"])
@@ -420,8 +434,13 @@ def _sync_gmail_locked(provider, output: Path, state_file: Path, query: str,
         existing[:] = [row for row in existing if not str(row.get("id", "")).startswith("gmail_")
                        or _raw_message_id(row["id"]) in in_scope]
         seen_order[:] = [mid for mid in seen_order if mid in in_scope]
-    checkpoint("partial" if failures else ("backfilling" if callable(page_reader)
-               and not pagination["completed"] else "complete"))
+    if failures:
+        final_status, final_action = "partial", "finish_partial"
+    elif callable(page_reader) and not pagination["completed"]:
+        final_status, final_action = "backfilling", "finish_backfilling"
+    else:
+        final_status, final_action = "complete", "finish_complete"
+    checkpoint(final_status, action=final_action)
     return {
         "fetched": len(message_ids),
         "added": added,

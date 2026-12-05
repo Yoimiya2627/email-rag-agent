@@ -1,6 +1,8 @@
 """Pure HTTP/SSE result handling, independent of Streamlit rendering."""
 from dataclasses import dataclass, field
 
+from core.state_machines import describe_agent_run_state, resolve_state_info
+
 
 def http_error(response) -> dict:
     try:
@@ -51,6 +53,13 @@ class StreamAccumulator:
             if metadata.get('status') == 'success':
                 metadata['status'] = 'incomplete'
             metadata['completion_status'] = 'incomplete' if self.answer.strip() else 'error'
+            metadata['state_info'] = describe_agent_run_state(metadata)
+        elif 'state_info' in metadata:
+            metadata['state_info'] = resolve_state_info(
+                metadata,
+                describe_agent_run_state,
+                required_keys=('label', 'next_step', 'effective_state'),
+            )
         output = {'answer': self.answer, 'sources': self.sources, 'intent': self.intent,
                   'metadata': metadata, '_streamed': True}
         if self.error:

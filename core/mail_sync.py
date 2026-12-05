@@ -10,7 +10,6 @@ import hashlib
 import json
 import os
 import sqlite3
-import subprocess
 import sys
 import tempfile
 import time
@@ -19,13 +18,14 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
-from agents.runtime import RunCancelled, current_run, remaining_timeout
+from agents.runtime import current_run, remaining_timeout
 from core.jobs import (
     SQLiteConnectionPool,
     _file_identity,
     _mark_schema_initialized,
     _schema_initialized,
 )
+from core.state_machines import IMAP_MESSAGE_MACHINE
 
 _FLAG_SEEN = 1
 _FLAG_FLAGGED = 2
@@ -256,7 +256,26 @@ class MailSyncStore:
 
     def snapshot(self, folder, validity, uids):
         from core.mail_search import update
+        uid_set = set()
+        for uid in uids:
+            try:
+                uid_set.add(int(uid))
+            except (TypeError, ValueError):
+                uid_set.add(uid)
+        validity_str = str(validity)
         with self.db() as db:
+            retiring_statuses: set[str] = set()
+            restoring_statuses: set[str] = set()
+            for row in db.execute('SELECT uidvalidity, uid, present, status FROM messages WHERE folder=?', (folder,)):
+                in_snapshot = (str(row['uidvalidity']) == validity_str and row['uid'] in uid_set)
+                if row['present'] and not in_snapshot:
+                    retiring_statuses.add(row['status'])
+                elif not row['present'] and in_snapshot:
+                    restoring_statuses.add(row['status'])
+            for prev_status in retiring_statuses:
+                IMAP_MESSAGE_MACHINE.validate_transition(prev_status, 'archived', action='retire_missing')
+            for target_status in restoring_statuses:
+                IMAP_MESSAGE_MACHINE.validate_transition('archived', target_status, action='restore_present')
             previously_absent = {row['key']:json.loads(row['email']) for row in db.execute(
                 "SELECT key,email FROM messages WHERE folder=? AND present=0 AND status='parsed'", (folder,))}
             db.execute('UPDATE messages SET present=0 WHERE folder=?', (folder,))
@@ -278,6 +297,8 @@ class MailSyncStore:
         with self.db() as db:
             missing = [row[0] for row in db.execute('SELECT name FROM folders') if row[0] not in available]
             for folder in missing:
+                for row in db.execute('SELECT DISTINCT status FROM messages WHERE folder=? AND present=1', (folder,)):
+                    IMAP_MESSAGE_MACHINE.validate_transition(row['status'], 'archived', action='retire_missing')
                 for row in db.execute('SELECT key FROM messages WHERE folder=?', (folder,)):
                     update(db, row['key'], None)
                 db.execute('UPDATE messages SET present=0 WHERE folder=?', (folder,))
@@ -339,7 +360,20 @@ class MailSyncStore:
         encoded_flags = json.dumps(flag_list)
         flags_mask = _flags_mask(flag_list)
         email_id, subject, sender, date_str, attachment_count, body_empty, decode_suspect, report_meta = _extract_summary_fields(email_dict)
+        target_status = 'parsed' if email is not None else 'failed'
         with self.db() as db:
+            existing_row = db.execute('SELECT present, status FROM messages WHERE key=?', (key,)).fetchone()
+            if existing_row is None:
+                from_state = 'not_downloaded'
+            elif not existing_row['present']:
+                from_state = 'archived'
+            else:
+                from_state = existing_row['status']
+            if target_status == 'parsed':
+                action = 'reparse_new_version' if from_state == 'parsed' else 'fetch_and_parse_ok'
+            else:
+                action = 'fetch_or_parse_failed'
+            IMAP_MESSAGE_MACHINE.validate_transition(from_state, target_status, action=action)
             db.execute('''INSERT INTO messages (
                     key,folder,uidvalidity,uid,present,status,raw_sha256,email,error_code,parser_version,updated,
                     flags,email_id,subject,sender,date_str,date_jd,attachment_count,body_empty,decode_suspect,report_meta,flags_mask)
@@ -353,7 +387,7 @@ class MailSyncStore:
                 attachment_count=excluded.attachment_count,body_empty=excluded.body_empty,
                 decode_suspect=excluded.decode_suspect,report_meta=excluded.report_meta,
                 flags_mask=excluded.flags_mask''',
-                (key, folder, validity, uid, 'parsed' if email is not None else 'failed', digest,
+                (key, folder, validity, uid, target_status, digest,
                  encoded, error_code, version, time.time(), encoded_flags,
                  email_id, subject, sender, date_str, date_str,
                  attachment_count, body_empty, decode_suspect, report_meta, flags_mask))

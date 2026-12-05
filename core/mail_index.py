@@ -11,6 +11,7 @@ from core import index_manifest
 from core.ingestion import prepare_email_chunks
 from core.index_generation import build_index
 from core.index_metrics import collect_index_metrics
+from core.state_machines import MAIL_AI_INDEX_MACHINE
 from models.schemas import EmailChunk
 
 
@@ -22,19 +23,37 @@ def _save(store, value):
 def index_status(store):
     with store.db() as db:
         row = db.execute("SELECT value FROM meta WHERE key='ai_index'").fetchone()
-    return status_from_record(json.loads(row[0]) if row else {'state': 'not_started'})
+    if not row:
+        return status_from_record({'state': 'not_started'})
+    try:
+        parsed = json.loads(row[0])
+    except (TypeError, ValueError):
+        return status_from_record({'state': 'unavailable'})
+    if not isinstance(parsed, dict):
+        return status_from_record({'state': 'unavailable'})
+    return status_from_record(parsed)
 
 
 def status_from_record(value):
+    if not isinstance(value, dict):
+        value = {'state': 'unavailable'}
     value = {**value, 'enabled': cfg.MAIL_AI_INDEX_ENABLED, 'llm_calls': 0}
     if not cfg.MAIL_AI_INDEX_ENABLED:
         return {**value, 'state': 'disabled'}
-    if value.get('state') == 'ready':
+    state = value.get('state')
+    if not state:
+        value['state'] = 'not_started'
+    elif state == 'disabled':
+        MAIL_AI_INDEX_MACHINE.validate_transition('disabled', 'not_started', action='enable_index')
+        value['state'] = 'not_started'
+    elif state == 'ready':
         try:
             active = index_manifest.read_active_manifest()
             if value.get('generation') != (active or {}).get('generation'):
+                MAIL_AI_INDEX_MACHINE.validate_transition('ready', 'needs_sync', action='detect_drift')
                 value['state'] = 'needs_sync'
         except (OSError, ValueError):
+            MAIL_AI_INDEX_MACHINE.validate_transition('ready', 'unavailable', action='detect_unreadable')
             value['state'] = 'unavailable'
     return value
 
@@ -67,6 +86,8 @@ def index_mailbox(owner, store):
     if not cfg.MAIL_AI_INDEX_ENABLED:
         return {'enabled': False, 'state': 'disabled', 'llm_calls': 0}
     with store.sync_lock():
+        prev_state = index_status(store).get('state') or 'not_started'
+        MAIL_AI_INDEX_MACHINE.validate_transition(prev_state, 'running', action='start_index')
         _save(store, {'state': 'running', 'updated': time.time()})
         emails = None
         try:
@@ -118,12 +139,14 @@ def index_mailbox(owner, store):
                          'updated': time.time(), 'llm_calls': 0, 'index_metrics': metrics.to_dict(),
                          'scope': 'present_parsed_local_mailbox_snapshot',
                          'attachments': 'metadata_and_extraction_coverage; body_index_only'}
+                MAIL_AI_INDEX_MACHINE.validate_transition('running', 'ready', action='publish_ready')
                 _save(store, value)
                 if metrics.outcome != 'unchanged':
                     from core.retriever import invalidate_bm25_cache
                     invalidate_bm25_cache()
                 return status_from_record(value)
         except BaseException as exc:
+            MAIL_AI_INDEX_MACHINE.validate_transition('running', 'error', action='fail_index')
             _save(store, {'state': 'error', 'updated': time.time(), 'error_type': type(exc).__name__,
                           'message': '本地邮件已保留，AI 索引更新未完成；下次同步会重试。'})
             raise

@@ -134,14 +134,14 @@ EVIDENCE_VERIFY_CHAR_LIMIT = int(os.getenv('EVIDENCE_VERIFY_CHAR_LIMIT','60000')
 # Planning / tool-selection calls use a non-reasoning model — faster and with
 # function calling verified (see docs/agent_loop_decisions.md, Step 0).
 AGENT_PLANNER_MODEL = os.getenv("AGENT_PLANNER_MODEL", DEEPSEEK_MODEL)
-AGENT_MAX_STEPS = int(os.getenv("AGENT_MAX_STEPS", "6"))
+AGENT_MAX_STEPS = int(os.getenv("AGENT_MAX_STEPS", "8"))
 AGENT_MAX_TOOL_CALLS = int(os.getenv("AGENT_MAX_TOOL_CALLS", "12"))
 AGENT_RUN_TIMEOUT = float(os.getenv("AGENT_RUN_TIMEOUT", "120"))
 AGENT_CONTEXT_CHAR_LIMIT = int(os.getenv("AGENT_CONTEXT_CHAR_LIMIT", "60000"))
 # Loop-safety: block a tool re-called with identical args beyond this count.
 AGENT_MAX_REPEAT = int(os.getenv("AGENT_MAX_REPEAT", "2"))
 # Truncate any single tool result longer than this (chars) to bound context growth.
-AGENT_TOOL_OUTPUT_LIMIT = int(os.getenv("AGENT_TOOL_OUTPUT_LIMIT", "4000"))
+AGENT_TOOL_OUTPUT_LIMIT = int(os.getenv("AGENT_TOOL_OUTPUT_LIMIT", "8000"))
 # Output-token ceiling for the agent's final-answer generation. A tool-selection
 # turn only emits short tool_calls, so a long multi-step synthesis answer would
 # silently truncate at a low cap. max_tokens is a ceiling, not a reservation —
@@ -234,7 +234,7 @@ FILTER_LEXICAL_MAX_CHUNKS = int(os.getenv('FILTER_LEXICAL_MAX_CHUNKS', '10000'))
 FILTER_LEXICAL_CHAR_LIMIT = int(os.getenv('FILTER_LEXICAL_CHAR_LIMIT', '10000000'))
 SESSION_STORE_PATH = os.getenv('SESSION_STORE_PATH', str(BASE_DIR / 'data' / 'sessions' / 'sessions.sqlite3'))
 SESSION_CONTEXT_TURNS = int(os.getenv('SESSION_CONTEXT_TURNS', '30'))
-MODEL_CONTEXT_TOKENS = int(os.getenv('MODEL_CONTEXT_TOKENS', '32000'))
+MODEL_CONTEXT_TOKENS = int(os.getenv('MODEL_CONTEXT_TOKENS', '64000'))
 MODEL_OUTPUT_RESERVE_TOKENS = int(os.getenv('MODEL_OUTPUT_RESERVE_TOKENS', '4000'))
 JOB_STORE_PATH = os.getenv('JOB_STORE_PATH', str(BASE_DIR / 'data' / 'jobs' / 'jobs.sqlite3'))
 MAX_ACTIVE_REQUESTS = int(os.getenv('MAX_ACTIVE_REQUESTS', '4'))

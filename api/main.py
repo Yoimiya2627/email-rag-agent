@@ -1,13 +1,17 @@
 import asyncio
+import inspect
 import json
 import logging
 import os
 import queue
+import sqlite3
+import stat
 import sys
 import threading
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -17,9 +21,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.responses import JSONResponse
 from models.schemas import AgentRequest, AgentResponse, IndexRequest, IndexResponse, QueryRequest, QueryResponse
-from core.loader import load_emails
-from core.cleaner import clean_email
-from core.chunker import chunk_email
 from core.embedder import index_chunks, clear_collection, get_collection_stats, verify_collection_readiness
 from core.storage_paths import validate_chroma_path
 from agents.coordinator import (
@@ -36,16 +37,33 @@ from agents.mail_providers import MailProviderError, create_mail_provider_from_s
 from agents.mcp_adapter import MCPAuditLogger, MCPReferenceClockError
 from api.security import Identity, require_identity
 from api.sessions import SessionStore, SessionBusyError
+from api.evidence_routes import evidence_router
+from api.mailbox_routes import mailbox_router
+from api.context_routes import context_router
 from agents.runtime import RunContext, RunCancelled, ContextBudgetExceeded, use_run_context, remaining_timeout
 from core.model_outcomes import ModelOutputError, display_text, outcome_metadata
 from api.contracts import can_commit_answer, finalize_response
 from agents.execution_scope import ExecutionScope, use_execution_scope
 from typing import Literal
 import config.settings as cfg
-from core.jobs import AdmissionGate, CapacityExceeded, JobStore, JobManager
+from core.jobs import AdmissionGate, CapacityExceeded, JobStore, JobManager, SQLiteConnectionPool
 from api.readiness import Readiness
 from core.model_clients import ModelBudgetExceeded,model_metrics_snapshot
 from core.run_reference import reference_error_code
+from core.session_repository import SessionRepository
+from core.session_state import ContextRepositoryMixin
+from core.state_machines import (
+    APPROVAL_STATUS_TO_EXECUTION_STATE,
+    JOB_ACTIVE_STATES,
+    JOB_RECOVERABLE_STATES,
+    catalog_dict,
+    describe_agent_run_state,
+    describe_approval_state,
+    describe_job_state,
+    describe_readiness_state,
+    describe_reranker_circuit_state,
+    job_resume_block_reason,
+)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(name)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -55,8 +73,125 @@ sessions = SessionStore(cfg.MAX_SESSIONS, cfg.SESSION_TTL_SECONDS,
 admission = AdmissionGate(cfg.MAX_ACTIVE_REQUESTS)
 _jobs = None
 _jobs_lock = threading.Lock()
+_approval_store_lock = threading.Lock()
+_approval_store_cache = None
 readiness = Readiness()
 _REAL_ROUTE = route
+_REAL_APPROVAL_STORE = ApprovalStore
+_REAL_SESSION_CONTEXT_EPOCH = ContextRepositoryMixin.context_epoch
+_REAL_SESSION_CONNECT = SessionRepository._connect
+_REAL_SQLITE_POOL_CONNECTION = SQLiteConnectionPool.connection
+_REAL_SQLITE_POOL_ACQUIRE = SQLiteConnectionPool._acquire
+_REAL_SQLITE_POOL_OPEN = SQLiteConnectionPool._open
+_MISSING = object()
+
+
+def clear_approval_store_cache() -> None:
+    """Evict and close idle connections on the cached ApprovalStore."""
+    global _approval_store_cache
+    with _approval_store_lock:
+        entry = _approval_store_cache
+        _approval_store_cache = None
+    if entry is not None:
+        store = entry[1]
+        close_idle = getattr(store, 'close_idle', None)
+        if callable(close_idle):
+            close_idle()
+
+
+def _approval_store_key():
+    from core.jobs import _file_identity
+    raw_path = Path(cfg.APPROVAL_STORE_PATH).expanduser().resolve()
+    db_path = raw_path.with_suffix('.sqlite3') if raw_path.suffix.lower() == '.json' else raw_path
+    ttl = getattr(cfg, 'APPROVAL_TTL_SECONDS', 86400)
+    legacy_ident = _file_identity(raw_path) if raw_path.suffix.lower() == '.json' else None
+    key = (str(raw_path), str(db_path), ttl, legacy_ident)
+    return raw_path, db_path, ttl, key, _file_identity(db_path)
+
+
+@contextmanager
+def _approval_store():
+    """Reuse an ApprovalStore per resolved path + identity, releasing thread handles on exit."""
+    if ApprovalStore is not _REAL_APPROVAL_STORE:
+        store = ApprovalStore()
+        try:
+            yield store
+        finally:
+            close = getattr(store, 'close', None)
+            if callable(close):
+                close()
+        return
+
+    from core.jobs import _file_identity
+    raw_path, db_path, ttl, key, ident = _approval_store_key()
+
+    global _approval_store_cache
+    store = None
+    stale_store = None
+    cached = False
+    with _approval_store_lock:
+        if _approval_store_cache is not None:
+            cached_key, cached_store, cached_ident = _approval_store_cache
+            if cached_key == key and ident is not None and cached_ident == ident:
+                store = cached_store
+                cached = True
+            else:
+                stale_store = cached_store
+                _approval_store_cache = None
+    if stale_store is not None:
+        close_idle = getattr(stale_store, 'close_idle', None)
+        if callable(close_idle):
+            close_idle()
+
+    if store is None:
+        created = ApprovalStore(raw_path, ttl_seconds=ttl)
+        duplicate = None
+        evicted = None
+        try:
+            with _approval_store_lock:
+                _, _, _, current_key, _ = _approval_store_key()
+                new_ident = _file_identity(db_path)
+                if current_key != key:
+                    # Config switched concurrently while initializing; keep the newer
+                    # cache intact and close this uncached instance when the request exits.
+                    store = created
+                    cached = False
+                elif _approval_store_cache is not None:
+                    cached_key, cached_store, cached_ident = _approval_store_cache
+                    if cached_key == key and new_ident is not None and cached_ident == new_ident:
+                        store = cached_store
+                        duplicate = created
+                        cached = True
+                    else:
+                        evicted = cached_store
+                        _approval_store_cache = (key, created, new_ident)
+                        store = created
+                        cached = True
+                else:
+                    _approval_store_cache = (key, created, new_ident)
+                    store = created
+                    cached = True
+        except BaseException:
+            created.close()
+            raise
+        if duplicate is not None:
+            duplicate.close()
+        if evicted is not None:
+            close_idle = getattr(evicted, 'close_idle', None)
+            if callable(close_idle):
+                close_idle()
+
+    try:
+        yield store
+    finally:
+        if cached:
+            close_thread = getattr(store, 'close_thread', None)
+            if callable(close_thread):
+                close_thread()
+        else:
+            close = getattr(store, 'close', None)
+            if callable(close):
+                close()
 
 
 @asynccontextmanager
@@ -77,6 +212,7 @@ async def lifespan(app):
         if scheduler is not None:
             await asyncio.to_thread(scheduler.stop)
         logger.info('Email RAG API shut down')
+        clear_approval_store_cache()
         if _jobs is not None:
             _jobs.stop()
             await asyncio.to_thread(_jobs.wait_idle,5)
@@ -338,6 +474,7 @@ def ready(identity: Identity = Depends(require_identity)):
         usable = False
     state['ready'] = state['status']=='ready' and usable
     state['active_requests'] = admission.active
+    state['state_info'] = describe_readiness_state(state, state['index'])
     return JSONResponse(state,status_code=200 if state['ready'] else 503)
 
 
@@ -345,7 +482,535 @@ def ready(identity: Identity = Depends(require_identity)):
 def warmup(identity: Identity = Depends(require_identity)):
     try:
         readiness.start(_warm_components)
-        return readiness.snapshot()
+        state = readiness.snapshot()
+        state['state_info'] = describe_readiness_state(state)
+        return state
+    except Exception as exc:
+        raise _safe_error(exc) from None
+
+
+@app.get('/system/state-machines')
+def list_state_machines(identity: Identity = Depends(require_identity)):
+    """Machine-readable catalog of application state machines, transitions, and invariants."""
+    return catalog_dict()
+
+
+@app.get('/system/state-machines/{machine_name}')
+def get_state_machine(machine_name: str, identity: Identity = Depends(require_identity)):
+    try:
+        return catalog_dict(machine_name)
+    except Exception as exc:
+        raise _safe_error(exc) from None
+
+
+@contextmanager
+def _open_readonly_sqlite(path):
+    """Open an existing SQLite DB strictly read-only without creating WAL/SHM locks."""
+    uri = Path(path).resolve().as_uri() + '?mode=ro'
+    conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute('PRAGMA query_only=ON')
+        yield conn
+    finally:
+        conn.close()
+
+
+def _coerce_fs_path(raw_value) -> Path:
+    """Validate and coerce a filesystem path setting, rejecting blank/NUL/non-str values."""
+    raw_fs = os.fspath(raw_value)
+    if not isinstance(raw_fs, str) or not raw_fs.strip() or '\x00' in raw_fs:
+        raise ValueError('invalid filesystem path')
+    return Path(raw_fs)
+
+
+def _probe_regular_file(path: Path) -> bool:
+    """Return True if path is a regular file, False if cleanly absent, else raise.
+
+    Guards against Python 3.11's Path.is_file() silently swallowing invalid-path
+    errors (e.g. Windows WinError 123) and ensures directories, broken symlinks,
+    and files under a non-directory ancestor fail closed instead of looking absent.
+    """
+    if path.is_file():
+        return True
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        anc = path.parent
+        while True:
+            try:
+                anc_st = anc.stat()
+            except FileNotFoundError:
+                if anc.is_symlink():
+                    raise OSError('parent path is a broken symlink') from None
+                parent = anc.parent
+                if parent == anc:
+                    return False
+                anc = parent
+                continue
+            if not stat.S_ISDIR(anc_st.st_mode):
+                raise NotADirectoryError('parent path is not a directory')
+            return False
+    raise OSError('target path exists but is not a readable regular file')
+
+
+def _approval_attention_summary(owner_id: str) -> dict:
+    from agents.approvals import _parse_timestamp
+    counts = {'pending': 0, 'executing': 0, 'unknown': 0}
+    now = time.time()
+    try:
+        raw_path = _coerce_fs_path(cfg.APPROVAL_STORE_PATH)
+        db_path = raw_path.with_suffix('.sqlite3') if raw_path.suffix.lower() == '.json' else raw_path
+        has_db = _probe_regular_file(db_path)
+        has_legacy = (not has_db) and raw_path.suffix.lower() == '.json' and _probe_regular_file(raw_path)
+    except (OSError, ValueError, TypeError) as exc:
+        return {
+            'counts': counts,
+            'attention_total': 0,
+            'store_initialized': True,
+            'status': 'unavailable',
+            'error_code': type(exc).__name__,
+        }
+    if has_db:
+        try:
+            with _open_readonly_sqlite(db_path) as conn:
+                row = conn.execute(
+                    """SELECT
+                        COALESCE(SUM(CASE WHEN status = 'pending' AND expires_at > ? THEN 1 ELSE 0 END), 0) AS pending,
+                        COALESCE(SUM(CASE WHEN status = 'executing' THEN 1 ELSE 0 END), 0) AS executing,
+                        COALESCE(SUM(CASE WHEN status = 'unknown' THEN 1 ELSE 0 END), 0) AS unknown
+                    FROM approvals
+                    WHERE owner_id = ?""",
+                    (now, owner_id),
+                ).fetchone()
+        except (OSError, sqlite3.Error) as exc:
+            return {
+                'counts': counts,
+                'attention_total': 0,
+                'store_initialized': True,
+                'status': 'unavailable',
+                'error_code': type(exc).__name__,
+            }
+        if row is not None:
+            counts['pending'] = int(row['pending'] or 0)
+            counts['executing'] = int(row['executing'] or 0)
+            counts['unknown'] = int(row['unknown'] or 0)
+        return {'counts': counts, 'attention_total': sum(counts.values()), 'store_initialized': True}
+    if has_legacy:
+        try:
+            with raw_path.open('r', encoding='utf-8-sig') as source:
+                items = json.load(source)
+        except (OSError, ValueError, TypeError) as exc:
+            return {
+                'counts': counts,
+                'attention_total': 0,
+                'store_initialized': True,
+                'status': 'unavailable',
+                'error_code': type(exc).__name__,
+            }
+        if not isinstance(items, list):
+            return {
+                'counts': counts,
+                'attention_total': 0,
+                'store_initialized': True,
+                'status': 'unavailable',
+                'error_code': 'InvalidLegacyStore',
+            }
+        ttl = float(getattr(cfg, 'APPROVAL_TTL_SECONDS', 86400))
+        for item in items:
+            if not isinstance(item, dict):
+                return {
+                    'counts': {'pending': 0, 'executing': 0, 'unknown': 0},
+                    'attention_total': 0,
+                    'store_initialized': True,
+                    'status': 'unavailable',
+                    'error_code': 'InvalidLegacyStore',
+                }
+            item_owner = str(item.get('owner_id') or 'local').strip()
+            if item_owner != owner_id:
+                continue
+            status = item.get('status', 'pending')
+            if status not in APPROVAL_STATUS_TO_EXECUTION_STATE or status == 'executing':
+                status = 'unknown'
+            if status == 'pending':
+                try:
+                    created = _parse_timestamp(item.get('created_at'), now)
+                    expires = _parse_timestamp(item.get('expires_at'), created + ttl)
+                except (ValueError, TypeError):
+                    expires = now + ttl
+                if expires <= now:
+                    continue
+                counts['pending'] += 1
+            elif status == 'unknown':
+                counts['unknown'] += 1
+        return {'counts': counts, 'attention_total': sum(counts.values()), 'store_initialized': True}
+    return {'counts': counts, 'attention_total': 0, 'store_initialized': False}
+
+
+def _is_memory_sqlite_path(repo_path) -> bool:
+    if not isinstance(repo_path, (str, os.PathLike)):
+        return False
+    raw = os.fspath(repo_path)
+    if not isinstance(raw, str):
+        return False
+    lowered = raw.strip().lower()
+    if not lowered:
+        return False
+    if lowered == ':memory:' or lowered.startswith('file::memory:'):
+        return True
+    if lowered.startswith('file:') and '?' in lowered:
+        query = lowered.split('?', 1)[1].split('#', 1)[0]
+        return 'mode=memory' in query.split('&')
+    return False
+
+
+def _uses_default_session_context_epoch(repo, repo_path=None) -> bool:
+    if not isinstance(repo, SessionRepository):
+        return False
+    if (
+        inspect.getattr_static(repo, 'context_epoch', None) is not _REAL_SESSION_CONTEXT_EPOCH
+        or inspect.getattr_static(repo, '_connect', None) is not _REAL_SESSION_CONNECT
+    ):
+        return False
+    pool = inspect.getattr_static(repo, '_pool', _MISSING)
+    if pool is not _MISSING:
+        if (
+            type(pool) is not SQLiteConnectionPool
+            or inspect.getattr_static(pool, 'connection', None) is not _REAL_SQLITE_POOL_CONNECTION
+            or inspect.getattr_static(pool, '_acquire', None) is not _REAL_SQLITE_POOL_ACQUIRE
+            or inspect.getattr_static(pool, '_open', None) is not _REAL_SQLITE_POOL_OPEN
+        ):
+            return False
+        effective_path = getattr(repo, 'path', None) if repo_path is None else repo_path
+        if effective_path is not None:
+            pool_path = inspect.getattr_static(pool, 'path', _MISSING)
+            if pool_path is not _MISSING:
+                try:
+                    expected = _coerce_fs_path(effective_path).expanduser().resolve()
+                    actual = _coerce_fs_path(pool_path).expanduser().resolve()
+                except (OSError, ValueError, TypeError):
+                    return True
+                if actual != expected:
+                    return False
+    return True
+
+
+def _readonly_session_epochs(owner_id: str, session_ids: set[str]) -> dict[str, int]:
+    """Read session deletion epochs strictly read-only without creating files or WAL."""
+    repo = sessions.repository
+    if not session_ids or repo is None:
+        return {}
+    repo_path = getattr(repo, 'path', None)
+    if (
+        repo_path is None
+        or _is_memory_sqlite_path(repo_path)
+        or not _uses_default_session_context_epoch(repo, repo_path)
+    ):
+        return {sid: int(repo.context_epoch(owner_id, sid)) for sid in session_ids}
+    sess_path = _coerce_fs_path(repo_path)
+    if not _probe_regular_file(sess_path):
+        return {sid: 0 for sid in session_ids}
+    epochs = {sid: 0 for sid in session_ids}
+    ordered = sorted(session_ids)
+    with _open_readonly_sqlite(sess_path) as sconn:
+        for start in range(0, len(ordered), 500):
+            batch = ordered[start:start + 500]
+            placeholders = ','.join('?' for _ in batch)
+            query = (
+                f'SELECT session_id, epoch FROM session_epochs '
+                f'WHERE owner_id = ? AND session_id IN ({placeholders})'
+            )
+            for row in sconn.execute(query, (owner_id, *batch)):
+                epochs[row['session_id']] = int(row['epoch'] or 0)
+    return epochs
+
+
+def _job_attention_summary(owner_id: str) -> dict:
+    counts = {'active': 0, 'resumable': 0, 'attention_required': 0}
+    try:
+        raw_job_path = (
+            getattr(getattr(_jobs, 'store', None), 'path', cfg.JOB_STORE_PATH)
+            if _jobs is not None
+            else cfg.JOB_STORE_PATH
+        )
+        job_path = _coerce_fs_path(raw_job_path)
+        has_job_db = _probe_regular_file(job_path)
+    except (OSError, ValueError, TypeError) as exc:
+        return {
+            'counts': counts,
+            'store_initialized': True,
+            'status': 'unavailable',
+            'error_code': type(exc).__name__,
+        }
+    if not has_job_db:
+        return {'counts': counts, 'store_initialized': False}
+    try:
+        with _open_readonly_sqlite(job_path) as conn:
+            rows = conn.execute(
+                """SELECT status, cancel_requested, attempt, error_code, session_id,
+                          json_extract(request, '$.session_id') AS req_session_id,
+                          json_extract(request, '$._session_epoch') AS req_epoch,
+                          json_type(checkpoint, '$.safe') AS checkpoint_safe_type,
+                          json_extract(checkpoint, '$.context_epoch') AS checkpoint_epoch
+                   FROM jobs
+                   WHERE owner = ? AND status != 'succeeded'""",
+                (owner_id,),
+            ).fetchall()
+        session_ids = {
+            sid
+            for row in rows
+            for sid in (row['req_session_id'] or row['session_id'],)
+            if isinstance(sid, str) and sid
+        }
+        epoch_cache = _readonly_session_epochs(owner_id, session_ids)
+    except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+        return {
+            'counts': counts,
+            'store_initialized': True,
+            'status': 'unavailable',
+            'error_code': type(exc).__name__,
+        }
+
+    for row in rows:
+        status = row['status']
+        cancel_requested = bool(row['cancel_requested'])
+        error_code = row['error_code']
+        sid = row['req_session_id'] or row['session_id']
+        session_invalidated = False
+        if isinstance(sid, str) and sid and sessions.repository is not None:
+            req_epoch = row['req_epoch']
+            ckpt_epoch = row['checkpoint_epoch']
+            original = req_epoch if req_epoch is not None else (ckpt_epoch if ckpt_epoch is not None else 0)
+            if original != epoch_cache.get(sid, 0):
+                session_invalidated = True
+        if session_invalidated:
+            status = 'cancelled'
+            resumable = False
+            block_reason = 'session_invalidated'
+            error_code = 'session_invalidated'
+        else:
+            recoverable = status in JOB_RECOVERABLE_STATES
+            if recoverable:
+                block_reason = job_resume_block_reason(
+                    error_code=error_code,
+                    attempt=row['attempt'] or 0,
+                    checkpoint_safe=row['checkpoint_safe_type'] == 'true',
+                )
+                resumable = block_reason is None
+            else:
+                resumable = False
+                block_reason = None
+        info = describe_job_state({
+            'status': status,
+            'cancel_requested': cancel_requested,
+            'resumable': resumable,
+            'resume_block_reason': block_reason,
+            'error_code': error_code,
+        })
+        if status in JOB_ACTIVE_STATES:
+            counts['active'] += 1
+        if resumable:
+            counts['resumable'] += 1
+        if info.get('requires_human_attention'):
+            counts['attention_required'] += 1
+    return {'counts': counts, 'store_initialized': True}
+
+
+def _readonly_legacy_chroma_count() -> int | None:
+    """Count rows in a legacy pre-manifest Chroma collection strictly read-only.
+
+    Returns None if chroma.sqlite3 cannot be probed/read safely or contains
+    data in an unrecognized table layout.
+    """
+    try:
+        base_dir = _coerce_fs_path(cfg.CHROMA_PERSIST_DIR)
+        chroma_db = base_dir / 'chroma.sqlite3'
+        if not _probe_regular_file(chroma_db):
+            return 0
+        if chroma_db.stat().st_size == 0:
+            return 0
+    except (OSError, ValueError, TypeError):
+        return None
+    try:
+        with _open_readonly_sqlite(chroma_db) as conn:
+            tables = {
+                row[0]
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            if not {'collections', 'segments', 'embeddings'}.issubset(tables):
+                user_tables = [name for name in sorted(tables) if not name.startswith('sqlite_')]
+                for table in user_tables:
+                    quoted = '"' + table.replace('"', '""') + '"'
+                    if conn.execute(f'SELECT 1 FROM {quoted} LIMIT 1').fetchone() is not None:
+                        return None
+                return 0
+            row = conn.execute(
+                """SELECT COUNT(*)
+                   FROM embeddings e
+                   JOIN segments s ON s.id = e.segment_id
+                   JOIN collections c ON c.id = s.collection
+                   WHERE c.name = ?""",
+                (cfg.CHROMA_COLLECTION,),
+            ).fetchone()
+            return int(row[0] or 0) if row is not None else 0
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return None
+
+
+def _readonly_index_summary() -> dict:
+    """Inspect active index manifest (or legacy Chroma SQLite) strictly read-only."""
+    from core import index_manifest
+    try:
+        _coerce_fs_path(cfg.CHROMA_PERSIST_DIR)
+        manifest = index_manifest.read_active_manifest(validate_compatibility=False)
+    except Exception as exc:
+        return {'status': 'unavailable', 'error_code': type(exc).__name__}
+    if manifest is None:
+        try:
+            legacy_count = _readonly_legacy_chroma_count()
+        except Exception as exc:
+            return {'status': 'unavailable', 'error_code': type(exc).__name__}
+        if legacy_count is None:
+            return {'status': 'unavailable', 'error_code': 'LegacyIndexUnreadable'}
+        if legacy_count > 0:
+            return {
+                'chunk_count': legacy_count,
+                'email_count': None,
+                'generation': None,
+                'requires_rebuild': True,
+                'compatibility_status': 'legacy',
+            }
+        return {
+            'chunk_count': 0,
+            'email_count': 0,
+            'generation': None,
+            'requires_rebuild': False,
+            'compatibility_status': 'empty',
+        }
+    try:
+        if not isinstance(manifest, dict):
+            return {'status': 'unavailable', 'error_code': 'InvalidManifest'}
+        config = manifest.get('configuration')
+        if not isinstance(config, dict):
+            return {'status': 'unavailable', 'error_code': 'InvalidManifest'}
+        chunk_count = int(manifest.get('chunk_count') or 0)
+        compatible = (
+            manifest.get('config_fingerprint') == index_manifest.configuration_fingerprint()
+            and config.get('normalize_embeddings') is True
+        )
+    except Exception as exc:
+        return {'status': 'unavailable', 'error_code': type(exc).__name__}
+    return {
+        'chunk_count': chunk_count,
+        'email_count': manifest.get('email_count'),
+        'generation': manifest.get('generation'),
+        'requires_rebuild': not compatible,
+        'compatibility_status': 'compatible' if compatible else 'incompatible',
+    }
+
+
+@app.get('/system/state-summary')
+def system_state_summary(identity: Identity = Depends(require_identity)):
+    """Secret-free operational state overview across readiness, reranker, approvals, and jobs."""
+    try:
+        from core.reranker import get_circuit_breaker_state
+        ready_state = readiness.snapshot()
+        index_summary = _readonly_index_summary() if ready_state.get('status') == 'ready' else None
+        ready_info = describe_readiness_state(ready_state, index_summary)
+        breaker = get_circuit_breaker_state()
+        breaker_info = describe_reranker_circuit_state(breaker)
+        approvals_summary = _approval_attention_summary(identity.owner_id)
+        jobs_summary = _job_attention_summary(identity.owner_id)
+        attention_items = []
+        if ready_info['requires_human_attention']:
+            first_action = (ready_info.get('allowed_actions') or [{}])[0]
+            attention_items.append({
+                'machine': 'readiness',
+                'state': ready_info['effective_state'],
+                'category': ready_info['category'],
+                'safe_to_retry': ready_info['safe_to_retry'],
+                'next_step': ready_info['next_step'],
+                'endpoint': first_action.get('endpoint') or 'GET /ready',
+            })
+        if approvals_summary.get('status') == 'unavailable':
+            attention_items.append({
+                'machine': 'approval',
+                'state': 'unavailable',
+                'category': 'degraded',
+                'safe_to_retry': False,
+                'error_code': approvals_summary.get('error_code') or 'StoreUnavailable',
+                'next_step': '审批存储文件存在但当前只读不可访问（如只读目录 WAL 缺失或文件损坏），无法确认是否存在待审批或待核对项；请检查存储目录权限与数据库完整性。',
+                'endpoint': 'GET /agent/approvals',
+            })
+        if approvals_summary['counts']['unknown']:
+            attention_items.append({
+                'machine': 'approval',
+                'state': 'unknown',
+                'category': 'uncertain',
+                'count': approvals_summary['counts']['unknown'],
+                'safe_to_retry': False,
+                'next_step': '存在结果未知的审批，禁止自动重试；请先人工核对草稿并结案。',
+                'endpoint': 'GET /agent/approvals?status=unknown',
+            })
+        if approvals_summary['counts']['executing']:
+            attention_items.append({
+                'machine': 'approval',
+                'state': 'executing',
+                'category': 'uncertain',
+                'count': approvals_summary['counts']['executing'],
+                'safe_to_retry': False,
+                'next_step': '存在执行中待核对的审批，禁止自动重试；请确认执行状态并人工核对结案。',
+                'endpoint': 'GET /agent/approvals?status=executing',
+            })
+        if approvals_summary['counts']['pending']:
+            attention_items.append({
+                'machine': 'approval',
+                'state': 'pending',
+                'category': 'waiting_human',
+                'count': approvals_summary['counts']['pending'],
+                'safe_to_retry': False,
+                'next_step': '存在待人工审批的高风险草稿请求，请核对后批准或拒绝。',
+                'endpoint': 'GET /agent/approvals?status=pending',
+            })
+        if jobs_summary.get('status') == 'unavailable':
+            attention_items.append({
+                'machine': 'job',
+                'state': 'unavailable',
+                'category': 'degraded',
+                'safe_to_retry': False,
+                'error_code': jobs_summary.get('error_code') or 'StoreUnavailable',
+                'next_step': '后台任务存储文件存在但当前只读不可访问（如只读目录 WAL 缺失或文件损坏），无法确认是否存在中断或待恢复任务；请检查存储目录权限与数据库完整性。',
+                'endpoint': 'GET /jobs',
+            })
+        if jobs_summary['counts']['attention_required']:
+            attention_items.append({
+                'machine': 'job',
+                'category': 'degraded',
+                'count': jobs_summary['counts']['attention_required'],
+                'resumable': jobs_summary['counts']['resumable'],
+                'next_step': '存在中断或未完成的后台任务，请核对检查点状态后再决定是否恢复。',
+                'endpoint': 'GET /jobs',
+            })
+        if breaker_info['requires_human_attention']:
+            attention_items.append({
+                'machine': 'reranker_circuit',
+                'category': breaker_info['category'],
+                'safe_to_retry': breaker_info['safe_to_retry'],
+                'next_step': breaker_info['next_step'],
+            })
+        readiness_payload = {**ready_state, 'state_info': ready_info}
+        if index_summary is not None:
+            readiness_payload['index'] = index_summary
+        return {
+            'readiness': readiness_payload,
+            'reranker_circuit': {**breaker, 'state_info': breaker_info},
+            'approvals': approvals_summary,
+            'jobs': jobs_summary,
+            'attention_required': bool(attention_items),
+            'attention_items': attention_items,
+            'active_requests': admission.active,
+            'state_machines_catalog_url': '/system/state-machines',
+        }
     except Exception as exc:
         raise _safe_error(exc) from None
 
@@ -390,7 +1055,6 @@ def _session_material(owner, sid, query, *, memory=None, context=None, state=Non
 def _summary_generate(*, payload, budget=None):
     """Optional semantic call shares the active request deadline and usage cap."""
     from core.model_clients import create_completion, get_model_client
-    from core.model_outcomes import text_from_choice
     from core.session_summary import SUMMARY_PROMPT
     response = create_completion(get_model_client(), stage='session_summary',
         model=cfg.DEEPSEEK_MODEL, temperature=0,
@@ -441,7 +1105,6 @@ def _prepare_session_context(owner, sid, query, memory, context, scope):
 
 def _candidate_generate(*, payload, budget=None):
     from core.model_clients import create_completion,get_model_client
-    from core.model_outcomes import text_from_choice
     from core.session_candidates import CANDIDATE_PROMPT
     response=create_completion(get_model_client(),stage='context_candidates',model=cfg.DEEPSEEK_MODEL,
         temperature=0,max_tokens=cfg.CONTEXT_CANDIDATE_MAX_OUTPUT_TOKENS,timeout=cfg.LLM_TIMEOUT,
@@ -733,6 +1396,7 @@ def _chat_turn(request, identity, runner, *, context=None, admitted=False, class
                 include_in_context=(can_commit_answer(response.answer,response.metadata)
                                     and not response.metadata.get('exclude_from_model_context')),evidence_refs=refs)
             response.metadata['turn_id'] = turn_id
+            response.metadata['state_info'] = describe_agent_run_state(response.metadata)
         if failure is not None:
             raise failure
         return response
@@ -960,14 +1624,17 @@ async def chat_stream(request: AgentRequest, identity: Identity = Depends(requir
                         include_in_context=(can_commit_answer(answer,metadata)
                                             and not metadata.get('exclude_from_model_context')),evidence_refs=refs)
                     metadata['turn_id'] = turn_id
+                    metadata['state_info'] = describe_agent_run_state(metadata)
             event = {'sources':sources,'session_id':session_id,'metadata':metadata}
             if error:
                 event['error'] = error
             emit(event)
             emit('[DONE]')
         except Exception as exc:
+            error_metadata = {'status': 'error', 'completion_status': 'error'}
+            error_metadata['state_info'] = describe_agent_run_state(error_metadata)
             emit({'error': _safe_error(exc).detail,
-                  'metadata': {'status': 'error', 'completion_status': 'error'}, 'session_id': session_id})
+                  'metadata': error_metadata, 'session_id': session_id})
             emit('[DONE]')
 
     async def event_generator():
@@ -990,7 +1657,17 @@ async def chat_stream(request: AgentRequest, identity: Identity = Depends(requir
                     yield 'data: [DONE]\n\n'
                     return
                 yield f'data: {json.dumps(item, ensure_ascii=False)}\n\n'
-            yield 'data: {"error":"Stream stopped or timed out"}\n\n'
+            timeout_metadata = {
+                'status': 'timeout' if time.monotonic() >= deadline else 'error',
+                'completion_status': 'incomplete',
+            }
+            timeout_metadata['state_info'] = describe_agent_run_state(timeout_metadata)
+            timeout_event = {
+                'error': 'Stream stopped or timed out',
+                'metadata': timeout_metadata,
+                'session_id': session_id,
+            }
+            yield f'data: {json.dumps(timeout_event, ensure_ascii=False)}\n\n'
         finally:
             stopped.set()
     return StreamingResponse(event_generator(), media_type='text/event-stream')
@@ -1080,7 +1757,6 @@ def history_evidence(session_id: str = Query(...,min_length=1,max_length=128),
 
 
 # Read-only evidence endpoints share admission limits with model/index work.
-from api.evidence_routes import evidence_router
 app.include_router(evidence_router(admission, _safe_error))
 
 
@@ -1142,8 +1818,15 @@ def _job_manager():
     return _jobs
 
 
-from api.mailbox_routes import mailbox_router
 app.include_router(mailbox_router(admission, _job_manager))
+
+
+def _with_job_state(job: dict) -> dict:
+    return {**job, 'state_info': describe_job_state(job)}
+
+
+def _with_approval_state(item: dict) -> dict:
+    return {**item, 'state_info': describe_approval_state(item)}
 
 
 @app.post('/jobs/agent', status_code=202)
@@ -1156,7 +1839,7 @@ def submit_agent_job(request: AgentRequest, identity: Identity = Depends(require
         payload=req.model_dump()
         if sessions.repository is not None:
             payload['_session_epoch']=sessions.repository.context_epoch(identity.owner_id,req.session_id)
-        return _job_manager().submit(identity.owner_id,'agent',payload,req.operation_key)
+        return _with_job_state(_job_manager().submit(identity.owner_id,'agent',payload,req.operation_key))
     except Exception as exc:
         raise _safe_error(exc) from None
 
@@ -1164,7 +1847,7 @@ def submit_agent_job(request: AgentRequest, identity: Identity = Depends(require
 @app.post('/jobs/index',status_code=202)
 def submit_index_job(request: Optional[IndexRequest] = Body(None), identity: Identity = Depends(require_identity)):
     try:
-        return _job_manager().submit(identity.owner_id,'index',request.model_dump() if request else {})
+        return _with_job_state(_job_manager().submit(identity.owner_id,'index',request.model_dump() if request else {}))
     except Exception as exc:
         raise _safe_error(exc) from None
 
@@ -1196,7 +1879,7 @@ def find_job_operation(operation_key: str, identity: Identity = Depends(require_
 @app.post('/jobs/{job_id}/cancel')
 def cancel_job(job_id: str, identity: Identity = Depends(require_identity)):
     try:
-        return _job_manager().cancel(identity.owner_id,job_id)
+        return _with_job_state(_job_manager().cancel(identity.owner_id,job_id))
     except Exception as exc:
         raise _safe_error(exc) from None
 
@@ -1206,7 +1889,7 @@ def resume_job(job_id: str, identity: Identity = Depends(require_identity)):
     try:
         if _visible_job(identity.owner_id,job_id).get('error_code')=='session_invalidated':
             raise ValueError('Session memory was deleted; this job cannot resume')
-        return _job_manager().resume(identity.owner_id,job_id)
+        return _with_job_state(_job_manager().resume(identity.owner_id,job_id))
     except Exception as exc:
         raise _safe_error(exc) from None
 
@@ -1216,9 +1899,11 @@ def list_agent_approvals(status: Optional[str] = None, limit: int = Query(50,ge=
                         cursor: Optional[str] = Query(None,max_length=1024),
                         include_payload: bool = Query(True), identity: Identity = Depends(require_identity)):
     try:
-        page = ApprovalStore().list_page(status=status,owner_id=identity.owner_id,limit=limit,
-                                        cursor=cursor,include_payload=include_payload)
-        return {'approvals':page['items'],'next_cursor':page['next_cursor'],'limit':page['limit']}
+        with _approval_store() as store:
+            page = store.list_page(status=status,owner_id=identity.owner_id,limit=limit,
+                                   cursor=cursor,include_payload=include_payload)
+        return {'approvals':[_with_approval_state(item) for item in page['items']],
+                'next_cursor':page['next_cursor'],'limit':page['limit']}
     except Exception as exc:
         raise _safe_error(exc) from None
 
@@ -1230,8 +1915,10 @@ def approve_agent_action(approval_id: str, reviewer: str = Body('human'), note: 
     """Reviewer is accepted for compatibility; the trusted identity is persisted."""
     try:
         provider = create_mail_provider_from_settings()
-        return ApprovalStore().approve(approval_id, reviewer=identity.owner_id, note=note,
-                                       owner_id=identity.owner_id, executor=provider.execute_approval)
+        with _approval_store() as store:
+            result = store.approve(approval_id, reviewer=identity.owner_id, note=note,
+                                   owner_id=identity.owner_id, executor=provider.execute_approval)
+        return _with_approval_state(result)
     except Exception as exc:
         raise _safe_error(exc) from None
 
@@ -1240,7 +1927,9 @@ def approve_agent_action(approval_id: str, reviewer: str = Body('human'), note: 
 def reject_agent_action(approval_id: str, reviewer: str = Body('human'), note: str = Body('', max_length=2000),
                         identity: Identity = Depends(require_identity)):
     try:
-        return ApprovalStore().reject(approval_id, reviewer=identity.owner_id, note=note, owner_id=identity.owner_id)
+        with _approval_store() as store:
+            result = store.reject(approval_id, reviewer=identity.owner_id, note=note, owner_id=identity.owner_id)
+        return _with_approval_state(result)
     except Exception as exc:
         raise _safe_error(exc) from None
 
@@ -1253,10 +1942,12 @@ def reconcile_agent_action(approval_id: str,
         result: Optional[dict] = Body(None), execution_stopped: bool = Body(False),
         identity: Identity = Depends(require_identity)):
     try:
-        return ApprovalStore().reconcile(approval_id, outcome, evidence,
-            reviewer=identity.owner_id, owner_id=identity.owner_id,
-            expected_payload_hash=expected_payload_hash, result=result,
-            execution_stopped=execution_stopped)
+        with _approval_store() as store:
+            reconciled = store.reconcile(approval_id, outcome, evidence,
+                reviewer=identity.owner_id, owner_id=identity.owner_id,
+                expected_payload_hash=expected_payload_hash, result=result,
+                execution_stopped=execution_stopped)
+        return _with_approval_state(reconciled)
     except Exception as exc:
         raise _safe_error(exc) from None
 
@@ -1282,6 +1973,7 @@ def query(request: QueryRequest, identity: Identity = Depends(require_identity))
             metadata={**outcome_metadata(answer),'run_id':context.run_id,
                 'context_metrics':dict(context.context_metrics),'model_usage':model_metrics_snapshot(context)}
             _recorded_evidence(metadata,context,display_text(answer))
+            metadata['state_info'] = describe_agent_run_state(metadata)
             return QueryResponse(answer=display_text(answer), sources=results, metadata=metadata)
     except Exception as exc:
         raise _safe_error(exc) from None
@@ -1299,12 +1991,14 @@ def _visible_job(owner,job_id,*,store=None):
         if original!=epoch:
             public.update(status='cancelled',result=None,progress={},resumable=False,
                           error_code='session_invalidated',resume_block_reason='session_invalidated')
+    public['state_info'] = describe_job_state(public)
     return public
 
 
 def _context_progress(owner, sid):
     store=_jobs.store if _jobs is not None else (JobStore(cfg.JOB_STORE_PATH) if os.path.isfile(cfg.JOB_STORE_PATH) else None)
-    if store is None:return []
+    if store is None:
+        return []
     return [{key:row.get(key) for key in ('id','kind','status','progress','error_code')}
             for row in (_visible_job(owner,item['id'],store=store) for item in store.session_jobs(owner,sid))]
 
@@ -1332,7 +2026,6 @@ def _read_stored_result(owner,sid,run_id,result_id,*,start,limit):
     return page
 
 
-from api.context_routes import context_router
 app.include_router(context_router(lambda:sessions,_safe_error,progress_provider=_context_progress,
                                   summary_rebuild=_rebuild_summary,result_reader=_read_stored_result))
 

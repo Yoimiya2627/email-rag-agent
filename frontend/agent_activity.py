@@ -1,6 +1,13 @@
 """Display only the Agent job explicitly bound to the current conversation."""
 
-_TERMINAL = {'succeeded', 'failed', 'cancelled', 'interrupted', 'incomplete', 'invalid'}
+from core.state_machines import (
+    JOB_ACTIVE_STATES,
+    JOB_TERMINAL_STATES,
+    describe_job_state,
+    resolve_state_info,
+)
+
+_TERMINAL = JOB_TERMINAL_STATES | {'invalid'}
 
 
 def _invalidate_http_cache(st):
@@ -70,8 +77,19 @@ def render_agent_activity(st, get, post) -> bool:
         if (old_status in _TERMINAL) != (status in _TERMINAL):
             _invalidate_http_cache(st)
             st.rerun(scope='app')
-        if status in {'queued', 'running'}:
-            st.caption('正在等待助手开始处理…' if status == 'queued' else '助手正在处理你的请求…')
+        job_info = (
+            resolve_state_info(job, describe_job_state, required_keys=('label', 'effective_state'))
+            if status != 'invalid'
+            else describe_job_state({'status': status, 'cancel_requested': job.get('cancel_requested'),
+                                     'resumable': job.get('resumable'),
+                                     'resume_block_reason': job.get('resume_block_reason'),
+                                     'error_code': job.get('error_code')})
+        )
+        if status in JOB_ACTIVE_STATES:
+            caption = ('正在等待助手开始处理…' if status == 'queued'
+                       else '正在停止本次任务…' if job_info.get('effective_state') == 'cancelling'
+                       else '助手正在处理你的请求…')
+            st.caption(caption)
             if job.get('cancel_requested'):
                 st.info('停止请求已送达，正在等待当前步骤结束。')
             elif st.button('停止本次任务', key='agent_activity_cancel_' + job_id):
@@ -81,10 +99,8 @@ def render_agent_activity(st, get, post) -> bool:
                 else:
                     st.info('停止请求已送达，正在等待当前步骤结束。')
         elif status != 'succeeded' or not isinstance(result.get('answer'), str) or not result['answer'].strip():
-            labels = {'failed': '任务失败', 'cancelled': '任务已停止', 'interrupted': '任务被中断',
-                      'incomplete': '任务尚未完成', 'succeeded': '任务结束，但没有返回回答',
-                      'invalid': '任务与当前会话不匹配'}
-            st.warning(labels.get(status, '暂时无法确认任务状态') + '。请到高级工具查看详情或恢复任务。')
+            headline = '任务结束，但没有返回回答' if status == 'succeeded' else job_info['label']
+            st.warning(headline + '。请到高级工具查看详情或恢复任务。')
 
     activity()
     if not still_current():

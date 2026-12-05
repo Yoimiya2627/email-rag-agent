@@ -241,6 +241,46 @@ def result_evidence(result: dict) -> list[dict]:
             and (source.get("content") or source.get("snippet"))]
 
 
+def _slim_candidate_metadata(metadata: dict) -> dict:
+    """Keep only lightweight display/provenance fields in model-facing candidate metadata."""
+    slim = {key: metadata[key] for key in ("subject", "sender", "date") if key in metadata}
+    if metadata.get("table_context"):
+        slim["table_context"] = metadata["table_context"]
+    return slim
+
+
+def _slim_candidate_row(row: dict) -> dict:
+    """Return a non-mutating copy with slimmed metadata and rounded score."""
+    slim = dict(row)
+    if isinstance(row.get("metadata"), dict):
+        slim["metadata"] = _slim_candidate_metadata(row["metadata"])
+    score = row.get("score")
+    if isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score):
+        slim["score"] = round(score, 4)
+    return slim
+
+
+def _strip_item_continuation_cursors(view: Any) -> Any:
+    """Drop per-item continuation_cursor after refresh_visible_references set next_cursor."""
+    if not isinstance(view, dict):
+        return view
+    data = view.get("data")
+    if not isinstance(data, dict) or data.get("page_kind") != "search_candidates":
+        return view
+    items = data.get("items")
+    if not isinstance(items, list) or not any(
+        isinstance(row, dict) and "continuation_cursor" in row for row in items
+    ):
+        return view
+    slim_items = [
+        {key: val for key, val in row.items() if key != "continuation_cursor"}
+        if isinstance(row, dict) and "continuation_cursor" in row
+        else row
+        for row in items
+    ]
+    return {**view, "data": {**data, "items": slim_items}}
+
+
 def _result_view(value: dict) -> dict:
     """Avoid duplicate body/chunk/candidate text in a model tool message."""
     view = dict(value)
@@ -253,9 +293,13 @@ def _result_view(value: dict) -> dict:
     data_pairs = {(row["email_id"], row["chunk_id"])
                   for row in result_evidence({"data": data})}
     if "candidate_sources" in view:
-        view["candidate_sources"] = [row for row in view["candidate_sources"]
-            if isinstance(row, dict) and (row.get("email_id"), row.get("chunk_id")) not in data_pairs]
-        if not view["candidate_sources"]:
+        candidates = []
+        for row in view["candidate_sources"] or []:
+            if isinstance(row, dict) and (row.get("email_id"), row.get("chunk_id")) not in data_pairs:
+                candidates.append(_slim_candidate_row(row))
+        if candidates:
+            view["candidate_sources"] = candidates
+        else:
             view.pop("candidate_sources")
     if "evidence_refs" in view:
         from core.evidence import evidence_reference
@@ -277,42 +321,81 @@ def bounded_json(value: Any, limit: int) -> str:
         return json.dumps(item, ensure_ascii=False, default=str, separators=(",", ":"))
     original = encode(value)
     view = _result_view(value) if isinstance(value, dict) else value
-    encoded = encode(view)
+    encoded = encode(_strip_item_continuation_cursors(view))
     if len(encoded) <= limit:
         return encoded
 
-    def shorten(item, chars, count, key=""):
+    preserved_str_keys = {
+        "email_id", "chunk_id", "approval_id", "status", "error_code", "side_effect_state",
+        "machine", "effective_state", "execution_state", "category",
+        "source_version", "source_sha256", "chunk_sha256", "visible_hash", "offset_basis",
+        "next_cursor", "resume_cursor", "continuation_cursor", "page_kind",
+        "attachment_inventory_status", "scope", "decode_status", "mailbox_sync_complete",
+        "result_id", "content_hash", "argument_hash", "call_id", "material_type", "tool",
+    }
+
+    def shorten(item, chars, count, key="", *, depth=0, data_cap=-1):
         if isinstance(item, str):
             # Identifiers and execution state must never become invented values.
-            if key in {"email_id", "chunk_id", "approval_id", "status", "error_code", "side_effect_state",
-                       "source_version", "source_sha256", "chunk_sha256", "visible_hash", "offset_basis",
-                       "next_cursor", "resume_cursor", "continuation_cursor", "page_kind",
-                       "attachment_inventory_status", "scope", "decode_status", "mailbox_sync_complete",
-                       "result_id", "content_hash", "argument_hash", "call_id", "material_type", "tool"}:
+            if key in preserved_str_keys:
                 return item
+            if depth == 1 and key == "data" and data_cap != -1:
+                return item if data_cap is None else item[:data_cap]
             return item[:chars]
         if isinstance(item, list):
-            return [shorten(row, chars, count) for row in item[:count]]
+            return [shorten(row, chars, count, depth=depth + 1, data_cap=data_cap) for row in item[:count]]
         if isinstance(item, dict):
-            return {name: (row if name in {"coverage", "result_ref"} else shorten(row, chars, count, name)) for name, row in item.items()
-                    if name != "evidence_refs"}
+            return {
+                name: (
+                    row if name in {"coverage", "result_ref"}
+                    else shorten(row, chars, count, name, depth=depth + 1, data_cap=data_cap)
+                )
+                for name, row in item.items()
+                if name not in {"evidence_refs", "state_info"}
+            }
         return item
+
+    def try_encode(chars, count, *, data_cap=-1):
+        compact = shorten(view, chars, count, data_cap=data_cap)
+        if isinstance(compact, dict):
+            compact.update(truncated=True, original_chars=len(original),
+                           truncation_note="Only retained items and text prefixes are shown.")
+            if "evidence_refs" in value:
+                compact["evidence_refs"] = []
+            compact = _result_view(refresh_visible_references(compact))
+        else:
+            compact = {"data": compact, "truncated": True, "original_chars": len(original)}
+        candidate = encode(_strip_item_continuation_cursors(compact))
+        return candidate if len(candidate) <= limit else None
 
     # First reduce long passages, then the result count. A 2100-character
     # email normally fits intact after dropping the duplicated body field.
-    for count in (50, 20, 10, 5, 2, 1):
-        for chars in (2000, 1000, 500, 250, 120, 60):
-            compact = shorten(view, chars, count)
-            if isinstance(compact, dict):
-                compact.update(truncated=True, original_chars=len(original),
-                               truncation_note="Only retained items and text prefixes are shown.")
-                if "evidence_refs" in value:
-                    compact["evidence_refs"] = []
-                compact = _result_view(refresh_visible_references(compact))
-            else:
-                compact = {"data": compact, "truncated": True, "original_chars": len(original)}
-            encoded = encode(compact)
-            if len(encoded) <= limit:
+    # For text responses with candidate_sources (e.g. summarize_emails / draft_reply),
+    # decouple data cap from candidate snippet length so all candidate_sources
+    # (and their evidence_refs) and maximum data fit before ever dropping count.
+    preserve_text_data = (
+        isinstance(view, dict)
+        and isinstance(view.get("data"), str)
+        and bool(view["data"])
+        and isinstance(view.get("candidate_sources"), list)
+        and bool(view["candidate_sources"])
+    )
+    count_ladder = (50, 20, 15, 10, 8, 6, 5, 4, 3, 2, 1)
+    char_ladder = (2000, 1000, 500, 250, 120, 60)
+    if preserve_text_data:
+        raw_data_len = len(view["data"])
+        for count in count_ladder:
+            for data_cap in (None, 1600, 1400, 1200):
+                if data_cap is not None and data_cap >= raw_data_len:
+                    continue
+                for candidate_chars in (2000, 1000, 500, 250, 120, 60, 20, 1):
+                    encoded = try_encode(candidate_chars, count, data_cap=data_cap)
+                    if encoded is not None:
+                        return encoded
+    for count in count_ladder:
+        for chars in char_ladder:
+            encoded = try_encode(chars, count)
+            if encoded is not None:
                 return encoded
     error = {"status": "error", "error_code": "output_budget_exceeded", "truncated": True,
              "error": "Tool output cannot fit this budget. Increase the output limit."}

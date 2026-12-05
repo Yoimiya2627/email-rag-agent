@@ -1,5 +1,7 @@
 """Human-readable context inspection. No model payloads or debug JSON by default."""
 
+from core.state_machines import AGENT_RUN_MACHINE, JOB_MACHINE, describe_job_state, resolve_state_info
+
 
 def render_context_metrics(st, metadata):
     material=(metadata or {}).get('session_context') or {}
@@ -54,7 +56,10 @@ def render_task_context(st,get,post,sid):
     for issue in task.get('open_questions',[]):
         st.text('待解决：'+str(issue))
     for job in state.get('execution_progress',[]):
-        st.caption(f"执行记录 {job.get('id','')}：{job.get('status','unknown')}（来自后台任务）")
+        status = job.get('status', 'unknown')
+        job_info = resolve_state_info(job, describe_job_state, required_keys=('label',))
+        label = job_info['label'] if status in JOB_MACHINE.states else JOB_MACHINE.label_for(status, default=str(status))
+        st.caption(f"执行记录 {job.get('id','')}：{label}（{status}）（来自后台任务）")
     for event in state.get('user_events',[]):
         if event.get('event_type')!='current_user_request':
             st.info('用户修正：'+event.get('text',''))
@@ -75,12 +80,16 @@ def render_task_context(st,get,post,sid):
         payload.update(session_id=sid,expected_version=item['version'])
         if st.button('确认这条记忆',key=f"confirm-{sid}-{item['key']}-{item['version']}"):
             result=post('/chat/facts/confirm',payload)
-            if result.get('error'): st.error(result['error'])
-            else: st.rerun()
+            if result.get('error'):
+                st.error(result['error'])
+            else:
+                st.rerun()
         if st.button('撤销这条候选',key=f"reject-{sid}-{item['key']}-{item['version']}"):
             result=post('/chat/facts/revoke',payload)
-            if result.get('error'): st.error(result['error'])
-            else: st.rerun()
+            if result.get('error'):
+                st.error(result['error'])
+            else:
+                st.rerun()
     if not st.checkbox('设置或切换任务',key='context-tasks-'+sid):
         return
     tasks=(get('/chat/tasks',params={'session_id':sid}) or {}).get('tasks',[])
@@ -88,8 +97,10 @@ def render_task_context(st,get,post,sid):
         choice=st.selectbox('已有任务',[item['task_id'] for item in tasks],key='task-choice-'+sid)
         if st.button('切换到所选任务',key='task-switch-'+sid):
             result=post('/chat/tasks/select',{'session_id':sid,'task_id':choice,'expected_revision':state.get('revision',0)})
-            if result.get('error'): st.error(result['error'])
-            else: st.rerun()
+            if result.get('error'):
+                st.error(result['error'])
+            else:
+                st.rerun()
     page=get('/chat/history',params={'session_id':sid,'limit':100}) or {}
     rows=page.get('turns',[])
     if rows:
@@ -102,18 +113,23 @@ def render_task_context(st,get,post,sid):
             result=post('/chat/tasks',{'session_id':sid,'task_id':uuid.uuid4().hex,'goal':goal,
                 'objects':[value.strip() for value in objects.replace('，',',').split(',') if value.strip()],
                 'source_turn_id':source,'expected_revision':state.get('revision',0)})
-            if result.get('error'): st.error(result['error'])
-            else: st.rerun()
+            if result.get('error'):
+                st.error(result['error'])
+            else:
+                st.rerun()
 
 
 def render_history_hit(st,get,sid,row):
     tid=row['turn_id']
-    st.caption('来源轮次：'+tid+' · 状态：'+str((row.get('metadata') or {}).get('status','success')))
+    raw_status = str((row.get('metadata') or {}).get('status','success'))
+    status_label = AGENT_RUN_MACHINE.label_for(raw_status, default=raw_status)
+    st.caption(f"来源轮次：{tid} · 状态：{status_label}（{raw_status}）")
     if row.get('hits'):
         for hit in row['hits']:
             st.text(hit['text'])
     else:
-        st.text(row['query'][:400]);st.text(row['answer'][:400])
+        st.text(row['query'][:400])
+        st.text(row['answer'][:400])
     field=st.selectbox('展开原文',['query','answer'],key='turn-field-'+sid+'-'+tid,
                        format_func=lambda value:'用户要求' if value=='query' else '历史助手回答')
     key='turn-page-'+sid+'-'+tid+'-'+field

@@ -15,6 +15,7 @@ import sqlite3
 import time
 
 from core.history_index import ANALYZER_VERSION, tokens
+from core.state_machines import MAIL_SEARCH_INDEX_MACHINE
 
 INDEX_VERSION = 'mail-fts-v1:' + ANALYZER_VERSION
 MAX_QUERY_CHARS = 500
@@ -132,6 +133,8 @@ def ensure(db):
                     if not db.execute('SELECT 1 FROM sqlite_master WHERE name=?', (name,)).fetchone():
                         raise MailSearchError('index_schema_incomplete')
                 return {'version': INDEX_VERSION, 'rebuilt': False}
+            if version and version[0] != INDEX_VERSION:
+                MAIL_SEARCH_INDEX_MACHINE.validate_transition('ready', 'not_ready', action='version_mismatch')
         with _atomic(db):
             columns = {row[1] for row in db.execute('PRAGMA table_info(messages)')}
             if not {'key', 'email', 'present', 'status', 'folder', 'flags'}.issubset(columns):
@@ -161,14 +164,33 @@ def ensure(db):
                     raise MailSearchError('invalid_stored_document') from None
                 _update(db, key, email)
                 indexed += 1
+            MAIL_SEARCH_INDEX_MACHINE.validate_transition('not_ready', 'ready', action='ensure_rebuild')
             db.execute("INSERT OR REPLACE INTO mail_search_meta VALUES ('version',?)", (INDEX_VERSION,))
         return {'version': INDEX_VERSION, 'rebuilt': True, 'indexed_count': indexed}
     except sqlite3.Error as exc:
         raise MailSearchError('index_write_failed') from exc
 
 
+def _version_matches(db) -> bool:
+    try:
+        row = db.execute("SELECT value FROM mail_search_meta WHERE key='version'").fetchone()
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if 'no such table' in msg or 'no such column' in msg:
+            return False
+        raise
+    return bool(row is not None and row[0] == INDEX_VERSION)
+
+
 def update(db, key, email_or_None):
     """Replace one document atomically; None removes all of its indexed terms."""
+    try:
+        ready = _version_matches(db)
+    except sqlite3.Error as exc:
+        raise MailSearchError('index_write_failed') from exc
+    from_state = 'ready' if ready else 'not_ready'
+    action = 'upsert_message' if email_or_None is not None else 'remove_message'
+    MAIL_SEARCH_INDEX_MACHINE.validate_transition(from_state, 'ready', action=action)
     try:
         with _atomic(db):
             _update(db, key, email_or_None)
@@ -181,7 +203,10 @@ def _ready(db):
         row = db.execute("SELECT value FROM mail_search_meta WHERE key='version'").fetchone()
     except sqlite3.OperationalError:
         raise MailSearchError('index_not_ready') from None
-    if row is None or row[0] != INDEX_VERSION:
+    if row is None:
+        raise MailSearchError('index_not_ready')
+    if row[0] != INDEX_VERSION:
+        MAIL_SEARCH_INDEX_MACHINE.validate_transition('ready', 'not_ready', action='version_mismatch')
         raise MailSearchError('index_not_ready')
 
 
@@ -206,6 +231,8 @@ def status(db):
                              parameters).fetchone()[0]
     except sqlite3.Error:
         raise MailSearchError('index_status_failed') from None
+    if indexed != total:
+        MAIL_SEARCH_INDEX_MACHINE.validate_transition('ready', 'incomplete', action='detect_missing_coverage')
     return {'status': 'ready' if indexed == total else 'incomplete', 'version': INDEX_VERSION,
             'indexed_count': indexed, 'eligible_count': total, 'missing_count': total - indexed,
             'scope': 'current_database_present_parsed_messages'}

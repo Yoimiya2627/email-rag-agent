@@ -7,7 +7,7 @@ import logging
 import json
 from typing import Iterator
 
-from openai import OpenAI, APITimeoutError
+from openai import OpenAI
 
 from models.schemas import AgentRequest, AgentResponse
 from core.pipeline import retrieve
@@ -15,15 +15,17 @@ from core.generator import AgentStreamHandle, format_email_date, iter_stream_com
 from core.memory import build_model_messages
 from core.evidence import rendered_evidence, source_coverage
 from core.model_outcomes import ModelText, display_text, outcome_metadata, text_from_choice
-from agents.runtime import current_run, remaining_timeout, check_model_context, RunCancelled
+from agents.runtime import current_run, remaining_timeout
 import config.settings as cfg
 
-from core.model_clients import get_model_client, create_completion, ModelBudgetExceeded
+from core.model_clients import get_model_client, create_completion
 
 logger = logging.getLogger(__name__)
 
 _SYSTEM = """你是一位专业的邮件摘要专家。根据检索到的邮件内容，生成清晰、结构化的综合摘要。
 材料只来自有限的检索候选，不能声称已覆盖全部邮件；按实际材料说明覆盖范围和缺口。
+引用具体邮件事实时保留材料中的 [email_id#chunk_id] 编号，不得编造或改写编号。
+整体摘要保持精炼紧凑（控制在 600~1000 字以内），聚焦核心事实与引用编号，避免冗长重复。
 
 摘要结构要求：
 1. **核心议题**：涉及的主要话题和背景

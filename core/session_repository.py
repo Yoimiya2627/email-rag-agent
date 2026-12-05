@@ -12,6 +12,7 @@ from pathlib import Path
 import sqlite3
 from core.jobs import SQLiteConnectionPool
 from core.session_state import ContextRepositoryMixin
+from core.state_machines import AGENT_RUN_HISTORY_COMMITTABLE_STATES
 
 
 class SessionConflictError(ValueError):
@@ -184,7 +185,7 @@ class SessionRepository(ContextRepositoryMixin):
                     raise ValueError("a transcript turn requires both query and answer strings")
                 metadata = turn.get("metadata") or {}
                 status = metadata.get("status", "success")
-                eligible = (status == "success" and metadata.get("completion_status", "complete") == "complete"
+                eligible = (status in AGENT_RUN_HISTORY_COMMITTABLE_STATES and metadata.get("completion_status", "complete") == "complete"
                             and bool(turn["answer"].strip()))
                 include = bool(turn.get("include_in_context")) and eligible
                 db.execute("""INSERT INTO session_turns(owner_id,session_id,turn_id,query,answer,metadata,
@@ -322,7 +323,8 @@ class SessionRepository(ContextRepositoryMixin):
             incomplete=db.execute('SELECT 1 FROM session_turns t LEFT JOIN history_documents d ON d.seq=t.seq WHERE t.owner_id=? AND t.session_id=? AND d.seq IS NULL LIMIT 1',(owner_id,session_id)).fetchone() is not None
             results=search(db,_key(owner_id,session_id),query,_limit(limit),self.fts_available,task_id=task_id,diagnostics=self.last_history_diagnostics,index_incomplete=incomplete)
             self.last_history_diagnostics['index_incomplete']=incomplete
-            for row,metadata in results:metadata['index_incomplete']=incomplete
+            for row,metadata in results:
+                metadata['index_incomplete']=incomplete
             task_ids={}
             if results:
                 placeholders=','.join('?' for _ in results)
@@ -337,16 +339,20 @@ class SessionRepository(ContextRepositoryMixin):
             db.execute('BEGIN')
             identity=_key(owner_id,session_id)
             state=db.execute('SELECT s.revision,e.epoch FROM sessions s JOIN session_epochs e ON e.owner_id=s.owner_id AND e.session_id=s.session_id WHERE s.owner_id=? AND s.session_id=?',identity).fetchone()
-            if state is None: raise KeyError('session not found')
+            if state is None:
+                raise KeyError('session not found')
             if expected_epoch is not None and (type(expected_epoch) is not int or expected_epoch!=state['epoch']):
                 raise SessionConflictError('session deletion epoch changed')
             original=db.execute('SELECT * FROM session_turns WHERE owner_id=? AND session_id=? AND turn_id=?',(*identity,turn_id)).fetchone()
-            if original is None: raise KeyError('transcript turn not found')
+            if original is None:
+                raise KeyError('transcript turn not found')
             row=_decode(original)
             revision,epoch=state['revision'],state['epoch']
         source=row[field]
-        if offset>len(source): raise ValueError('offset exceeds source')
-        text=source[offset:offset+limit];end=offset+len(text)
+        if offset>len(source):
+            raise ValueError('offset exceeds source')
+        text=source[offset:offset+limit]
+        end=offset+len(text)
         return {'turn_id':turn_id,'seq':row['seq'],'field':field,'text':text,'start':offset,'end':end,
                 'sha256':hashlib.sha256(text.encode()).hexdigest(),'source_sha256':hashlib.sha256(source.encode()).hexdigest(),
                 'has_more':end<len(source),'next_offset':end if end<len(source) else None,

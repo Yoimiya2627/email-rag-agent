@@ -2,7 +2,6 @@
 from contextlib import contextmanager
 import json
 import re
-import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -15,9 +14,11 @@ from core.jobs import (
     _mark_schema_initialized,
     _schema_initialized,
 )
+from core.state_machines import (
+    JOB_TERMINAL_STATES as _TERMINAL,
+    MAIL_SCHEDULE_MACHINE,
+)
 
-
-_TERMINAL = {'succeeded', 'failed', 'incomplete', 'cancelled', 'interrupted'}
 _MAX_FAILURES = 8
 _SAFE_ERRORS = {'authentication_failed', 'imap_authentication_failed', 'credential_binding_changed',
                 'account_sync_busy', 'secure_storage_failed', 'unsupported_secure_storage',
@@ -44,6 +45,14 @@ def _scope(enabled, folders, interval, maximum):
         raise ValueError('invalid_schedule_interval')
     if type(maximum) is not int or not 1 <= maximum <= 2000:
         raise ValueError('invalid_schedule_batch')
+
+
+def _row_state(row):
+    return (
+        'disabled' if not row['enabled'] else
+        'blocked' if row['failure_count'] >= _MAX_FAILURES else
+        'active' if row['operation_key'] else 'waiting'
+    )
 
 
 class MailScheduleStore:
@@ -90,8 +99,7 @@ class MailScheduleStore:
                    'revision', 'next_due', 'failure_count', 'last_error', 'last_job_id', 'updated')}
         result['enabled'] = bool(row['enabled'])
         result['folders'] = json.loads(row['folders'])
-        result['state'] = ('disabled' if not row['enabled'] else 'blocked' if row['failure_count'] >= _MAX_FAILURES
-                           else 'active' if row['operation_key'] else 'waiting')
+        result['state'] = _row_state(row)
         return result
 
     def get(self, owner, account_id):
@@ -109,6 +117,16 @@ class MailScheduleStore:
         _identity(owner, account_id)
         _scope(enabled, folders, interval_seconds, max_messages)
         with self._db() as db:
+            prev_row = db.execute('SELECT * FROM mail_schedules WHERE owner=? AND account_id=?',
+                                  (owner, account_id)).fetchone()
+            prev_state = _row_state(prev_row) if prev_row is not None else 'disabled'
+            has_op = bool(prev_row is not None and prev_row['operation_key'])
+            if not enabled:
+                MAIL_SCHEDULE_MACHINE.validate_transition(prev_state, 'disabled', action='pause_schedule')
+            elif has_op:
+                MAIL_SCHEDULE_MACHINE.validate_transition(prev_state, 'active', action='save_schedule_while_active')
+            else:
+                MAIL_SCHEDULE_MACHINE.validate_transition(prev_state, 'waiting', action='save_schedule')
             db.execute('''INSERT INTO mail_schedules
                 (owner,account_id,enabled,folders,interval_seconds,max_messages,revision,next_due,updated)
                 VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(owner,account_id) DO UPDATE SET
@@ -174,6 +192,14 @@ class MailScheduler:
 
     def _fail(self, db, row, code, *, clear=True):
         count = row['failure_count'] + 1
+        current_state = _row_state(row)
+        if row['enabled'] and current_state != 'blocked':
+            if count >= _MAX_FAILURES:
+                MAIL_SCHEDULE_MACHINE.validate_transition(current_state, 'blocked', action='block_on_failures')
+            elif clear:
+                MAIL_SCHEDULE_MACHINE.validate_transition(current_state, 'waiting', action='retry_after_failure')
+            else:
+                MAIL_SCHEDULE_MACHINE.validate_transition(current_state, 'active', action='retry_in_flight_failure')
         next_due = None if count >= _MAX_FAILURES else self.clock() + min(3600, row['interval_seconds'] * 2 ** (count - 1))
         safe = code if code in _SAFE_ERRORS or code in {'partial_sync', 'job_missing', 'invalid_job_binding'} else 'schedule_operation_failed'
         db.execute('''UPDATE mail_schedules SET failure_count=?,last_error=?,next_due=?,updated=?
@@ -224,6 +250,7 @@ class MailScheduler:
                 except Exception as exc:
                     self._fail(db, row, type(exc).__name__)
                     return
+                MAIL_SCHEDULE_MACHINE.validate_transition(_row_state(row), 'active', action='dispatch_batch')
                 db.execute('''UPDATE mail_schedules SET operation_key=?,attempt_revision=revision,pending_request=?
                               WHERE owner=? AND account_id=?''',
                            ('imap-schedule-'+uuid.uuid4().hex, json.dumps(request), owner, account_id))
@@ -265,6 +292,7 @@ class MailScheduler:
                     self._fail(db, row, 'partial_sync' if failed else job.get('error_code', 'schedule_operation_failed'))
                     return
                 delay = 5 if result.get('remaining_eligible', 0) > 0 else row['interval_seconds']
+                MAIL_SCHEDULE_MACHINE.validate_transition(_row_state(row), 'waiting', action='complete_batch')
                 db.execute('''UPDATE mail_schedules SET next_due=?,failure_count=0,last_error=NULL,updated=?
                               WHERE owner=? AND account_id=?''', (self.clock()+delay, self.clock(), owner, account_id))
                 self._clear(db, row)

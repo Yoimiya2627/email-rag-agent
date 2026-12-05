@@ -6,6 +6,7 @@ import time
 
 from core.memory import ConversationMemory
 from core.session_repository import SessionRepository, excerpt_summary, format_session_title
+from core.state_machines import SESSION_CACHE_MACHINE
 
 
 class SessionBusyError(RuntimeError):
@@ -20,6 +21,12 @@ class _Session:
     revision: int = 0
     invalidated: bool = False
     cached_bytes: int = 0
+
+    @property
+    def state(self) -> str:
+        if self.invalidated:
+            return "invalidated"
+        return "active" if self.active else "idle"
 
 
 class SessionStore:
@@ -144,22 +151,27 @@ class SessionStore:
                         if not idle:
                             raise SessionBusyError('Session capacity reached')
                         self._pop_entry_locked(min(idle)[1])
-                    entry = _Session(memory=ConversationMemory(self.max_history_turns), touched=now, active=True)
+                    entry = _Session(memory=ConversationMemory(self.max_history_turns), touched=now)
+                    SESSION_CACHE_MACHINE.validate_transition(entry.state, "active", action="enter_turn")
+                    entry.active = True
                     entry.memory.cache_byte_limit = self.max_cached_bytes
                     self._put_entry_locked(key, entry, 0)
                     created_placeholder = True
                 else:
+                    SESSION_CACHE_MACHINE.validate_transition(entry.state, "active", action="enter_turn")
                     entry.active = True
                     cached_rev = entry.revision
             try:
                 if need_load:
                     loaded = self._load(owner_id, session_id)
+                    SESSION_CACHE_MACHINE.validate_transition(loaded.state, "active", action="enter_turn")
                     loaded.active = True
                     loaded.touched = now
                     entry = loaded
                 elif self.repository is not None:
                     if self.repository.revision(owner_id, session_id) != cached_rev:
                         loaded = self._load(owner_id, session_id)
+                        SESSION_CACHE_MACHINE.validate_transition(loaded.state, "active", action="enter_turn")
                         loaded.active = True
                         loaded.touched = now
                         entry = loaded
@@ -168,7 +180,12 @@ class SessionStore:
                     if created_placeholder:
                         self._pop_entry_locked(key)
                     elif self._entries.get(key) is entry:
-                        entry.active = False
+                        if entry.invalidated:
+                            entry.active = False
+                            self._pop_entry_locked(key)
+                        else:
+                            SESSION_CACHE_MACHINE.validate_transition(entry.state, "idle", action="abort_turn")
+                            entry.active = False
                 raise
             with self._lock:
                 current = self._entries.get(key)
@@ -182,6 +199,7 @@ class SessionStore:
                     self._pop_entry_locked(key)
                     raise SessionBusyError('Active session histories exhaust the cache byte budget; retry when a turn finishes')
                 snapshot = entry.memory.snapshot()
+        committed_ok = False
         try:
             yield entry.memory
         except BaseException:
@@ -204,6 +222,7 @@ class SessionStore:
                             entry.revision = new_rev
                     else:
                         entry.memory.committed()
+                committed_ok = True
             except BaseException:
                 entry.memory.restore(snapshot)
                 with self._lock:
@@ -211,10 +230,17 @@ class SessionStore:
                 raise
         finally:
             with self._lock:
-                entry.active = False
-                if entry.invalidated and self._entries.get(key) is entry:
-                    self._pop_entry_locked(key)
+                if entry.invalidated:
+                    entry.active = False
+                    if self._entries.get(key) is entry:
+                        self._pop_entry_locked(key)
                 else:
+                    SESSION_CACHE_MACHINE.validate_transition(
+                        entry.state,
+                        "idle",
+                        action="commit_turn" if committed_ok else "abort_turn",
+                    )
+                    entry.active = False
                     if self._entries.get(key) is entry:
                         self._refresh_entry_bytes_locked(entry)
                     entry.touched = time.monotonic()
@@ -237,7 +263,11 @@ class SessionStore:
             with self._lock:
                 entry = self._entries.get(key)
                 if entry and entry.active:
-                    entry.invalidated = True
+                    if not entry.invalidated:
+                        SESSION_CACHE_MACHINE.validate_transition(
+                            entry.state, "invalidated", action="invalidate_active"
+                        )
+                        entry.invalidated = True
                     entry.revision = -1
                 else:
                     self._pop_entry_locked(key)
