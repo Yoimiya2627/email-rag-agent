@@ -14,7 +14,7 @@
 
 **根因**：DeepSeek `deepseek-v4-flash` 是推理模型，返回 `content` + `reasoning_content` 两个字段，**`max_tokens` 同时覆盖两者**。原代码 6 处调用都按 GPT-3.5 的习惯写了 `128~256`，推理模型的几百 token 推理过程吃光预算，content 永远输出不出来。
 
-**修复**：普通调用 `max_tokens=1500`、高推理量（rerank / 三维度评分）`3000`；content 仍空时从 `reasoning_content` 抽取最后一个 JSON 对象兜底。涉及 `score_response / _rewrite_query / _extract_filters / classify_intent / grade_contexts / rerank` 共 6 个调用点（commit `4d27325` → `b0fc749`）。
+**修复**：普通调用 `max_tokens=1500`、高推理量（rerank / 三维度评分）`3000`；content 仍空时从 `reasoning_content` 抽取最后一个 JSON 对象兜底。涉及 `score_response / _rewrite_query / _extract_filters / classify_intent / grade_contexts / rerank` 共 6 个调用点（commit `c41c4f8` → `a337988`）。
 
 **教训**：从 chat 模型切到推理模型时，`max_tokens` 语义变了。LLM 调用失败的第一反应不该是改 prompt——先看 `finish_reason` 和 `usage.completion_tokens`：`length` + 顶到上限 = max_tokens 问题；非空答非所问 = prompt 问题；`refusal` 非空 = 模型拒答。三种处理完全不同。
 
@@ -28,7 +28,7 @@
 
 **根因**：API 层一行 `tokens = list(stream_generate(...))`。`list(generator)` 会 eager 消费整个生成器、等所有 token 完才返回。等于先把回答全部存到内存、再"假装"逐个 yield 给前端。OpenAI Python SDK 的 stream 是**同步阻塞迭代器**（`__iter__`），不是 async iterator，所以不能直接 `async for`。
 
-**修复**（commit `59f9898`）：用 `asyncio.Queue` + 生产者线程桥接同步 SDK 与 asyncio。生产者线程跑阻塞 `for token in stream_generate(...)`，每个 token 通过 `loop.call_soon_threadsafe(queue.put_nowait, token)` 跨线程投递；消费者协程 `await queue.get()` 逐个 yield SSE 事件。`call_soon_threadsafe` 是跨线程往事件循环投递任务的唯一安全方式——asyncio 队列本身不是线程安全的。
+**修复**（commit `2bdb10a`）：用 `asyncio.Queue` + 生产者线程桥接同步 SDK 与 asyncio。生产者线程跑阻塞 `for token in stream_generate(...)`，每个 token 通过 `loop.call_soon_threadsafe(queue.put_nowait, token)` 跨线程投递；消费者协程 `await queue.get()` 逐个 yield SSE 事件。`call_soon_threadsafe` 是跨线程往事件循环投递任务的唯一安全方式——asyncio 队列本身不是线程安全的。
 
 **教训**：`list()` / `tuple()` 包生成器是隐式的"流式杀手"，code review 时要单独留意。同步 SDK + 异步框架混用时，三个候选方案（换 AsyncSDK / 全同步 / Queue 桥接）选 Queue 桥接因为侵入最小——但代价是要懂跨线程投递的细节。
 
@@ -42,7 +42,7 @@
 
 **根因 + 设计取舍**：第一版的 cache key 想用"语料 hash"——但要算 hash 就得先读全量数据，缓存就白做了。改用 ChromaDB 的 `collection.count()` 做 cache key：O(1)、不读数据，能覆盖"邮件数量没变 = 索引可复用"这个最常见的不变式。
 
-**修复**（commit `8cc5b6e`）：`_bm25_cache: (count, BM25Okapi, chunks, corpus)` 模块级单例，外加 `threading.Lock` 保护**整个 check-then-rebuild 块**——这一步关键。如果不加锁，并发首次冷启动时多个线程都会 miss → 都去重建一次（cache stampede），白白做几次 800ms 的工作。`/index` 和 `/index/clear` 端点显式调 `invalidate_bm25_cache()` 主动失效。
+**修复**（commit `2b157ad`）：`_bm25_cache: (count, BM25Okapi, chunks, corpus)` 模块级单例，外加 `threading.Lock` 保护**整个 check-then-rebuild 块**——这一步关键。如果不加锁，并发首次冷启动时多个线程都会 miss → 都去重建一次（cache stampede），白白做几次 800ms 的工作。`/index` 和 `/index/clear` 端点显式调 `invalidate_bm25_cache()` 主动失效。
 
 **教训**：cache key 选择要避免"为了算 key 先付一遍 cost"。锁要包住"查 + 建"整段而不只是"建"——否则防不住 stampede。规模化（百万级文档）时 in-memory BM25 不现实，需要换 Elasticsearch；当前缓存是 5000~10 万规模下的对症措施。
 
@@ -58,7 +58,7 @@
 
 **根因**：`core/reranker.py` 的 `_consecutive_failures` 是 **module-level 全局变量**。V1~V7 共享同一个 Python 进程、同一个 module 对象——计数器跨版本累积，一旦在 V3 跳闸就再也不会自动恢复。
 
-**修复**（commit `4d27325`）：加 `reset_circuit_breaker()` 公开函数，在 `evaluate_version` 每个版本开始前调用一次。考虑过用进程级隔离（每版起新进程），但 bge-m3 / Cross-Encoder 加载会显著拖慢全量消融；最终选了进程内 reset 的轻量方案。
+**修复**（commit `c41c4f8`）：加 `reset_circuit_breaker()` 公开函数，在 `evaluate_version` 每个版本开始前调用一次。考虑过用进程级隔离（每版起新进程），但 bge-m3 / Cross-Encoder 加载会显著拖慢全量消融；最终选了进程内 reset 的轻量方案。
 
 **教训**：**module-level 全局可变状态 + 长生命周期进程**这个组合天然反消融测试。任何带状态的模块（缓存、计数器、连接池、熔断器、重试预算）在跨条件实验里都需要显式 reset 钩子。这次影响范围只暴露在 reranker 一处，未来新增状态需要维护 reset 清单。清单维护比"事后发现污染再补"代价低得多。同样的问题在生产环境也容易放大：长跑进程的熔断器从早高峰带到晚高峰、从 staging 带到 prod，都是同一类。
 
@@ -86,7 +86,7 @@
 
 **根因**：检索链路被复制到三个地方各自实现，没有单一事实源。某次给产品路径补了后过滤，评测脚本那两份拷贝没同步——三份实现悄悄漂移。评测照常在跑、HTTP 全 200、分数也不离谱，所以漂移一直没被发现。
 
-**修复**（commit `ae05f03`）：抽出 `core/pipeline.py`，把整条检索链路收敛成唯一的 `retrieve()`，`RetrieverAgent` 与两个评测脚本统一改调它——"三份拷贝"变成"一个实现"。改完据此重跑了 RAGAS 消融；后续又新增 V7 Cross-Encoder 作为重排 backend 对照。
+**修复**（commit `45b6891`）：抽出 `core/pipeline.py`，把整条检索链路收敛成唯一的 `retrieve()`，`RetrieverAgent` 与两个评测脚本统一改调它——"三份拷贝"变成"一个实现"。改完据此重跑了 RAGAS 消融；后续又新增 V7 Cross-Encoder 作为重排 backend 对照。
 
 **教训**：评测代码和被评测的产品代码必须共用同一条链路，否则评测量的是另一个系统、结论无效。"复制粘贴出来的并行实现"是漂移的温床——尤其当拷贝之间没有测试钉住一致性时。这次顺带补了 `test_pipeline.py`，把"评测与产品走同一个 `retrieve()`"这个约束用测试固定下来。
 
@@ -96,9 +96,9 @@
 
 | Commit | 故事 | 主题 |
 |--------|---|------|
-| `4d27325` | 1, 4 | 6 处 LLM 调用 max_tokens 修复 + 熔断器 reset_circuit_breaker |
-| `b0fc749` | 1 | reranker / scoring max_tokens 提到 3000 |
-| `59f9898` | 2 | 真 SSE 流式（asyncio.Queue + call_soon_threadsafe） |
-| `8cc5b6e` | 3 | BM25 索引缓存 + 锁防 stampede（40× 提速） |
-| `ae05f03` | 6 | 抽出 `core/pipeline.py`，统一 `retrieve()`，修复评测/产品链路漂移 |
+| `c41c4f8` | 1, 4 | 6 处 LLM 调用 max_tokens 修复 + 熔断器 reset_circuit_breaker |
+| `a337988` | 1 | reranker / scoring max_tokens 提到 3000 |
+| `2bdb10a` | 2 | 真 SSE 流式（asyncio.Queue + call_soon_threadsafe） |
+| `2b157ad` | 3 | BM25 索引缓存 + 锁防 stampede（40× 提速） |
+| `45b6891` | 6 | 抽出 `core/pipeline.py`，统一 `retrieve()`，修复评测/产品链路漂移 |
 | 多版评测 | 5 | `data/eval_results/comparison.json` —— V1-V7 汇总数据 |

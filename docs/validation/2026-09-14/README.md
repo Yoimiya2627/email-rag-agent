@@ -44,7 +44,7 @@ Windows 跳过项为两个无权限创建符号链接的场景及一个 Linux `d
 |---|---|---|
 | README 与历史成绩区分 | 已更新当前能力、部署限制、演示、评测和测试入口；历史实验保留独立标识 | [项目说明](../../../README.md) / [历史实验](../../evaluation.md) |
 | 最终代码小规模效果评测 | 12/12 通过；14/14 引用 ID 有效；逐题语义核对无事实错误 | [完整响应](evaluation-results.json) / [报告](evaluation.md) |
-| 当前版本浏览器演示 | 完整录制 56.52 秒，11 个流程检查点通过，0 个未捕获页面错误 | [视频](demo.mp4) / [任务与审批](demo-workflow.json) |
+| 当前版本浏览器演示 | 完整录制 56.52 秒，11 个流程检查点通过，0 个未捕获页面错误 | [分步截图与说明](demo.md) / [任务与审批](demo-workflow.json) |
 | 最终 Windows 全量回归 | **1490 passed，3 skipped**，另有 190 个 subtests；187.84 秒 | [完整输出](windows-final-regression.txt) |
 | 局部修复及评分回归 | 14 passed；新增 9 项评分/隔离测试和 2 个首击回读场景，其余 3 项是既有上下文回归 | [输出](focused-regression.txt) |
 | 最终证据检查 | 文档本地链接无缺失；源码/评测/demo 指纹一致；未发现实际配置密钥进入公开文本；所有本轮服务已停止 | [检查记录](artifact-verification.json) |

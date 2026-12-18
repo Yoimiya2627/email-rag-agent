@@ -67,9 +67,9 @@
 
 ## Demo
 
-[![当前版本操作演示](docs/validation/2026-09-14/demo-preview.png)](docs/validation/2026-09-14/demo.mp4)
+![当前版本操作演示](docs/validation/2026-09-14/demo-preview.png)
 
-使用 12 封合成邮件演示「导入 → 索引 → 问答及来源 → 回复草稿 → 人工审批」。审批使用 simulated provider，不发送邮件、不创建远端草稿。录像说明、操作步骤与逐步验收见 [演示说明](docs/validation/2026-09-14/demo.md)。
+使用 12 封合成邮件演示「导入 → 索引 → 问答及来源 → 回复草稿 → 人工审批」。审批使用 simulated provider，不发送邮件、不创建远端草稿。分步截图、操作步骤与逐步验收见 [演示说明](docs/validation/2026-09-14/demo.md)。
 
 复现隔离演示（需已配置模型 API key、准备好本地嵌入模型缓存；运行目录必须是全新的 ASCII 路径）：
 
@@ -79,7 +79,7 @@
 
 打开命令输出的本机地址，在高级工具中填写 `data/portfolio_demo/emails.json` 后索引。结束时在运行目录新建 `STOP` 文件；启动器会停止它创建的 API 和前端。运行状态隔离在指定目录，不会替换日常索引。
 
-[原演示视频](docs/demo.mp4)及其 5000 封样本场景保留为历史材料，不作为当前容量验收证据。
+[历史 5000 封样本预览截图](docs/demo.png)保留为早期界面参考，不作为当前容量验收证据。
 
 ## 功能能力
 
@@ -153,9 +153,9 @@ make run
 | `CROSS_ENCODER_MAX_LENGTH` | `512` | Cross-Encoder 单对输入最大长度 |
 | `RERANK_INPUT_CHAR_LIMIT` | `1200` | 送入 reranker 的单 chunk 字符上限，返回结果仍保留原文 |
 | `GENERATION_CONTEXT_CHAR_LIMIT` | `6000` | 拼接到生成 prompt 的上下文总字符预算 |
-| `AGENT_MAX_STEPS` | `6` | 单次 agent 任务最多工具轮数 |
+| `AGENT_MAX_STEPS` | `8` | 单次 agent 任务最多工具轮数 |
 | `AGENT_MAX_REPEAT` | `2` | 同工具同参数重复超过后拦截 |
-| `AGENT_TOOL_OUTPUT_LIMIT` | `4000` | 单次工具结果最大字符数 |
+| `AGENT_TOOL_OUTPUT_LIMIT` | `8000` | 单次工具结果最大字符数 |
 | `AGENT_TOOL_BACKEND` | `local` | `local` 进程内工具；`mcp` 走 MCP server |
 | `MCP_SERVER_URL` | `http://127.0.0.1:8001/mcp` | Streamable HTTP MCP 地址 |
 | `MCP_AUTH_TOKEN` | 空 | 填写后 MCP client/server 启用 bearer token |

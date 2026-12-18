@@ -72,8 +72,8 @@ print(f"usage = completion={resp.usage.completion_tokens}")    # 256（顶到 ma
 
 ### 修复
 
-- 普通 LLM 调用（短输出）：`max_tokens=1500`（commit `4d27325`）
-- 高推理量调用（reranker、三维度评分）：`max_tokens=3000`（commit `b0fc749`）
+- 普通 LLM 调用（短输出）：`max_tokens=1500`（commit `c41c4f8`）
+- 高推理量调用（reranker、三维度评分）：`max_tokens=3000`（commit `a337988`）
 - **兜底**：当 `content` 仍为空时，从 `reasoning_content` 中抽取最后一个 JSON 对象作为答案（推理模型经常"想到一半就把答案写在思考里了"）
 
 ### 反思
@@ -106,7 +106,7 @@ V1~V7 共用一个 Python 进程、共用这个变量。一旦在 V3 累积了 3
 
 ### 修复
 
-加 `core/reranker.reset_circuit_breaker()` 函数，在 `evaluate_version` 每个版本开始前调用一次（commit `4d27325`）：
+加 `core/reranker.reset_circuit_breaker()` 函数，在 `evaluate_version` 每个版本开始前调用一次（commit `c41c4f8`）：
 
 ```python
 def evaluate_version(version, ...):
@@ -144,7 +144,7 @@ for token in tokens:
 
 `list(generator)` 会等生成器全部 yield 完才返回。等于先把整个回答存到内存，再"假装"一个个流给前端。
 
-### 修复（commit `59f9898`）
+### 修复（commit `2bdb10a`）
 
 用 `asyncio.Queue` + 生产者线程桥接：
 
@@ -211,7 +211,7 @@ _sessions: dict[str, ConversationMemory] = defaultdict(ConversationMemory)
 
 2. **多 worker FastAPI（`uvicorn --workers 4`）下根本不共享**——每个 worker 进程一个 dict，用户的对话可能这次落到 worker A 看到完整历史，下次落到 worker B 看到空历史。
 
-### 修复（commit `59f9898`）
+### 修复（commit `2bdb10a`）
 
 显式锁 + helper：
 
@@ -256,7 +256,7 @@ def run(state):
 
 注释甚至诚实地写了 "Uses a manual loop instead of langgraph to avoid the extra dependency"——但这就让 roadmap 里的"任务 5：LangGraph Self-RAG 工作流"成为虚名。
 
-### 修复（commit `fc7392d`）
+### 修复（commit `7e3d52d`）
 
 装 `langgraph==1.1.10`，重写为真正的 `StateGraph`：
 
@@ -311,7 +311,7 @@ def bm25_search(query):
 
 每次查询都重新做"全量 ChromaDB 读 → 全量分词 → 建 Okapi 索引"——纯重复劳动。
 
-### 修复（commit `8cc5b6e`）
+### 修复（commit `2b157ad`）
 
 ```python
 _bm25_cache: Optional[Tuple[int, BM25Okapi, List, List]] = None
@@ -367,7 +367,7 @@ for token in stream_generate(...): yield ...
 
 后果：用户问"帮我总结最近邮件"也会走检索逻辑，SummarizerAgent 永远不会被调到。同时 API 层调 RetrieverAgent 的私有方法（`_rewrite_query`/`_extract_filters`），破坏了 agent 抽象。
 
-### 修复（commit `a0fc0bd`）
+### 修复（commit `1f8f125`）
 
 1. RetrieverAgent 加公开方法 `prepare_contexts(query)`，封装 rewrite + filter + retrieve + rerank 整条链：
 
@@ -509,11 +509,11 @@ choice.message.refusal # 拒答字段（部分模型）
 
 | Commit | 主题 |
 |--------|------|
-| `36cefd4` | RAGAS 打分 max_tokens 修复（首次发现推理模型陷阱） |
-| `4d27325` | 5 处 LLM 调用全部 max_tokens 修复 + 熔断器 reset |
-| `59f9898` | 真 SSE 流式 + session 锁 + ConversationMemory 锁 |
-| `fc7392d` | 手写循环 → 真正的 LangGraph StateGraph |
-| `8cc5b6e` | BM25 索引缓存（40× 提速） |
-| `aa0f7e1` | LangChain `chain(...)` → `.invoke()` |
-| `a0fc0bd` | `/chat/stream` 走 Coordinator + `prepare_contexts` 公开方法 |
-| `b0fc749` | reranker / scoring max_tokens 提到 3000（高推理量调用） |
+| `9668613` | RAGAS 打分 max_tokens 修复（首次发现推理模型陷阱） |
+| `c41c4f8` | 5 处 LLM 调用全部 max_tokens 修复 + 熔断器 reset |
+| `2bdb10a` | 真 SSE 流式 + session 锁 + ConversationMemory 锁 |
+| `7e3d52d` | 手写循环 → 真正的 LangGraph StateGraph |
+| `2b157ad` | BM25 索引缓存（40× 提速） |
+| `dde4d3e` | LangChain `chain(...)` → `.invoke()` |
+| `1f8f125` | `/chat/stream` 走 Coordinator + `prepare_contexts` 公开方法 |
+| `a337988` | reranker / scoring max_tokens 提到 3000（高推理量调用） |

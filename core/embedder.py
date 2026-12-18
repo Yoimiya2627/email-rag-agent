@@ -2063,14 +2063,3 @@ def clear_collection():
         invalidate_sidecar_caches()
     logger.info("Published empty index generation")
 
-
-def _get_embedding_fn():
-    """Return a LangChain-compatible embedding function wrapping our local model."""
-    class _EmbeddingFn:
-        def embed_documents(self, texts):
-            return embed_texts(texts)
-
-        def embed_query(self, text):
-            return _embed_query(text)
-
-    return _EmbeddingFn()
