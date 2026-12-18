@@ -6,6 +6,7 @@ import logging
 import math
 import threading
 import time
+from contextvars import ContextVar
 from numbers import Real
 from typing import List
 
@@ -23,6 +24,9 @@ from agents.runtime import (remaining_timeout, check_model_context,
                             RunDeadlineExceeded, ContextBudgetExceeded)
 
 logger = logging.getLogger(__name__)
+
+_RERANK_METRICS: ContextVar[dict | None] = ContextVar("reranker_metrics", default=None)
+_LAST_CE_DEVICE: ContextVar[str | None] = ContextVar("reranker_last_ce_device", default=None)
 
 _client = None
 _cross_encoder = None
@@ -421,6 +425,7 @@ def _predict_with_oom_recovery(
                     cur_device, cur_dtype = "cpu", "float32"
                 _sync_cross_encoder_ready(model, cur_device, cur_dtype)
                 cur_batch_size = _cross_encoder_batch_size("cpu")
+    _LAST_CE_DEVICE.set(str(cur_device or "cpu"))
     return _to_float_scores(raw_scores)
 
 
@@ -511,14 +516,27 @@ def _rerank_with_llm(query: str, results: List[SearchResult], top_n: int) -> Lis
 
 def rerank(query: str, results: List[SearchResult], top_n: int = None, *, diagnostics: dict | None = None) -> List[SearchResult]:
     """Optionally expose this call's outcome without changing result semantics."""
-    def mark(status, reason=None, backend=None):
+    def mark(status, reason=None, backend=None, *, rerank_ms: float = 0.0, rerank_pairs: int = 0, rerank_device: str = "none"):
+        acc = _RERANK_METRICS.get()
+        if acc is not None:
+            acc["rerank_ms"] = acc.get("rerank_ms", 0.0) + float(rerank_ms)
+            acc["rerank_pairs"] = acc.get("rerank_pairs", 0) + int(rerank_pairs)
+            if rerank_device != "none" or "rerank_device" not in acc:
+                acc["rerank_device"] = rerank_device
         if diagnostics is not None:
             diagnostics.clear()
-            diagnostics.update(status=status, reason=reason, backend=backend)
+            diagnostics.update(
+                status=status,
+                reason=reason,
+                backend=backend,
+                rerank_ms=round(float(rerank_ms), 2),
+                rerank_pairs=int(rerank_pairs),
+                rerank_device=rerank_device,
+            )
 
     top_n = top_n or cfg.RERANK_TOP_N
-    mark('skipped', 'empty_candidates')
     if not results:
+        mark('skipped', 'empty_candidates')
         return []
     if not cfg.ENABLE_RERANKER:
         mark('disabled', 'disabled')
@@ -533,26 +551,37 @@ def rerank(query: str, results: List[SearchResult], top_n: int = None, *, diagno
         logger.warning("Reranker circuit breaker open, skipping rerank")
         return results[:top_n]
 
+    started = time.perf_counter()
+    dev_token = _LAST_CE_DEVICE.set(None)
+    backend = getattr(cfg, "RERANKER_BACKEND", "cross_encoder").lower()
+    pair_count = len(results)
     try:
-        backend = getattr(cfg, "RERANKER_BACKEND", "cross_encoder").lower()
         if backend == "cross_encoder":
             reranked = _rerank_with_cross_encoder(query, results, top_n)
+            device_label = _LAST_CE_DEVICE.get() or str(getattr(cfg, "CROSS_ENCODER_DEVICE", "cpu") or "cpu")
         elif backend == "llm":
             reranked = _rerank_with_llm(query, results, top_n)
+            device_label = "llm"
         else:
             logger.warning("Unknown reranker backend %r, falling back to LLM rerank", backend)
             backend = 'llm'
             reranked = _rerank_with_llm(query, results, top_n)
+            device_label = "llm"
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
         _finish_attempt(ticket, True)
-        mark('succeeded', backend=backend)
+        mark('succeeded', backend=backend, rerank_ms=elapsed_ms, rerank_pairs=pair_count, rerank_device=device_label)
         return reranked
     except (PermanentModelProviderError, RunDeadlineExceeded, ContextBudgetExceeded, TimeoutError, APITimeoutError, RunCancelled, ModelBudgetExceeded) as exc:
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        device_label = _LAST_CE_DEVICE.get() or ("llm" if backend == "llm" else str(getattr(cfg, "CROSS_ENCODER_DEVICE", "cpu") or "cpu"))
         _finish_attempt(ticket, None)
-        mark('failed', type(exc).__name__)
+        mark('failed', type(exc).__name__, backend=backend, rerank_ms=elapsed_ms, rerank_pairs=pair_count, rerank_device=device_label)
         raise
     except Exception as exc:
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        device_label = _LAST_CE_DEVICE.get() or ("llm" if backend == "llm" else str(getattr(cfg, "CROSS_ENCODER_DEVICE", "cpu") or "cpu"))
         _finish_attempt(ticket, False)
-        mark('failed', type(exc).__name__)
+        mark('failed', type(exc).__name__, backend=backend, rerank_ms=elapsed_ms, rerank_pairs=pair_count, rerank_device=device_label)
         logger.warning(
             "Reranker failed (%s), consecutive=%s, returning original order",
             type(exc).__name__,
@@ -562,3 +591,5 @@ def rerank(query: str, results: List[SearchResult], top_n: int = None, *, diagno
     except BaseException:
         _finish_attempt(ticket, None)
         raise
+    finally:
+        _LAST_CE_DEVICE.reset(dev_token)

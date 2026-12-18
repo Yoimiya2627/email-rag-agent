@@ -6,6 +6,7 @@ import heapq
 import logging
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
@@ -27,6 +28,10 @@ from core.filters import FilterSpec, FilterCoverageError
 import config.settings as cfg
 
 logger = logging.getLogger(__name__)
+
+_HYBRID_TIMINGS: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "hybrid_search_timings", default=None
+)
 
 _TOKEN_RE = re.compile(r"[一-鿿]|[a-zA-Z0-9]+")
 
@@ -223,14 +228,25 @@ def hybrid_search(query: str, top_k: int = None, *, filters: FilterSpec | None =
     options = {"filters": filters} if filters and filters.active else {}
     revision = get_corpus_revision() if options else None
 
+    timings = _HYBRID_TIMINGS.get()
     if not cfg.ENABLE_BM25:
+        t_embed = time.perf_counter()
         vec_results = vector_search(query, top_k=top_k, **options)
+        if timings is not None:
+            timings["embed_ms"] = timings.get("embed_ms", 0.0) + (time.perf_counter() - t_embed) * 1000.0
+            timings.setdefault("fts_ms", 0.0)
         return vec_results[:top_k]
 
     # Run lexical search concurrently with vector search while propagating contextvars
     # (index_snapshot, run deadline/cancellation, reference clock).
+    def _timed_bm25():
+        t_fts = time.perf_counter()
+        out = bm25_search(query, top_k=top_k, **options)
+        return out, (time.perf_counter() - t_fts) * 1000.0
+
     ctx = contextvars.copy_context()
-    bm25_future = _hybrid_executor.submit(ctx.run, lambda: bm25_search(query, top_k=top_k, **options))
+    bm25_future = _hybrid_executor.submit(ctx.run, _timed_bm25)
+    t_embed = time.perf_counter()
     try:
         vec_results = vector_search(query, top_k=top_k, **options)
     except BaseException:
@@ -239,15 +255,22 @@ def hybrid_search(query: str, top_k: int = None, *, filters: FilterSpec | None =
         except BaseException:
             pass
         raise
-    bm25_results = bm25_future.result()
+    embed_elapsed_ms = (time.perf_counter() - t_embed) * 1000.0
+    bm25_results, fts_elapsed_ms = bm25_future.result()
+    if timings is not None:
+        timings["embed_ms"] = timings.get("embed_ms", 0.0) + embed_elapsed_ms
+        timings["fts_ms"] = timings.get("fts_ms", 0.0) + fts_elapsed_ms
 
     if revision is not None and get_corpus_revision() != revision:
         raise FilterCoverageError("Index changed between retrieval branches; retry the search")
 
     if not cfg.ENABLE_RRF:
-        # Simple score merge without RRF weights
+        # Simple score merge without RRF weights: retain the stronger raw score on dual hits.
         result_map: dict[str, SearchResult] = {r.chunk_id: r for r in bm25_results}
-        result_map.update({r.chunk_id: r for r in vec_results})
+        for r in vec_results:
+            existing = result_map.get(r.chunk_id)
+            if existing is None or r.score >= existing.score:
+                result_map[r.chunk_id] = r
         merged = sorted(result_map.values(), key=lambda r: r.score, reverse=True)
         return merged[:top_k]
 
@@ -287,12 +310,17 @@ def recent_search(
 ) -> List[SearchResult]:
     """Chronological DESC retrieval over the active generation sidecar / index."""
     limit_emails = cfg.RERANK_TOP_N if limit_emails is None else limit_emails
+    t_fts = time.perf_counter()
     raw = get_recent_chunks(
         limit_emails=limit_emails,
         chunks_per_email=chunks_per_email,
         filters=filters if (filters and filters.active) else None,
         tz=tz,
     )
+    timings = _HYBRID_TIMINGS.get()
+    if timings is not None:
+        timings.setdefault("embed_ms", 0.0)
+        timings["fts_ms"] = timings.get("fts_ms", 0.0) + (time.perf_counter() - t_fts) * 1000.0
     return [
         SearchResult(
             chunk_id=item["chunk_id"],

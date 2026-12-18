@@ -5,7 +5,7 @@ import logging
 import sqlite3
 from typing import Any, List
 
-from core.pipeline import retrieve
+from core.pipeline import _LAST_RETRIEVE_METRICS, retrieve
 from core.embedder import get_indexed_email, get_corpus_revision, get_all_metadata, index_snapshot
 from core.evidence import table_context_note, evidence_reference, with_visible_reference, source_coverage
 from core.evidence_pages import (SEARCH_PAGES, read_email_page, read_thread_evidence,
@@ -58,12 +58,18 @@ def search_emails(query: str, sender: str = "", date_hint: str = "",
         raise ValueError("limit must be an integer between 1 and 50")
     filters = {"sender": sender, "date_hint": date_hint, "labels": labels or []}
     context = current_run()
+    scope = current_execution_scope()
     generation = get_corpus_revision()
+    fetched = False
+    retrieve_metrics: dict = {}
+
     def fetch():
+        nonlocal fetched
+        fetched = True
         horizon = int(getattr(cfg, "SEARCH_PAGE_CANDIDATES", 100))
         if not 1 <= horizon <= 500:
             raise ValueError("SEARCH_PAGE_CANDIDATES must be between 1 and 500")
-        rerank_limit = min(horizon, max(limit * 4, 20))
+        rerank_limit = min(horizon, 30, max(limit * 4, 20))
         results = retrieve(query, filters=filters, top_n=horizon, fetch_k=horizon, rerank_limit=rerank_limit)
         selected, seen = [], set()
         for result in results:
@@ -71,9 +77,39 @@ def search_emails(query: str, sender: str = "", date_hint: str = "",
                 seen.add(result.email_id)
                 selected.append(_format_hit(result))
         return selected
-    page = SEARCH_PAGES.page(query=query, filters=filters, generation=generation,
-                             owner=context.owner_id if context else "local", limit=limit,
-                             cursor=cursor, fetch=fetch)
+
+    cache_owner = context.owner_id if context else (scope.owner_id if scope else "local")
+    if scope is not None and scope.evaluation:
+        task_session = (context.session_id if context else None) or scope.session_id
+        if task_session:
+            cache_owner = f"{cache_owner}:{task_session}"
+    metrics_tok = _LAST_RETRIEVE_METRICS.set(retrieve_metrics)
+    try:
+        page = SEARCH_PAGES.page(query=query, filters=filters, generation=generation,
+                                 owner=cache_owner, limit=limit,
+                                 cursor=cursor, fetch=fetch)
+    finally:
+        _LAST_RETRIEVE_METRICS.reset(metrics_tok)
+    if context is not None:
+        if fetched:
+            stage_metrics = {
+                "embed_ms": round(float(retrieve_metrics.get("embed_ms", 0.0)), 2),
+                "fts_ms": round(float(retrieve_metrics.get("fts_ms", 0.0)), 2),
+                "rerank_ms": round(float(retrieve_metrics.get("rerank_ms", 0.0)), 2),
+                "rerank_pairs": int(retrieve_metrics.get("rerank_pairs", 0)),
+                "rerank_device": str(retrieve_metrics.get("rerank_device") or "none"),
+                "cache_hit": False,
+            }
+        else:
+            stage_metrics = {
+                "embed_ms": 0.0,
+                "fts_ms": 0.0,
+                "rerank_ms": 0.0,
+                "rerank_pairs": 0,
+                "rerank_device": "cache",
+                "cache_hit": True,
+            }
+        setattr(context, "_pending_search_metrics", stage_metrics)
     add_evidence(page["items"])
     return page
 

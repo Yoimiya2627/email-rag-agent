@@ -29,7 +29,7 @@ from agents.runtime import RunCancelled, ContextBudgetExceeded
 from core.model_errors import find_permanent_model_error
 
 from models.schemas import SearchResult
-from core.retriever import hybrid_search, recent_search
+from core.retriever import _HYBRID_TIMINGS, hybrid_search, recent_search
 from core.filters import (
     FilterSpec,
     LABEL_REQUEST_RE,
@@ -44,7 +44,7 @@ from core.filters import (
     sanitize_extracted_filters,
 )
 from core.embedder import index_snapshot, get_email_chunk, _chunk_date_sort_key
-from core.reranker import rerank
+from core.reranker import _RERANK_METRICS, rerank
 from core.memory import build_model_messages
 from agents.runtime import remaining_timeout
 import config.settings as cfg
@@ -53,6 +53,7 @@ logger = logging.getLogger(__name__)
 
 _client = None
 _reference_time = ContextVar("retrieval_reference_time", default=None)
+_LAST_RETRIEVE_METRICS: ContextVar[dict | None] = ContextVar("last_retrieve_metrics", default=None)
 
 
 def _get_client() -> OpenAI:
@@ -421,11 +422,14 @@ def _rerank_candidates(
     details: dict,
     diagnostics: dict | None,
 ) -> List[SearchResult]:
+    if rerank_limit is not None and rerank_limit <= 0:
+        details.setdefault("rerank_scored_count", 0)
+        return results[:top_n]
     if rerank_limit is not None and len(results) > rerank_limit:
         head = results[:rerank_limit]
         tail = results[rerank_limit:]
         head_top_n = min(top_n, len(head))
-        details["rerank_scored_count"] = len(head)
+        details["rerank_scored_count"] = details.get("rerank_scored_count", 0) + len(head)
         if diagnostics is not None:
             details["reranker"] = {}
             reranked_head = rerank(scoring_query, head, top_n=head_top_n, diagnostics=details["reranker"])
@@ -435,11 +439,11 @@ def _rerank_candidates(
         return reranked_head + tail[:remaining] if remaining else reranked_head
     if diagnostics is not None:
         if rerank_limit is not None:
-            details["rerank_scored_count"] = len(results)
+            details["rerank_scored_count"] = details.get("rerank_scored_count", 0) + len(results)
         details["reranker"] = {}
         return rerank(scoring_query, results, top_n=top_n, diagnostics=details["reranker"])
     if rerank_limit is not None:
-        details["rerank_scored_count"] = len(results)
+        details["rerank_scored_count"] = details.get("rerank_scored_count", 0) + len(results)
     return rerank(scoring_query, results, top_n=top_n)
 
 
@@ -479,6 +483,10 @@ def retrieve(query: str, *, filters: dict = None, top_n: int = None,
     details.update(status="running", stage="validate", top_n=top_n, fetch_k=fetch_k)
     if rerank_limit is not None:
         details["rerank_limit"] = rerank_limit
+    hybrid_acc: dict = {}
+    rerank_acc: dict = {}
+    hybrid_tok = _HYBRID_TIMINGS.set(hybrid_acc)
+    rerank_tok = _RERANK_METRICS.set(rerank_acc)
     try:
         if isinstance(top_n, bool) or not isinstance(top_n, int) or top_n < 1:
             raise ValueError("top_n 必须为正整数")
@@ -743,11 +751,16 @@ def retrieve(query: str, *, filters: dict = None, top_n: int = None,
                     )
                     remaining_slots = max(0, top_n - len(primary_top))
                     if remaining_slots and secondary:
+                        secondary_rerank_limit = (
+                            None
+                            if rerank_limit is None
+                            else max(0, rerank_limit - min(len(primary), max(0, rerank_limit)))
+                        )
                         secondary_top = _rerank_candidates(
                             scoring_query,
                             secondary,
                             top_n=remaining_slots,
-                            rerank_limit=rerank_limit,
+                            rerank_limit=secondary_rerank_limit,
                             details=details,
                             diagnostics=None,
                         )
@@ -778,6 +791,20 @@ def retrieve(query: str, *, filters: dict = None, top_n: int = None,
     except Exception as exc:
         details.update(status="error", error_type=type(exc).__name__)
         raise
+    finally:
+        _HYBRID_TIMINGS.reset(hybrid_tok)
+        _RERANK_METRICS.reset(rerank_tok)
+        stage_summary = {
+            "embed_ms": round(float(hybrid_acc.get("embed_ms", 0.0)), 2),
+            "fts_ms": round(float(hybrid_acc.get("fts_ms", 0.0)), 2),
+            "rerank_ms": round(float(rerank_acc.get("rerank_ms", 0.0)), 2),
+            "rerank_pairs": int(rerank_acc.get("rerank_pairs", 0)),
+            "rerank_device": str(rerank_acc.get("rerank_device") or "none"),
+        }
+        details.update(stage_summary)
+        sink = _LAST_RETRIEVE_METRICS.get()
+        if isinstance(sink, dict):
+            sink.update(stage_summary)
 
 
 _REAL_RETRIEVE = retrieve

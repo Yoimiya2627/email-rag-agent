@@ -366,6 +366,29 @@ class SessionStore:
     def context_state(self, owner_id, session_id):
         return self._persistent().context_state(owner_id,session_id)
 
+    def ensure_session(self, owner_id, session_id):
+        """Ensure a persistent session anchor exists at the current revision/epoch without mutating revision."""
+        from core.session_repository import _key, _now, SessionConflictError
+        key = _key(owner_id, session_id)
+        repo = self._persistent()
+        with self._key_lock(key):
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry is not None and entry.invalidated:
+                    raise SessionConflictError('session deleted during active turn')
+                entry_active = entry.active if entry is not None else False
+                entry_rev = entry.revision if entry is not None else None
+            with repo._connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                current = db.execute('SELECT revision FROM sessions WHERE owner_id=? AND session_id=?', key).fetchone()
+                tombstone = db.execute('SELECT revision FROM session_epochs WHERE owner_id=? AND session_id=?', key).fetchone()
+                before = current[0] if current else (tombstone[0] if tombstone else 0)
+                if entry is not None and entry_active and entry_rev != before:
+                    raise SessionConflictError('session changed before current request')
+                db.execute('INSERT OR IGNORE INTO sessions VALUES (?,?,?,?)', (*key, before, _now()))
+                db.execute('INSERT OR IGNORE INTO session_epochs VALUES (?,?,0,?)', (*key, before))
+        return before
+
     def record_current_request(self, owner_id, session_id, **kwargs):
         # Called inside turn() before model execution. Only advance the cache
         # revision if it still matches the exact pre-event revision; concurrent

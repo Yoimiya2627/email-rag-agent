@@ -1,4 +1,6 @@
 """Deterministic reference replacement at closed, read-only tool boundaries."""
+from __future__ import annotations
+
 import copy
 import hashlib
 import json
@@ -101,7 +103,32 @@ def _collapse_ws(text: str) -> str:
     return ' '.join(text.split())
 
 
-def _format_item_previews(items: list, *, max_chars: int) -> str:
+def _extract_body_digest(raw_text: str, subject: str = '', *, max_chars: int = 55) -> str:
+    """Extract a 45-60 char body/snippet digest while stripping redundant Subject headers."""
+    if not isinstance(raw_text, str) or max_chars <= 0:
+        return ''
+    text = raw_text.strip()
+    if not text:
+        return ''
+    subj_clean = _collapse_ws(str(subject)) if subject else ''
+    if text.lower().startswith('subject:'):
+        first_line, sep, remainder = text.partition('\n')
+        header_val = _collapse_ws(first_line[len('subject:'):])
+        if sep:
+            if remainder.strip() and (not subj_clean or header_val == subj_clean or subj_clean in header_val):
+                text = remainder.strip()
+            elif not remainder.strip() and (not subj_clean or header_val == subj_clean):
+                return ''
+        elif not subj_clean or header_val == subj_clean:
+            return ''
+        elif subj_clean and header_val.startswith(subj_clean):
+            tail = header_val[len(subj_clean):].strip()
+            if tail:
+                text = tail
+    return _collapse_ws(text)[:max_chars]
+
+
+def _format_item_previews(items: list, *, max_chars: int, body_excerpt_chars: int = 55) -> str:
     parts = []
     used = 0
     for row in items:
@@ -109,11 +136,18 @@ def _format_item_previews(items: list, *, max_chars: int) -> str:
             continue
         email_id = row.get('email_id')
         turn_id = row.get('turn_id')
+        header = ''
+        digest = ''
         if isinstance(email_id, str) and email_id:
             meta = row.get('metadata') if isinstance(row.get('metadata'), dict) else {}
             subject = row.get('subject') or meta.get('subject') or ''
             subject_clean = _collapse_ws(str(subject))[:30] if subject else ''
-            entry = f'{email_id}:{subject_clean}' if subject_clean else email_id
+            header = f'{email_id}:{subject_clean}' if subject_clean else email_id
+            if body_excerpt_chars > 0:
+                raw_body = row.get('snippet') or row.get('content') or row.get('body') or ''
+                if isinstance(raw_body, str) and raw_body.strip():
+                    digest = _extract_body_digest(raw_body, str(subject), max_chars=body_excerpt_chars)
+            entry = f'{header} | {digest}' if digest else header
         elif isinstance(turn_id, str) and turn_id:
             entry = f'turn:{turn_id}'
         else:
@@ -122,6 +156,11 @@ def _format_item_previews(items: list, *, max_chars: int) -> str:
         if used + sep + len(entry) > max_chars:
             if not parts:
                 parts.append(entry[:max_chars])
+            elif header and used + sep + len(header) <= max_chars:
+                avail = max_chars - used - sep - len(header) - 3
+                partial = f'{header} | {digest[:avail]}' if (digest and avail >= 20) else header
+                parts.append(partial)
+                used += sep + len(partial)
             break
         parts.append(entry)
         used += sep + len(entry)
@@ -162,19 +201,22 @@ def _build_compact_preview(result: dict, *, max_chars: int = 280) -> str:
         if page_kind == 'thread_metadata' and isinstance(data.get('items'), list):
             tid = str(data.get('thread_id') or '')[:40]
             prefix = f'thread {tid}: ' if tid else 'thread: '
-            items_preview = _format_item_previews(data['items'], max_chars=max(20, max_chars - len(prefix)))
+            items_preview = _format_item_previews(
+                data['items'], max_chars=max(20, max_chars - len(prefix)), body_excerpt_chars=0
+            )
             if items_preview:
                 return (prefix + items_preview)[:max_chars]
         if page_kind == 'email_text' or (isinstance(data.get('email_id'), str) and data.get('email_id')):
             eid = str(data.get('email_id') or '')
-            subject = _collapse_ws(str(data.get('subject') or ''))[:30]
+            raw_subject = str(data.get('subject') or '')
+            subject = _collapse_ws(raw_subject)[:30]
             chunks = data.get('chunks')
             body = ''
             if isinstance(chunks, list) and chunks and isinstance(chunks[0], dict):
                 body = str(chunks[0].get('content') or '')
             elif isinstance(data.get('body'), str):
                 body = data['body']
-            body_head = _collapse_ws(body)[:180]
+            body_head = _extract_body_digest(body, raw_subject, max_chars=180)
             header = f'{eid}:{subject}' if subject else eid
             if header and body_head:
                 return f'{header} | {body_head}'[:max_chars]
@@ -198,6 +240,90 @@ def _build_compact_preview(result: dict, *, max_chars: int = 280) -> str:
         if isinstance(data.get('text'), str) and data['text'].strip():
             return _collapse_ws(data['text'])[:min(200, max_chars)]
     return ''
+
+
+def select_compaction_keep_groups(
+    messages,
+    context,
+    *,
+    schemas=None,
+    model=None,
+    model_revision=None,
+    stage: str = 'agent_plan',
+    max_output_tokens: int | None = None,
+    pressure_threshold: float | None = None,
+) -> int | None:
+    """Return keep_groups=1 only when real context pressure exceeds threshold (default >60%).
+
+    Returns None below threshold so multi-step tool results are retained verbatim
+    without premature amnesia or unnecessary KV-cache prefix invalidation.
+    """
+    import config.settings as cfg
+    from core.context_budget import measure_context, model_profile, within_budget
+
+    char_limit = int(getattr(context, 'context_char_limit', 0) or getattr(cfg, 'AGENT_CONTEXT_CHAR_LIMIT', 60000))
+    token_limit = getattr(context, 'context_token_limit', None)
+    if token_limit is None:
+        token_limit = int(getattr(cfg, 'MODEL_CONTEXT_TOKENS', 0))
+    profile = model_profile(model, stage)
+    model_revision = profile['revision'] or model_revision
+    if profile['context_tokens']:
+        token_limit = min(token_limit, profile['context_tokens']) if token_limit else profile['context_tokens']
+    if max_output_tokens is not None:
+        safety = int(getattr(cfg, 'MODEL_CONTEXT_SAFETY_TOKENS', 128))
+        output_reserve = max_output_tokens + safety
+    else:
+        output_reserve = getattr(context, 'output_token_reserve', None)
+        if output_reserve is None:
+            output_reserve = int(getattr(cfg, 'MODEL_OUTPUT_RESERVE_TOKENS', 0))
+
+    usage = measure_context(
+        messages,
+        schemas,
+        token_counter=getattr(context, 'token_counter', None),
+        model=model,
+        model_revision=model_revision,
+        stage=stage,
+    )
+    char_pressure = (usage['context_chars'] / char_limit) if char_limit > 0 else 0.0
+    if token_limit and token_limit > 0:
+        usable_tokens = max(1, token_limit - output_reserve)
+        if usage.get('token_estimation_method') == 'utf8_bytes_upper_bound':
+            # utf8_bytes_upper_bound inflates CJK by 1.25x (~1.9x real BPE) as a hard ceiling;
+            # use 1.0 token/char for soft pressure so 23-33K CJK trajectories stay <=60%.
+            soft_tokens = usage['context_chars'] + 8 * len(messages) + 16
+        else:
+            soft_tokens = usage['estimated_input_tokens']
+        token_pressure = soft_tokens / usable_tokens
+    else:
+        token_pressure = 0.0
+    pressure = max(char_pressure, token_pressure)
+
+    raw_threshold = (
+        getattr(cfg, 'CONTEXT_TOOL_COMPACTION_PRESSURE', 0.60)
+        if pressure_threshold is None
+        else pressure_threshold
+    )
+    threshold = float(raw_threshold)
+    if not 0.0 < threshold <= 1.0:
+        threshold = 0.60
+
+    hard_budget_exceeded = (
+        char_limit > 0
+        and not within_budget(
+            usage,
+            char_limit=char_limit,
+            token_limit=max(0, int(token_limit or 0)),
+            output_reserve=max(0, int(output_reserve or 0)),
+        )
+    )
+    metrics = getattr(context, 'context_metrics', None)
+    if isinstance(metrics, dict):
+        metrics['compaction_pressure'] = round(pressure, 4)
+        metrics['compaction_pressure_threshold'] = round(threshold, 4)
+    if hard_budget_exceeded or pressure > threshold:
+        return 1
+    return None
 
 
 def _encode_compacted_stub(value: dict, preview: str, original_len: int) -> str | None:

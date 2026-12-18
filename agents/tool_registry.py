@@ -39,6 +39,7 @@ TOOL_REGISTRY: Dict[str, ToolSpec] = {
         description=(
             "在邮件库中按语义+关键词混合检索邮件，可选按发件人、相对日期、标签过滤；"
             "适合查找有哪些相关邮件、列出要点、了解或回答某事项进展/状态及查证具体问题。"
+            "建议默认不传 limit 或使用 limit<=5（过大易被输出预算截断，确需更多再用 next_cursor 分页）。"
             "返回固定候选快照的分页 items、next_cursor 和覆盖范围；耗尽候选不代表全邮箱。"
         ),
         parameters={
@@ -65,7 +66,12 @@ TOOL_REGISTRY: Dict[str, ToolSpec] = {
                     "maxLength": 180,
                     "description": "上一页 next_cursor，可选；仅在保持完全相同的 query 和过滤条件续页时传入，更换关键词或任意过滤条件必须省略",
                 },
-                "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 50, "description": "返回结果数上限，可选（1–50）；null 使用配置默认值"},
+                "limit": {
+                    "type": ["integer", "null"],
+                    "minimum": 1,
+                    "maximum": 50,
+                    "description": "返回结果数上限，可选（1–50）；建议默认省略（null）或设 limit<=5，需要更多结果时用 next_cursor 分页",
+                },
             },
             "required": ["query"],
         },

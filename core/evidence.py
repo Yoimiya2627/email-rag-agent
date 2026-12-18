@@ -53,6 +53,17 @@ def rendered_evidence(source: dict, *, max_chars=None):
     return rendered, ref if visible else None
 
 
+_READ_ATTACHMENT_STATUSES = frozenset({"parsed", "complete", "ok"})
+
+
+def _normalize_decode_status(value) -> str:
+    if value in {"ok", "complete"}:
+        return "ok"
+    if value in {"suspect", "no_signal", "unknown"}:
+        return value
+    return "unknown"
+
+
 def source_coverage(metadata: dict) -> dict:
     """Bounded uncertainty indicators from source metadata, without guessing."""
     cached = metadata.get('coverage')
@@ -63,7 +74,7 @@ def source_coverage(metadata: dict) -> dict:
         return {'attachment_count': count if known else None, 'unread_attachments': unread if known else None,
                 'attachment_inventory_present': cached.get('attachment_inventory_present') is True,
                 'attachment_inventory_status': 'available' if known else 'unknown',
-                'decode_status': cached.get('decode_status') if cached.get('decode_status') in {'suspect','no_signal','unknown'} else 'unknown',
+                'decode_status': _normalize_decode_status(cached.get('decode_status')),
                 'mailbox_sync_complete': 'unknown', 'scope': 'indexed_text_only'}
     def decoded(name, fallback):
         value = metadata.get(name, fallback)
@@ -80,15 +91,23 @@ def source_coverage(metadata: dict) -> dict:
     attachments = attachments if inventory_known else []
     quality = decoded("decode_quality", {})
     status = quality.get("status", "unknown") if isinstance(quality, dict) else "unknown"
-    if isinstance(quality, dict) and any(isinstance(value, dict) and value.get("status") == "suspect" for value in quality.values()):
-        status = "suspect"
-    elif isinstance(quality, dict) and any(isinstance(value, dict) and value.get("status") == "no_signal" for value in quality.values()):
-        status = "no_signal"
+    if isinstance(quality, dict):
+        nested = [
+            value.get("status")
+            for value in quality.values()
+            if isinstance(value, dict) and isinstance(value.get("status"), str)
+        ]
+        if status == "suspect" or "suspect" in nested:
+            status = "suspect"
+        elif status == "no_signal" or "no_signal" in nested:
+            status = "no_signal"
+        elif status in {"ok", "complete"} or (nested and all(s in {"ok", "complete"} for s in nested)):
+            status = "ok"
     return {"attachment_count": len(attachments) if inventory_known else None,
-            "unread_attachments": sum(not isinstance(row, dict) or row.get("status") != "parsed" for row in attachments) if inventory_known else None,
+            "unread_attachments": sum(not isinstance(row, dict) or row.get("status") not in _READ_ATTACHMENT_STATUSES for row in attachments) if inventory_known else None,
             "attachment_inventory_present": "attachments" in metadata,
             "attachment_inventory_status": "available" if inventory_known else "unknown",
-            "decode_status": status if status in {"no_signal", "suspect", "unknown"} else "unknown",
+            "decode_status": _normalize_decode_status(status),
             "mailbox_sync_complete": "unknown", "scope": "indexed_text_only"}
 
 

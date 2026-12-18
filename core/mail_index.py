@@ -81,8 +81,10 @@ def _retained_chunks(owner, account_id):
 def index_mailbox(owner, store):
     if owner != cfg.API_OWNER_ID:
         raise PermissionError('Mailbox indexing requires the configured API owner')
+    from contextlib import closing
     from core.mail_accounts import MailAccountStore
-    MailAccountStore(cfg.MAIL_ACCOUNTS_PATH).get(owner, store.account_id)
+    with closing(MailAccountStore(cfg.MAIL_ACCOUNTS_PATH)) as account_store:
+        account_store.get(owner, store.account_id)
     if not cfg.MAIL_AI_INDEX_ENABLED:
         return {'enabled': False, 'state': 'disabled', 'llm_calls': 0}
     with store.sync_lock():

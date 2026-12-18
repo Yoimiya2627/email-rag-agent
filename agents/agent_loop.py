@@ -25,7 +25,15 @@ from agents.execution_scope import current_execution_scope
 from models.schemas import AgentRequest, AgentResponse, SearchResult
 from core.memory import conversation_pairs, fit_messages_to_budget
 from core.tool_results import trusted_result_scope, ToolResultUnavailable, sanitize_tool_result
-from core.tool_compaction import compact_tool_messages, validate_checkpoint_references, POLICY_VERSION, task_memory_guard, validate_task_memory_guard, revalidate_restored_evidence
+from core.tool_compaction import (
+    compact_tool_messages,
+    select_compaction_keep_groups,
+    validate_checkpoint_references,
+    POLICY_VERSION,
+    task_memory_guard,
+    validate_task_memory_guard,
+    revalidate_restored_evidence,
+)
 from core.model_errors import PermanentModelProviderError
 from core.model_outcomes import display_text, outcome_metadata, text_from_choice
 from core.evidence import evidence_reference
@@ -411,8 +419,23 @@ def run_agent_loop(request: AgentRequest, memory=None, *, owner_id: str = "local
             for round_no in range(start_round,cfg.AGENT_MAX_STEPS):
                 if getattr(cfg, 'CONTEXT_TOOL_COMPACTION_ENABLED', True):
                     try:
-                        messages = compact_tool_messages(messages, context, history_message_count=history_message_count)
-                    except (ToolResultUnavailable, OSError) as exc:
+                        keep_groups = select_compaction_keep_groups(
+                            messages,
+                            context,
+                            schemas=schemas,
+                            stage="agent_plan",
+                            model=cfg.AGENT_PLANNER_MODEL,
+                            model_revision=getattr(cfg, "MODEL_REVISION", None),
+                            max_output_tokens=cfg.AGENT_MAX_TOKENS,
+                        )
+                        if keep_groups is not None:
+                            messages = compact_tool_messages(
+                                messages,
+                                context,
+                                history_message_count=history_message_count,
+                                keep_groups=keep_groups,
+                            )
+                    except (ToolResultUnavailable, OSError, sqlite3.Error) as exc:
                         context.context_metrics['tool_compaction_degraded'] = type(exc).__name__
                 save_checkpoint(True,round_no)
                 context.progress('planning',round=round_no+1,tool_calls=context.tool_calls)
@@ -570,11 +593,21 @@ def run_agent_loop(request: AgentRequest, memory=None, *, owner_id: str = "local
                     output_missing = "data" not in visible_result and result.get("data") is not None
                     if output_missing:
                         step["output_error_code"] = "output_budget_exceeded"
+                    extra_trace_fields = {"truncated": step["output_truncated"]}
+                    pending_search = getattr(context, "_pending_search_metrics", None)
+                    if pending_search is not None:
+                        setattr(context, "_pending_search_metrics", None)
+                        if step["tool"] == "search_emails" and isinstance(pending_search, dict):
+                            search_telemetry = {**pending_search, "truncated": step["output_truncated"]}
+                            step["search_metrics"] = search_telemetry
+                            context.context_metrics.setdefault("search_metrics", []).append(search_telemetry)
+                            extra_trace_fields.update(pending_search)
                     steps.append(step)
                     trace.record("tool_call", run_id=context.run_id, step=round_no + 1,
                         tool=step["tool"], status=result["status"], error_code=result.get("error_code"),
                         latency_ms=round((time.perf_counter() - started) * 1000, 2),
-                        argument_hash=summary["sha256"], argument_chars=summary["chars"])
+                        argument_hash=summary["sha256"], argument_chars=summary["chars"],
+                        **extra_trace_fields)
                     logger.info("agent tool completed run_id=%s tool=%s status=%s",
                                 context.run_id, step["tool"], result["status"])
                     if provider_failure is not None:
@@ -650,6 +683,13 @@ def run_agent_loop(request: AgentRequest, memory=None, *, owner_id: str = "local
             # must not become resumable merely because final accounting succeeded.
             if latest_checkpoint is not None:
                 latest_checkpoint['model_metrics'] = model_metrics_snapshot(context)
-                context.checkpoint(latest_checkpoint)
+                try:
+                    context.checkpoint(latest_checkpoint)
+                except Exception as checkpoint_exc:
+                    logger.warning(
+                        "agent final checkpoint skipped run_id=%s error_type=%s",
+                        context.run_id,
+                        type(checkpoint_exc).__name__,
+                    )
             trace.record("agent_end", run_id=context.run_id, status=status,
                          answer_chars=len(answer), steps=len(steps), tool_calls=context.tool_calls)

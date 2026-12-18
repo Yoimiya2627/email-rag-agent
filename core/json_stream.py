@@ -7,6 +7,7 @@ import re
 
 import config.settings as cfg
 from agents.runtime import remaining_timeout
+from core.storage_paths import IndexDataPathError, validate_safe_local_path
 
 try:
     import orjson as _orjson
@@ -140,9 +141,17 @@ class _BoundedReader:
 
 
 def iter_email_records(path):
-    path = Path(path)
+    raw_str = validate_safe_local_path(path, allow_tilde=True)
+    if raw_str.startswith("~"):
+        expanded = Path(raw_str).expanduser()
+        validate_safe_local_path(expanded, allow_tilde=False)
+        path = expanded
+    else:
+        path = Path(raw_str)
     if not path.exists():
         raise FileNotFoundError(f"Email data file not found: {path}")
+    if not path.is_file():
+        raise IndexDataPathError("Invalid index data path")
 
     max_input = int(getattr(cfg, "MAX_INDEX_INPUT_BYTES", 2000000000))
     max_record = int(getattr(cfg, "MAX_EMAIL_RECORD_BYTES", 16000000))

@@ -88,17 +88,17 @@ def test_hybrid_search_simple_merge_dedups_and_sorts_by_score(monkeypatch, make_
     monkeypatch.setattr(cfg, "ENABLE_RRF", False)
 
     vec = [make_search_result("A", score=10), make_search_result("B", score=7), make_search_result("C", score=5)]
-    bm25 = [make_search_result("B", score=8), make_search_result("D", score=4), make_search_result("E", score=2)]
+    bm25 = [make_search_result("B", score=8), make_search_result("C", score=3), make_search_result("D", score=4), make_search_result("E", score=2)]
     _patch_searches(monkeypatch, vec, bm25)
 
     out = hybrid_search("q", top_k=10)
     ids = [r.chunk_id for r in out]
-    # Each chunk_id must appear once; vec wins for B because dict.update overrides bm25.
+    # Each chunk_id must appear once and keep the higher score instead of downgrading dual hits.
     assert sorted(ids) == ["A", "B", "C", "D", "E"]
-    # Sorted by raw score desc — vec's B (7) replaces bm25's B (8), so order is A(10),B(7),C(5),D(4),E(2).
     assert ids == ["A", "B", "C", "D", "E"]
     by_id = {r.chunk_id: r for r in out}
-    assert by_id["B"].score == 7  # vec value, not 8 from bm25
+    assert by_id["B"].score == 8  # bm25 higher score preserved, not downgraded to vec's 7
+    assert by_id["C"].score == 5  # vec higher score preserved over bm25's 3
 
 
 def test_bm25_cache_reused_when_count_unchanged(monkeypatch):

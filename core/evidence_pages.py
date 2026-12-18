@@ -303,6 +303,7 @@ class SearchPages:
                 token, offset = secrets.token_hex(16), 0
                 item = {
                     "binding": binding,
+                    "owner": owner,
                     "rows": reused_item["rows"],
                     "created": reused_item["created"],
                     "size": reused_item["size"],
@@ -314,7 +315,7 @@ class SearchPages:
                 if size > self.max_bytes:
                     raise EvidenceCursorError("search snapshot exceeds its byte budget; narrow the search")
                 now = time.monotonic()
-                item = {"binding": binding, "rows": rows, "created": now, "size": size}
+                item = {"binding": binding, "owner": owner, "rows": rows, "created": now, "size": size}
         else:
             token, offset = self._decode(cursor)
             item = None
@@ -348,6 +349,16 @@ class SearchPages:
                              "returned": len(rows), "corpus_match_total": None,
                              "mailbox_complete": False, "semantic_coverage_complete": False,
                              "filters": filters}}
+
+    def evict_owner(self, owner: str) -> int:
+        """Remove cached snapshots belonging to a specific owner scope."""
+        removed = 0
+        with self._lock:
+            for key, value in list(self._snapshots.items()):
+                if value.get("owner") == owner:
+                    self._snapshots.pop(key, None)
+                    removed += 1
+        return removed
 
 
 SEARCH_PAGES = SearchPages()

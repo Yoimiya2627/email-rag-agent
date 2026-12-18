@@ -18,7 +18,8 @@ _WRITE_LOCK = threading.Lock()
 _logger = logging.getLogger(__name__)
 _ALLOWED = {"run_id", "tool", "status", "tool_backend", "step", "steps", "tool_calls",
             "query_chars", "answer_chars", "latency_ms", "argument_hash", "argument_chars",
-            "request_id", "error_code", "error_type", "cache_hit"}
+            "request_id", "error_code", "error_type", "cache_hit",
+            "embed_ms", "fts_ms", "rerank_ms", "rerank_pairs", "rerank_device", "truncated"}
 
 
 def safe_event(payload: dict[str, Any]) -> dict[str, Any]:

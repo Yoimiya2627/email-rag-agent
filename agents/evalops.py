@@ -37,15 +37,15 @@ def classify_eval_record(
         return 'execution_contract_failed'
     if any(row.get("event") == "tool_call" and row.get("status") == "error" for row in events):
         return "tool_error"
+    if record.get('scoring_status') == 'error' or str(record.get("reason", "")).lower().startswith("judge error"):
+        return "judge_failed"
+    if int(record.get("success", 0)) == 1:
+        return "success"
     if any(
         row.get("event") == "tool_call" and row.get("status") == "approval_required"
         for row in events
     ):
         return "approval_required"
-    if record.get('scoring_status') == 'error' or str(record.get("reason", "")).lower().startswith("judge error"):
-        return "judge_failed"
-    if int(record.get("success", 0)) == 1:
-        return "success"
     return "task_failed"
 
 

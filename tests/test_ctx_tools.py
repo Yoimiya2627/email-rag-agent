@@ -285,7 +285,9 @@ def test_real_loop_stores_compacts_and_resumes_without_tool_replay(tmp_path, mon
     from types import SimpleNamespace as NS
     from agents.runtime import RunCancelled
     import agents.agent_loop as loop
+    import config.settings as cfg
     from models.schemas import AgentRequest
+    monkeypatch.setattr(cfg, 'AGENT_CONTEXT_CHAR_LIMIT', 25000)
     ctx=context(tmp_path)
     checkpoints=[]
     ctx.checkpoint_callback=lambda value: checkpoints.append(copy.deepcopy(value))

@@ -96,7 +96,8 @@ def _source_file_hash(file_path: Path, path_str: str) -> str:
         if (cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size
                 and cached[2] == st.st_ino and cached[3] is reader):
             return cached[4]
-    digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+    normalized = file_path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    digest = hashlib.sha256(normalized).hexdigest()
     with _CACHE_LOCK:
         _SOURCE_HASH_CACHE[path_str] = (st.st_mtime_ns, st.st_size, st.st_ino, reader, digest)
     return digest

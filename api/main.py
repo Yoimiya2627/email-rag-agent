@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -22,7 +22,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.responses import JSONResponse
 from models.schemas import AgentRequest, AgentResponse, IndexRequest, IndexResponse, QueryRequest, QueryResponse
 from core.embedder import index_chunks, clear_collection, get_collection_stats, verify_collection_readiness
-from core.storage_paths import validate_chroma_path
+from core.storage_paths import IndexDataPathError, resolve_index_data_path, validate_chroma_path
 from agents.coordinator import (
     route,
     classify_intent,
@@ -75,6 +75,8 @@ _jobs = None
 _jobs_lock = threading.Lock()
 _approval_store_lock = threading.Lock()
 _approval_store_cache = None
+_active_streams_lock = threading.Lock()
+_active_streams: set = set()
 readiness = Readiness()
 _REAL_ROUTE = route
 _REAL_APPROVAL_STORE = ApprovalStore
@@ -97,6 +99,42 @@ def clear_approval_store_cache() -> None:
         close_idle = getattr(store, 'close_idle', None)
         if callable(close_idle):
             close_idle()
+
+
+def clear_store_caches() -> None:
+    """Close and evict all cached API and mailbox SQLite store handles."""
+    clear_approval_store_cache()
+    from api.mailbox_routes import clear_store_caches as clear_mailbox_store_caches
+    clear_mailbox_store_caches()
+
+
+def _stop_and_drain_active_streams(timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    with _active_streams_lock:
+        entries = list(_active_streams)
+    for stop_ev, _ in entries:
+        stop_ev.set()
+    for _, worker in entries:
+        if worker is not None and worker.is_alive():
+            remaining = max(0.0, deadline - time.monotonic())
+            worker.join(timeout=remaining)
+    while admission.active > 0 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return admission.active == 0
+
+
+def _close_owned_tool_result_store(context) -> None:
+    if context is None or not getattr(context, '_owns_tool_result_store', False):
+        return
+    store = getattr(context, 'tool_result_store', None)
+    setattr(context, '_owns_tool_result_store', False)
+    if store is not None:
+        close = getattr(store, 'close', None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
 
 
 def _approval_store_key():
@@ -212,10 +250,21 @@ async def lifespan(app):
         if scheduler is not None:
             await asyncio.to_thread(scheduler.stop)
         logger.info('Email RAG API shut down')
-        clear_approval_store_cache()
         if _jobs is not None:
-            _jobs.stop()
-            await asyncio.to_thread(_jobs.wait_idle,5)
+            stop_jobs = getattr(_jobs, 'stop', None)
+            if callable(stop_jobs):
+                stop_jobs()
+            wait_jobs = getattr(_jobs, 'wait_idle', None)
+            if callable(wait_jobs):
+                await asyncio.to_thread(wait_jobs, 5)
+        drained = await asyncio.to_thread(_stop_and_drain_active_streams, 5.0)
+        clear_store_caches()
+        if _jobs is not None and drained:
+            close_job_store = getattr(getattr(_jobs, 'store', None), 'close', None)
+            if callable(close_job_store):
+                close_job_store()
+        if sessions.repository is not None:
+            sessions.repository.close()
         if admission.active == 0:
             from core.model_clients import close_model_clients
             from agents.agent_loop import close_mcp_backend
@@ -1066,41 +1115,56 @@ def _summary_generate(*, payload, budget=None):
 
 def _prepare_session_context(owner, sid, query, memory, context, scope):
     state = None
-    if sessions.repository:
-        context.session_repository = scope.session_repository = sessions.repository
-        scope.session_id = sid
-        resuming = getattr(context, 'resuming', False)
-        mutating = (not resuming) and (
-            cfg.ENABLE_CONTEXT_OPTIMIZATION or cfg.ENABLE_CONTEXT_SUMMARY or cfg.ENABLE_CONTEXT_CANDIDATES
-        )
-        if mutating:
-            context.context_epoch = scope.context_epoch = sessions.context_epoch(owner, sid)
-        else:
-            state = sessions.context_state(owner, sid)
-            context.context_epoch = scope.context_epoch = state['deletion_epoch']
-        if cfg.ENABLE_CONTEXT_OPTIMIZATION and not resuming:
-            sessions.record_current_request(owner, sid, text=query, request_id=context.run_id)
-        if cfg.ENABLE_CONTEXT_SUMMARY and not resuming:
-            outcome = sessions.generate_summary(owner, sid, generate=_summary_generate, budget=context,
-                min_turns=cfg.CONTEXT_SUMMARY_MIN_TURNS, max_attempts=cfg.CONTEXT_SUMMARY_MAX_ATTEMPTS,
-                model_id=cfg.DEEPSEEK_MODEL,model_revision=cfg.MODEL_REVISION or 'unknown')
-            context.context_metrics['summary'] = {key:outcome.get(key) for key in
-                ('status','reason','reused','attempts') if key in outcome}
-        if cfg.ENABLE_CONTEXT_CANDIDATES and not resuming:
-            outcome=sessions.extract_candidates(owner,sid,generate=_candidate_generate,budget=context,
-                model_id=cfg.DEEPSEEK_MODEL,model_revision=cfg.MODEL_REVISION or 'unknown')
-            context.context_metrics['memory_candidates']={key:outcome.get(key) for key in ('status','reason') if key in outcome}
-        if cfg.CONTEXT_TOOL_RESULTS_ENABLED:
-            from core.tool_results import ToolResultStore
-            import sqlite3
-            try:
-                store = ToolResultStore(cfg.TOOL_RESULT_STORE_PATH)
-                context.tool_result_store = scope.tool_result_store = store
-            except (OSError, ValueError, sqlite3.Error) as exc:
-                context.context_metrics['result_storage_degraded'] = type(exc).__name__
-        if state is None:
-            state = sessions.context_state(owner, sid)
-    context.task_context = _session_material(owner, sid, query, memory=memory, context=context, state=state)
+    created_tool_store = None
+    try:
+        if sessions.repository:
+            context.session_repository = scope.session_repository = sessions.repository
+            scope.session_id = sid
+            resuming = getattr(context, 'resuming', False)
+            mutating = (not resuming) and (
+                cfg.ENABLE_CONTEXT_OPTIMIZATION or cfg.ENABLE_CONTEXT_SUMMARY or cfg.ENABLE_CONTEXT_CANDIDATES
+            )
+            if mutating:
+                context.context_epoch = scope.context_epoch = sessions.context_epoch(owner, sid)
+            else:
+                state = sessions.context_state(owner, sid)
+                context.context_epoch = scope.context_epoch = state['deletion_epoch']
+            if cfg.ENABLE_CONTEXT_OPTIMIZATION and not resuming:
+                sessions.record_current_request(owner, sid, text=query, request_id=context.run_id)
+            elif not resuming:
+                ensure_session = getattr(sessions, 'ensure_session', None)
+                if callable(ensure_session):
+                    ensure_session(owner, sid)
+            if cfg.ENABLE_CONTEXT_SUMMARY and not resuming:
+                outcome = sessions.generate_summary(owner, sid, generate=_summary_generate, budget=context,
+                    min_turns=cfg.CONTEXT_SUMMARY_MIN_TURNS, max_attempts=cfg.CONTEXT_SUMMARY_MAX_ATTEMPTS,
+                    model_id=cfg.DEEPSEEK_MODEL,model_revision=cfg.MODEL_REVISION or 'unknown')
+                context.context_metrics['summary'] = {key:outcome.get(key) for key in
+                    ('status','reason','reused','attempts') if key in outcome}
+            if cfg.ENABLE_CONTEXT_CANDIDATES and not resuming:
+                outcome=sessions.extract_candidates(owner,sid,generate=_candidate_generate,budget=context,
+                    model_id=cfg.DEEPSEEK_MODEL,model_revision=cfg.MODEL_REVISION or 'unknown')
+                context.context_metrics['memory_candidates']={key:outcome.get(key) for key in ('status','reason') if key in outcome}
+            if cfg.CONTEXT_TOOL_RESULTS_ENABLED and context.tool_result_store is None:
+                from core.tool_results import ToolResultStore
+                try:
+                    created_tool_store = ToolResultStore(cfg.TOOL_RESULT_STORE_PATH)
+                    context.tool_result_store = scope.tool_result_store = created_tool_store
+                    setattr(context, '_owns_tool_result_store', True)
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    context.context_metrics['result_storage_degraded'] = type(exc).__name__
+            if state is None:
+                state = sessions.context_state(owner, sid)
+        context.task_context = _session_material(owner, sid, query, memory=memory, context=context, state=state)
+    except BaseException:
+        if created_tool_store is not None:
+            created_tool_store.close()
+            if context.tool_result_store is created_tool_store:
+                context.tool_result_store = None
+            if scope.tool_result_store is created_tool_store:
+                scope.tool_result_store = None
+            setattr(context, '_owns_tool_result_store', False)
+        raise
 
 
 def _candidate_generate(*, payload, budget=None):
@@ -1139,8 +1203,10 @@ def index_emails(request: Optional[IndexRequest] = Body(None), identity: Identit
     try:
         from core.ingestion import prepare_email_chunks
         from core.index_metrics import collect_index_metrics
+        raw_data_path = request.data_path if request else None
+        resolved_path = resolve_index_data_path(raw_data_path, must_exist=raw_data_path is not None)
         with collect_index_metrics() as report:
-            emails, chunks = prepare_email_chunks(request.data_path if request else None)
+            emails, chunks = prepare_email_chunks(resolved_path if raw_data_path is not None else None)
             try:
                 email_count = len(emails)
                 count = index_chunks(chunks)
@@ -1154,8 +1220,8 @@ def index_emails(request: Optional[IndexRequest] = Body(None), identity: Identit
         message = ('Index unchanged' if report.outcome == 'unchanged'
                    else f'Indexed {email_count} emails into {count} chunks')
         return IndexResponse(success=True, message=message, count=count, index_metrics=report.to_dict())
-    except FileNotFoundError:
-        raise HTTPException(404, 'Email data file not found')
+    except (FileNotFoundError, IsADirectoryError, PermissionError):
+        raise HTTPException(409, 'Invalid input or operation conflicts with current state') from None
     except Exception as exc:
         raise _safe_error(exc) from None
 
@@ -1360,7 +1426,7 @@ def _invoke_route(req, memory, cached_intent=None, cached_plan=None):
     return target(req, memory=memory, **kwargs)
 
 
-def _chat_turn(request, identity, runner, *, context=None, admitted=False, classified_out=None):
+def _chat_turn(request, identity, runner, *, context=None, admitted=False, classified_out=None, wrap_errors=True):
     session_id = request.session_id or (str(uuid.uuid5(uuid.NAMESPACE_URL,identity.owner_id+':'+request.operation_key))
         if request.operation_key else str(uuid.uuid4()))
     request = request.model_copy(update={'session_id': session_id})
@@ -1371,36 +1437,41 @@ def _chat_turn(request, identity, runner, *, context=None, admitted=False, class
         scope = ExecutionScope(owner_id=identity.owner_id, operation_key=request.operation_key)
         from contextlib import nullcontext
         failure = None
-        with (nullcontext() if admitted else admission.slot()), use_execution_scope(scope), use_run_context(context), sessions.turn(identity.owner_id, session_id) as memory:
-            try:
-                remaining_timeout(cfg.LLM_TIMEOUT)
-                direct = None if context.resuming else _direct_chat_reply(
-                    request, identity.owner_id, classified_out=classified_out
-                )
-                if direct is None:
-                    _prepare_session_context(identity.owner_id,session_id,request.query,memory,context,scope)
+        try:
+            with (nullcontext() if admitted else admission.slot()), use_execution_scope(scope), use_run_context(context), sessions.turn(identity.owner_id, session_id) as memory:
+                try:
                     remaining_timeout(cfg.LLM_TIMEOUT)
-                response = finalize_response(direct if direct is not None else runner(request, memory))
-                if context.cancel_event is not None and context.cancel_event.is_set():
-                    response.metadata.update(status='cancelled', completion_status='incomplete')
-            except Exception as exc:
-                failure = exc
-                response = AgentResponse(answer=str(getattr(exc,'partial_text','')),
-                    metadata=getattr(exc,'metadata',None) or {'status':'cancelled' if isinstance(exc,RunCancelled) else 'error','completion_status':'error'})
-            response.metadata = {**(response.metadata or {}), 'session_id':session_id,'run_id':response.metadata.get('run_id',context.run_id)}
-            response.metadata['session_context'] = {key:value for key,value in (context.task_context or {}).items() if key!='text'}
-            response.metadata.setdefault('context_metrics',dict(context.context_metrics))
-            response.metadata['model_usage'] = model_metrics_snapshot(context)
-            refs = _recorded_evidence(response.metadata,context,response.answer)
-            turn_id = memory.append_turn(request.query,response.answer,response.metadata,
-                include_in_context=(can_commit_answer(response.answer,response.metadata)
-                                    and not response.metadata.get('exclude_from_model_context')),evidence_refs=refs)
-            response.metadata['turn_id'] = turn_id
-            response.metadata['state_info'] = describe_agent_run_state(response.metadata)
+                    direct = None if context.resuming else _direct_chat_reply(
+                        request, identity.owner_id, classified_out=classified_out
+                    )
+                    if direct is None:
+                        _prepare_session_context(identity.owner_id,session_id,request.query,memory,context,scope)
+                        remaining_timeout(cfg.LLM_TIMEOUT)
+                    response = finalize_response(direct if direct is not None else runner(request, memory))
+                    if context.cancel_event is not None and context.cancel_event.is_set():
+                        response.metadata.update(status='cancelled', completion_status='incomplete')
+                except Exception as exc:
+                    failure = exc
+                    response = AgentResponse(answer=str(getattr(exc,'partial_text','')),
+                        metadata=getattr(exc,'metadata',None) or {'status':'cancelled' if isinstance(exc,RunCancelled) else 'error','completion_status':'error'})
+                response.metadata = {**(response.metadata or {}), 'session_id':session_id,'run_id':response.metadata.get('run_id',context.run_id)}
+                response.metadata['session_context'] = {key:value for key,value in (context.task_context or {}).items() if key!='text'}
+                response.metadata.setdefault('context_metrics',dict(context.context_metrics))
+                response.metadata['model_usage'] = model_metrics_snapshot(context)
+                refs = _recorded_evidence(response.metadata,context,response.answer)
+                turn_id = memory.append_turn(request.query,response.answer,response.metadata,
+                    include_in_context=(can_commit_answer(response.answer,response.metadata)
+                                        and not response.metadata.get('exclude_from_model_context')),evidence_refs=refs)
+                response.metadata['turn_id'] = turn_id
+                response.metadata['state_info'] = describe_agent_run_state(response.metadata)
+        finally:
+            _close_owned_tool_result_store(context)
         if failure is not None:
             raise failure
         return response
     except Exception as exc:
+        if not wrap_errors:
+            raise
         raise _safe_error(exc) from None
 
 
@@ -1469,7 +1540,10 @@ async def chat_stream(request: AgentRequest, identity: Identity = Depends(requir
         stopped.set()
         return False
 
+    stream_entry = [stopped, None]
+
     def producer():
+        context = None
         try:
             context = RunContext(owner_id=identity.owner_id, session_id=session_id, deadline=deadline,
                                  context_char_limit=cfg.AGENT_CONTEXT_CHAR_LIMIT,cancel_event=stopped)
@@ -1636,10 +1710,23 @@ async def chat_stream(request: AgentRequest, identity: Identity = Depends(requir
             emit({'error': _safe_error(exc).detail,
                   'metadata': error_metadata, 'session_id': session_id})
             emit('[DONE]')
+        finally:
+            _close_owned_tool_result_store(context)
+            with _active_streams_lock:
+                _active_streams.discard(tuple(stream_entry))
 
     async def event_generator():
         worker = threading.Thread(target=producer, daemon=True, name='email-rag-stream')
-        worker.start()
+        stream_entry[1] = worker
+        registered = tuple(stream_entry)
+        with _active_streams_lock:
+            _active_streams.add(registered)
+        try:
+            worker.start()
+        except BaseException:
+            with _active_streams_lock:
+                _active_streams.discard(registered)
+            raise
         try:
             while time.monotonic() < deadline:
                 try:
@@ -1670,7 +1757,11 @@ async def chat_stream(request: AgentRequest, identity: Identity = Depends(requir
             yield f'data: {json.dumps(timeout_event, ensure_ascii=False)}\n\n'
         finally:
             stopped.set()
-    return StreamingResponse(event_generator(), media_type='text/event-stream')
+    return StreamingResponse(
+        event_generator(),
+        media_type='text/event-stream',
+        headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'},
+    )
 
 
 @app.delete('/chat/history')
@@ -1684,13 +1775,15 @@ def clear_history(session_id: str = Query(..., min_length=1, max_length=128), id
             if _jobs is not None:
                 _jobs.invalidate_session(identity.owner_id,session_id)
             elif os.path.isfile(cfg.JOB_STORE_PATH):
-                JobStore(cfg.JOB_STORE_PATH).invalidate_session(identity.owner_id,session_id)
+                with closing(JobStore(cfg.JOB_STORE_PATH)) as job_store:
+                    job_store.invalidate_session(identity.owner_id,session_id)
         except Exception as exc:
             cleanup.append({'component':'jobs','error_code':type(exc).__name__})
         try:
             if os.path.isfile(cfg.TOOL_RESULT_STORE_PATH):
                 from core.tool_results import ToolResultStore
-                ToolResultStore(cfg.TOOL_RESULT_STORE_PATH).delete_session(identity.owner_id,session_id)
+                with closing(ToolResultStore(cfg.TOOL_RESULT_STORE_PATH)) as result_store:
+                    result_store.delete_session(identity.owner_id,session_id)
         except Exception as exc:
             cleanup.append({'component':'tool_results','error_code':type(exc).__name__})
         return {'success': not cleanup, 'session_id': session_id, 'history_inaccessible':True,
@@ -1782,7 +1875,7 @@ def _run_background_job(job, cancel_event, progress, checkpoint_callback):
         req = AgentRequest(**request)
         return _chat_turn(req,Identity(job['owner']),lambda r,m:run_agent_loop(r,m,
             owner_id=job['owner'],session_id=sid,checkpoint=job['checkpoint']),
-            context=context,admitted=True).model_dump()
+            context=context,admitted=True,wrap_errors=False).model_dump()
     from core.ingestion import prepare_email_chunks
     from core.index_metrics import collect_index_metrics
     with use_run_context(context):
@@ -1793,7 +1886,12 @@ def _run_background_job(job, cancel_event, progress, checkpoint_callback):
                 result = {'chunk_count':count,'metadata':{'status':'success'}}
             else:
                 context.progress('validating')
-                emails,chunks = prepare_email_chunks(request.get('data_path'))
+                raw_data_path = request.get('data_path')
+                resolved_path = resolve_index_data_path(raw_data_path, must_exist=raw_data_path is not None)
+                try:
+                    emails,chunks = prepare_email_chunks(resolved_path if raw_data_path is not None else None)
+                except (FileNotFoundError, IsADirectoryError, PermissionError):
+                    raise IndexDataPathError('Invalid index data path') from None
                 try:
                     email_count = len(emails)
                     count = index_chunks(chunks)
@@ -1847,7 +1945,12 @@ def submit_agent_job(request: AgentRequest, identity: Identity = Depends(require
 @app.post('/jobs/index',status_code=202)
 def submit_index_job(request: Optional[IndexRequest] = Body(None), identity: Identity = Depends(require_identity)):
     try:
-        return _with_job_state(_job_manager().submit(identity.owner_id,'index',request.model_dump() if request else {}))
+        raw_data_path = request.data_path if request else None
+        resolved_path = resolve_index_data_path(raw_data_path, must_exist=raw_data_path is not None)
+        payload = {'data_path': str(resolved_path)} if raw_data_path is not None else {}
+        return _with_job_state(_job_manager().submit(identity.owner_id,'index',payload))
+    except (FileNotFoundError, IsADirectoryError, PermissionError):
+        raise HTTPException(409, 'Invalid input or operation conflicts with current state') from None
     except Exception as exc:
         raise _safe_error(exc) from None
 
@@ -1996,11 +2099,20 @@ def _visible_job(owner,job_id,*,store=None):
 
 
 def _context_progress(owner, sid):
-    store=_jobs.store if _jobs is not None else (JobStore(cfg.JOB_STORE_PATH) if os.path.isfile(cfg.JOB_STORE_PATH) else None)
-    if store is None:
+    if _jobs is not None:
+        store = _jobs.store
+        owns_store = False
+    elif os.path.isfile(cfg.JOB_STORE_PATH):
+        store = JobStore(cfg.JOB_STORE_PATH)
+        owns_store = True
+    else:
         return []
-    return [{key:row.get(key) for key in ('id','kind','status','progress','error_code')}
-            for row in (_visible_job(owner,item['id'],store=store) for item in store.session_jobs(owner,sid))]
+    try:
+        return [{key:row.get(key) for key in ('id','kind','status','progress','error_code')}
+                for row in (_visible_job(owner,item['id'],store=store) for item in store.session_jobs(owner,sid))]
+    finally:
+        if owns_store:
+            store.close()
 
 
 def _rebuild_summary(owner, sid):
@@ -2020,8 +2132,9 @@ def _read_stored_result(owner,sid,run_id,result_id,*,start,limit):
     if sessions.repository is None or not os.path.isfile(cfg.TOOL_RESULT_STORE_PATH):
         raise KeyError('tool result store unavailable')
     epoch=sessions.repository.context_epoch(owner,sid)
-    page=ToolResultStore(cfg.TOOL_RESULT_STORE_PATH).page(result_id,owner=owner,session=sid,run=run_id,
-                                                       epoch=epoch,start=start,limit=limit)
+    with closing(ToolResultStore(cfg.TOOL_RESULT_STORE_PATH)) as store:
+        page=store.page(result_id,owner=owner,session=sid,run=run_id,
+                        epoch=epoch,start=start,limit=limit)
     sessions.repository.validate_context_epoch(owner,sid,epoch)
     return page
 
