@@ -399,8 +399,6 @@ def graph_router(admission, safe_error) -> APIRouter:
                                         "error_code": values.get("error_code"), "tool_history": values.get("tool_history") or []}
                 if done_payload is not None and not stopped.is_set():
                     emit("done", done_payload)
-            except RunCancelled:
-                return
             except Exception as exc:
                 if not stopped.is_set():
                     emit("error", {"type": "error", "thread_id": thread_id, "error": safe_error(exc).detail, "error_code": type(exc).__name__})
@@ -440,7 +438,7 @@ def graph_router(admission, safe_error) -> APIRouter:
                         except queue.Empty:
                             break
                     if item is None:
-                        return
+                        break
                     if item[0] == "done":
                         saw_done = True
                     yield _sse_frame(item[0], item[1])

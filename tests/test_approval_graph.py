@@ -2609,4 +2609,41 @@ def test_stopped_producer_never_resurrects_cache_or_poisons_thread_across_close_
     assert not dir_c.exists()
 
 
+def test_sse_external_run_cancelled_emits_terminal_error_and_done_frames(monkeypatch, tmp_path):
+    from agents.runtime import RunCancelled
+
+    work_dir = tmp_path / "ext_run_cancelled"
+    monkeypatch.setattr(cfg, "GRAPH_CHECKPOINT_PATH", str(work_dir / "cp.sqlite3"))
+    monkeypatch.setattr(cfg, "APPROVAL_STORE_PATH", str(work_dir / "approvals.sqlite3"))
+    monkeypatch.setattr(cfg, "CHROMA_PERSIST_DIR", str(work_dir / "chroma"))
+    monkeypatch.setattr(cfg, "WARMUP_ON_START", False)
+    monkeypatch.setattr(cfg, "MAIL_SCHEDULER_ENABLED", False)
+
+    def _raise_external_cancel(**kwargs):
+        raise RunCancelled("external-cancel-internal-secret")
+
+    deps = ApprovalGraphDeps(
+        llm_client_factory=lambda: NS(chat=NS(completions=NS(create=_raise_external_cancel))),
+        approval_store_path=work_dir / "approvals.sqlite3",
+    )
+
+    with override_graph_deps(deps), TestClient(api.app) as client:
+        res = client.post("/chat/graph/agent/stream", json={"query": "查邮件", "thread_id": "t-ext-cancel"})
+        assert res.status_code == 200
+        assert "external-cancel-internal-secret" not in res.text
+        events = _parse_sse(res.text)
+        assert [name for name, _ in events] == ["error", "done"]
+        ev_map = dict(events)
+        assert ev_map["error"]["thread_id"] == "t-ext-cancel"
+        assert ev_map["error"]["error_code"] == "RunCancelled"
+        assert ev_map["error"]["error"] == "Task cancelled; inspect completed steps before continuing"
+        assert ev_map["done"]["status"] == "error"
+        assert ev_map["done"]["interrupted"] is False
+        assert ev_map["done"]["error_code"] == "RunCancelled"
+
+    shutil.rmtree(work_dir)
+    assert not work_dir.exists()
+
+
+
 
