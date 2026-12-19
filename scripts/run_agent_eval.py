@@ -118,16 +118,23 @@ def judge_success(client: OpenAI, task: str, answer: str, *, success_criteria=""
             error_code = 'judge_input_budget_exceeded'
             raise ValueError('judge input exceeds explicit context budget')
         bounded = client.with_options(timeout=timeout,max_retries=0) if hasattr(client,'with_options') else client
+        from core.model_clients import _apply_deepseek_thinking, stage_max_tokens, strip_thinking_tags
+        judge_max_tokens = stage_max_tokens(
+            'judge',
+            thinking_tokens=1500,
+            compact_tokens=500,
+            model=cfg.AGENT_PLANNER_MODEL,
+            base_url=getattr(bounded, 'base_url', getattr(client, 'base_url', None)),
+        )
         request = dict(
             model=cfg.AGENT_PLANNER_MODEL,
             messages=[{"role":"user","content":text}],
             temperature=0,
-            max_tokens=500,
+            max_tokens=judge_max_tokens,
             timeout=timeout,
         )
         # Match the application's provider mode without inheriting its run ledger.
         # The evaluator keeps its own strict timeout and input budget.
-        from core.model_clients import _apply_deepseek_thinking
         _apply_deepseek_thinking(bounded, request)
         error_code = 'judge_provider_error'
         try:
@@ -143,7 +150,7 @@ def judge_success(client: OpenAI, task: str, answer: str, *, success_criteria=""
         if getattr(resp.choices[0],'finish_reason','stop') != 'stop':
             error_code = 'judge_incomplete_response'
             raise ValueError('judge completion is incomplete')
-        raw = (resp.choices[0].message.content or "").strip()
+        raw = strip_thinking_tags(resp.choices[0].message.content or "").strip()
         if "```" in raw:
             raw = raw.split("```")[1].lstrip("json").strip()
         s, e = raw.find("{"), raw.rfind("}") + 1
@@ -682,7 +689,8 @@ def main():
     provenance['batch'] = {'status':'running','requested_tasks':len(testset),'attempted_tasks':0}
     logger.info(f"Running {len(testset)} agent tasks")
 
-    client = OpenAI(api_key=cfg.DEEPSEEK_API_KEY, base_url=cfg.DEEPSEEK_BASE_URL, max_retries=0)
+    from core.model_clients import _configured_api_key, _configured_base_url
+    client = OpenAI(api_key=_configured_api_key(), base_url=_configured_base_url(), max_retries=0)
     records: List[Dict[str, Any]] = []
     from core.embedder import index_snapshot, current_index_manifest
     # Nested retrieval snapshots inherit this generation for the entire batch.

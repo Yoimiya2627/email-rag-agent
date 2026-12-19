@@ -18,7 +18,7 @@ from core.model_outcomes import ModelText, display_text, outcome_metadata, text_
 from agents.runtime import current_run, remaining_timeout
 import config.settings as cfg
 
-from core.model_clients import get_model_client, create_completion
+from core.model_clients import _configured_model, create_completion, get_model_client
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +72,7 @@ def _build_summary_prompt(query: str, reranked, history):
     context = "\n\n".join(context_parts)
     messages = build_model_messages(_SYSTEM,
         f"请综合摘要以下邮件，聚焦于：{query}\n\n{context}", history,
-        stage="summarize", model=cfg.DEEPSEEK_MODEL,
+        stage="summarize", model=_configured_model(),
         model_revision=getattr(cfg, "MODEL_REVISION", None), max_output_tokens=1500, original_request=query)
     return messages, references
 
@@ -133,10 +133,11 @@ class SummarizerAgent:
         if not reranked:
             return AgentResponse(answer=_EMPTY_SUMMARY_FALLBACK, sources=[])
 
+        active_model = _configured_model()
         messages, references = _build_summary_prompt(request.query, reranked, history)
 
         resp = create_completion(self._client, stage="summarize", evidence_refs=references,
-            model=cfg.DEEPSEEK_MODEL,
+            model=active_model,
             messages=messages,
             temperature=0.3,
             max_tokens=1500,
@@ -188,6 +189,7 @@ class SummarizerAgent:
                 _finish=_finish_empty,
             )
 
+        active_model = _configured_model()
         messages, references = _build_summary_prompt(query, reranked, history)
         base_metadata = _summary_base_metadata(reranked)
         stream_state: dict = {
@@ -202,7 +204,7 @@ class SummarizerAgent:
                 self._client,
                 stage="summarize",
                 evidence_refs=references,
-                model=cfg.DEEPSEEK_MODEL,
+                model=active_model,
                 messages=messages,
                 temperature=0.3,
                 max_tokens=1500,

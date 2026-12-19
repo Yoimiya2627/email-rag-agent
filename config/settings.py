@@ -11,13 +11,69 @@ BASE_DIR = Path(__file__).parent.parent
 # Load .env from project root if present (no-op if missing)
 load_dotenv(BASE_DIR / ".env")
 
-# DeepSeek API (called via OpenAI SDK)
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
-DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
-DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
-DEEPSEEK_THINKING_MODE = os.getenv('DEEPSEEK_THINKING_MODE', 'disabled').strip().lower()
-if DEEPSEEK_THINKING_MODE not in {'enabled', 'disabled'}:
-    raise ValueError('DEEPSEEK_THINKING_MODE must be enabled or disabled')
+# OpenAI-compatible LLM configuration (generic LLM_* aliases fall back to DEEPSEEK_*)
+LLM_API_KEY = os.getenv("LLM_API_KEY", "")
+LLM_BASE_URL = os.getenv("LLM_BASE_URL", "").strip()
+LLM_MODEL = os.getenv("LLM_MODEL", "").strip()
+LLM_THINKING_MODE = os.getenv("LLM_THINKING_MODE", "").strip().lower()
+_BOOT_LLM_API_KEY = LLM_API_KEY
+_BOOT_LLM_BASE_URL = LLM_BASE_URL
+_BOOT_LLM_MODEL = LLM_MODEL
+_BOOT_LLM_THINKING_MODE = LLM_THINKING_MODE
+DEEPSEEK_API_KEY = LLM_API_KEY if LLM_API_KEY else os.getenv("DEEPSEEK_API_KEY", "")
+DEEPSEEK_BASE_URL = LLM_BASE_URL if LLM_BASE_URL else os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+DEEPSEEK_MODEL = LLM_MODEL if LLM_MODEL else os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
+DEEPSEEK_THINKING_MODE = (
+    LLM_THINKING_MODE if LLM_THINKING_MODE else os.getenv("DEEPSEEK_THINKING_MODE", "disabled").strip().lower()
+)
+if DEEPSEEK_THINKING_MODE not in {"enabled", "disabled"}:
+    raise ValueError("DEEPSEEK_THINKING_MODE must be enabled or disabled")
+_BOOT_DEEPSEEK_API_KEY = DEEPSEEK_API_KEY
+_BOOT_DEEPSEEK_BASE_URL = DEEPSEEK_BASE_URL
+_BOOT_DEEPSEEK_MODEL = DEEPSEEK_MODEL
+_BOOT_DEEPSEEK_THINKING_MODE = DEEPSEEK_THINKING_MODE
+
+
+def resolve_llm_setting(
+    settings_obj,
+    alias_name: str,
+    primary_name: str,
+    default: str = "",
+    *,
+    strip: bool = True,
+    lower: bool = False,
+) -> str:
+    """Resolve LLM_* alias with DEEPSEEK_* fallback while honoring runtime monkeypatches to either."""
+    def _clean(val) -> str:
+        text = "" if val is None else str(val)
+        if strip:
+            text = text.strip()
+        if lower:
+            text = text.lower()
+        return text
+
+    raw_alias = getattr(settings_obj, alias_name, None)
+    alias_val = _clean(raw_alias) if isinstance(raw_alias, str) else ""
+    primary_val = _clean(getattr(settings_obj, primary_name, default))
+
+    boot_alias_attr = f"_BOOT_{alias_name}"
+    boot_primary_attr = f"_BOOT_{primary_name}"
+    if hasattr(settings_obj, boot_alias_attr) and hasattr(settings_obj, boot_primary_attr):
+        boot_alias = _clean(getattr(settings_obj, boot_alias_attr))
+        boot_primary = _clean(getattr(settings_obj, boot_primary_attr))
+        # Runtime override of DEEPSEEK_* wins when LLM_* was not separately mutated after boot.
+        if primary_val != boot_primary and alias_val == boot_alias:
+            return primary_val
+
+    if alias_val != "":
+        return alias_val
+    return primary_val
+LLM_VLLM_DISABLE_THINKING = os.getenv("LLM_VLLM_DISABLE_THINKING", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
 
 # Local embedding model (sentence-transformers, no API cost)
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
@@ -123,6 +179,11 @@ LLM_MAX_CONNECTIONS = _parse_bounded_int("LLM_MAX_CONNECTIONS", 32, minimum=1)
 LLM_MAX_KEEPALIVE_CONNECTIONS = _parse_bounded_int(
     "LLM_MAX_KEEPALIVE_CONNECTIONS", 16, minimum=0, maximum=LLM_MAX_CONNECTIONS
 )
+LLM_MAX_RETRIES = _parse_bounded_int("LLM_MAX_RETRIES", 2, minimum=0, maximum=10)
+LLM_RETRY_BASE_DELAY = _parse_nonneg_finite_float("LLM_RETRY_BASE_DELAY", 0.25)
+LLM_RETRY_MAX_DELAY = _parse_nonneg_finite_float("LLM_RETRY_MAX_DELAY", 4.0)
+if LLM_RETRY_MAX_DELAY < LLM_RETRY_BASE_DELAY:
+    LLM_RETRY_MAX_DELAY = LLM_RETRY_BASE_DELAY
 
 # Timeout and degradation
 LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "60"))
@@ -153,8 +214,24 @@ AGENT_TOOL_BACKEND = os.getenv("AGENT_TOOL_BACKEND", "local").lower()
 # default; this URL is only used when AGENT_TOOL_BACKEND=mcp.
 MCP_HOST = os.getenv("MCP_HOST", "127.0.0.1")
 MCP_PORT = int(os.getenv("MCP_PORT", "8001"))
-MCP_SERVER_URL = os.getenv("MCP_SERVER_URL", f"http://{MCP_HOST}:{MCP_PORT}/mcp")
+MCP_PUBLIC_URL = os.getenv("MCP_PUBLIC_URL", "").strip()
+_default_mcp_client_host = (
+    "127.0.0.1"
+    if MCP_HOST.strip().lower() in {"0.0.0.0", "::", "[::]", ""}
+    else (f"[{MCP_HOST.strip()}]" if ":" in MCP_HOST and not MCP_HOST.strip().startswith("[") else MCP_HOST.strip())
+)
+MCP_SERVER_URL = os.getenv("MCP_SERVER_URL", f"http://{_default_mcp_client_host}:{MCP_PORT}/mcp")
 MCP_AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "")
+MCP_ALLOWED_HOSTS = [
+    item.strip()
+    for item in os.getenv("MCP_ALLOWED_HOSTS", "").split(",")
+    if item.strip()
+]
+MCP_ALLOWED_ORIGINS = [
+    item.strip()
+    for item in os.getenv("MCP_ALLOWED_ORIGINS", "").split(",")
+    if item.strip()
+]
 MCP_OWNER_ID = os.getenv("MCP_OWNER_ID", API_OWNER_ID)
 MCP_TOOL_SCHEMA_CACHE_SECONDS = int(os.getenv("MCP_TOOL_SCHEMA_CACHE_SECONDS", "60"))
 ENABLE_MCP_AUDIT = os.getenv("ENABLE_MCP_AUDIT", "true").lower() == "true"

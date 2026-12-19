@@ -21,7 +21,7 @@ from typing import Any, Callable
 
 import config.settings as cfg
 from agents.runtime import (current_run, remaining_timeout, normalize_tool_result, tool_error, content_digest,
-                            validate_schema, RunDeadlineExceeded, ContextBudgetExceeded)
+                            validate_schema, RunCancelled, RunDeadlineExceeded, ContextBudgetExceeded)
 from agents.tool_policy import ToolPolicy
 from agents.tool_registry import TOOL_REGISTRY
 from agents.tracing import safe_event
@@ -29,6 +29,44 @@ from agents.tracing import safe_event
 
 # Transport metadata only: never added to model-facing tool arguments.
 REFERENCE_CLOCK_META = "email-agent/reference-clock"
+IDEMPOTENCY_KEY_META = "email-agent/idempotency-key"
+
+
+def build_mcp_idempotency_key(operation_key: str, arguments: dict) -> str:
+    """Build a deterministic cross-retry idempotency key from operation_key + args_digest.
+
+    Never include run_id: a retry creates a new RunContext with a fresh run_id.
+    """
+    if (
+        not isinstance(operation_key, str)
+        or not operation_key.strip()
+        or len(operation_key.strip()) > 128
+        or "\n" in operation_key
+        or "\r" in operation_key
+    ):
+        raise ValueError("operation_key must contain 1 to 128 characters without newlines")
+    op = operation_key.strip()
+    args_digest = content_digest(arguments)
+    import hashlib
+    digest = hashlib.sha256(f"{op}:{args_digest}".encode("utf-8")).hexdigest()
+    return f"mcp:{digest}"
+
+
+def _active_idempotency_key(arguments: dict) -> str | None:
+    from agents.execution_scope import current_execution_scope
+    scope = current_execution_scope()
+    if scope is None or not scope.operation_key:
+        return None
+    return build_mcp_idempotency_key(scope.operation_key, arguments)
+
+
+def _mark_pre_submit(exc: BaseException) -> BaseException:
+    """Tag transport/setup failures raised strictly before sending a tools/call RPC."""
+    try:
+        setattr(exc, "_mcp_pre_submit", True)
+    except Exception:
+        pass
+    return exc
 
 
 class MCPReferenceClockError(RuntimeError):
@@ -226,9 +264,21 @@ class MCPToolBackend:
                         submitted = True
                         result = self.client.call_tool(name, arguments)
                         normalized = normalize_mcp_result(result)
-                        if normalized["status"] == "error" and visible[name].requires_approval:
-                            normalized = tool_error("mcp_write_error", "Check the remote operation before retrying.", unknown=True)
-                        self._cache_approval_result(cache_key, normalized, context)
+                        if (
+                            normalized["status"] == "error"
+                            and visible[name].requires_approval
+                            and (
+                                normalized.get("isError") is True
+                                or normalized.get("side_effect_state") not in (None, "none")
+                            )
+                        ):
+                            normalized = tool_error(
+                                "mcp_write_error",
+                                "Check the remote operation before retrying.",
+                                unknown=True,
+                            )
+                        if normalized["status"] != "error":
+                            self._cache_approval_result(cache_key, normalized, context)
             self.audit_logger.record(
                 event="tool_call",
                 tool=name,
@@ -238,15 +288,20 @@ class MCPToolBackend:
                 cache_hit=cache_hit,
             )
             return normalized
-        except (RunDeadlineExceeded, ContextBudgetExceeded):
+        except (RunDeadlineExceeded, ContextBudgetExceeded, RunCancelled):
             raise
         except MCPReferenceClockError as exc:
             spec = TOOL_REGISTRY.get(name)
-            normalized = tool_error(exc.error_code, str(exc),
-                                    unknown=submitted and (spec is None or spec.risk_level != "low"))
+            post_submit_uncertain = (
+                submitted
+                and exc.error_code == "mcp_reference_clock_mismatch"
+                and (spec is None or spec.risk_level != "low")
+            )
+            normalized = tool_error(exc.error_code, str(exc), unknown=post_submit_uncertain)
             # Echo validation happens after the remote operation. Preserve an
             # uncertain approval outcome so a repeat cannot submit it again.
-            self._cache_approval_result(cache_key, normalized, context)
+            if normalized["status"] != "error":
+                self._cache_approval_result(cache_key, normalized, context)
             self.audit_logger.record(
                 event="tool_call", tool=name, status=normalized["status"],
                 latency_ms=round((time.perf_counter() - started) * 1000, 2),
@@ -255,11 +310,21 @@ class MCPToolBackend:
             return normalized
         except Exception as exc:
             spec = TOOL_REGISTRY.get(name)
-            validation = not submitted and isinstance(exc, (ValueError, TypeError))
-            normalized = tool_error("validation_error" if validation else "mcp_transport_error",
-                "Invalid tool arguments." if validation else "MCP transport failed; operation outcome may be unknown.",
-                unknown=not validation and (spec is None or spec.risk_level != "low"))
-            self._cache_approval_result(cache_key, normalized, context)
+            effectively_submitted = submitted and not bool(getattr(exc, "_mcp_pre_submit", False))
+            validation = not effectively_submitted and isinstance(exc, (ValueError, TypeError))
+            normalized = tool_error(
+                "validation_error" if validation else "mcp_transport_error",
+                "Invalid tool arguments."
+                if validation
+                else (
+                    "MCP transport failed before submission."
+                    if not effectively_submitted
+                    else "MCP transport failed; operation outcome may be unknown."
+                ),
+                unknown=effectively_submitted and not validation and (spec is None or spec.risk_level != "low"),
+            )
+            if normalized["status"] != "error":
+                self._cache_approval_result(cache_key, normalized, context)
             self.audit_logger.record(
                 event="tool_call",
                 tool=name,
@@ -415,10 +480,19 @@ class StreamableHttpMCPClient:
             self._async_lock = asyncio.Lock()
         return self._async_lock
 
-    def _run(self, coro_factory: Callable[[], Any]) -> Any:
-        timeout = remaining_timeout(self.timeout)
-        inherited = contextvars.copy_context()
-        loop = self._ensure_loop()
+    def _run(
+        self,
+        coro_factory: Callable[[], Any],
+        *,
+        submit_state: dict[str, bool] | None = None,
+    ) -> Any:
+        try:
+            timeout = remaining_timeout(self.timeout)
+            inherited = contextvars.copy_context()
+            loop = self._ensure_loop()
+        except BaseException as exc:
+            _mark_pre_submit(exc)
+            raise
         done: concurrent.futures.Future = concurrent.futures.Future()
         task_holder: dict[str, asyncio.Task] = {}
 
@@ -452,20 +526,40 @@ class StreamableHttpMCPClient:
         try:
             loop.call_soon_threadsafe(schedule)
         except RuntimeError:
-            raise TimeoutError("MCP event loop is unavailable; remote outcome is unknown") from None
+            raise _mark_pre_submit(TimeoutError("MCP event loop is unavailable; operation was not submitted")) from None
 
         try:
             return done.result(timeout=timeout + 0.05)
         except concurrent.futures.TimeoutError:
-            # Cooperative local cancellation; this is not proof a remote operation stopped.
-            task = task_holder.get("task")
-            if task is not None:
-                try:
-                    loop.call_soon_threadsafe(task.cancel)
-                except RuntimeError:
-                    pass
+            # Snapshot rpc_sent and cancel atomically on the event-loop thread;
+            # default fail-closed (was_sent=True) if the loop cannot acknowledge.
+            was_sent = True
+            cancel_ack: concurrent.futures.Future = concurrent.futures.Future()
+
+            def _cancel_on_loop() -> None:
+                sent = submit_state is None or bool(submit_state.get("rpc_sent"))
+                task = task_holder.get("task")
+                if task is not None and not task.done():
+                    task.cancel()
+                if not cancel_ack.done():
+                    cancel_ack.set_result(sent)
+
+            try:
+                loop.call_soon_threadsafe(_cancel_on_loop)
+                was_sent = bool(cancel_ack.result(timeout=0.2))
+            except BaseException:
+                was_sent = True
+            if not was_sent:
+                raise _mark_pre_submit(
+                    TimeoutError("MCP wait timed out before submission")
+                ) from None
             raise TimeoutError("MCP wait timed out; remote outcome is unknown") from None
         except (asyncio.CancelledError, asyncio.TimeoutError):
+            was_sent = submit_state is None or bool(submit_state.get("rpc_sent"))
+            if not was_sent:
+                raise _mark_pre_submit(
+                    TimeoutError("MCP request timed out before submission")
+                ) from None
             raise TimeoutError("MCP request cancelled; remote outcome is unknown") from None
 
     async def _close_session_async(self) -> None:
@@ -576,15 +670,39 @@ class StreamableHttpMCPClient:
             self._reference_capabilities = capabilities
             return result
 
-    async def _call_tool_async(self, name: str, arguments: dict) -> Any:
-        contract = _active_reference_clock()
-        if contract is not None:
-            if self._reference_capabilities is None:
-                await self._list_tools_async()
-            self.validate_reference_clock(contract, [name])
-        async with self._get_async_lock():
-            session, _reused = await self._ensure_session_async()
-            kwargs = {"meta": {REFERENCE_CLOCK_META: contract}} if contract is not None else {}
+    async def _call_tool_async(
+        self,
+        name: str,
+        arguments: dict,
+        *,
+        submit_state: dict[str, bool] | None = None,
+    ) -> Any:
+        try:
+            contract = _active_reference_clock()
+            if contract is not None:
+                if self._reference_capabilities is None:
+                    await self._list_tools_async()
+                self.validate_reference_clock(contract, [name])
+            idempotency_key = _active_idempotency_key(arguments)
+            meta_payload: dict[str, Any] = {}
+            if contract is not None:
+                meta_payload[REFERENCE_CLOCK_META] = contract
+            if idempotency_key is not None:
+                meta_payload[IDEMPOTENCY_KEY_META] = idempotency_key
+            lock = self._get_async_lock()
+            await lock.acquire()
+        except BaseException as exc:
+            _mark_pre_submit(exc)
+            raise
+        try:
+            try:
+                session, _reused = await self._ensure_session_async()
+                kwargs = {"meta": meta_payload} if meta_payload else {}
+            except BaseException as exc:
+                _mark_pre_submit(exc)
+                raise
+            if submit_state is not None:
+                submit_state["rpc_sent"] = True
             try:
                 result = await session.call_tool(name, arguments=arguments, **kwargs)
             except BaseException:
@@ -592,23 +710,42 @@ class StreamableHttpMCPClient:
                 # session so the next caller reconnects cleanly.
                 await self._close_session_async()
                 raise
+        finally:
+            lock.release()
         if contract is not None:
             from core.run_reference import prepare_reference
             payload = normalize_mcp_result(result)
-            echoed = payload.get("reference_clock") if isinstance(payload, dict) else None
-            try:
-                canonical = prepare_reference({"reference_clock": echoed})[1]
-            except (ValueError, RuntimeError, TypeError):
-                raise MCPReferenceClockError("mcp_reference_clock_mismatch") from None
-            if canonical != contract:
-                raise MCPReferenceClockError("mcp_reference_clock_mismatch")
+            pre_exec_meta_rejection = (
+                isinstance(payload, dict)
+                and payload.get("status") == "error"
+                and payload.get("side_effect_state") == "none"
+                and not payload.get("isError")
+                and payload.get("error_code") in {
+                    "mcp_reference_clock_invalid",
+                    "mcp_idempotency_key_invalid",
+                    "validation_error",
+                }
+                and "reference_clock" not in payload
+            )
+            if not pre_exec_meta_rejection:
+                echoed = payload.get("reference_clock") if isinstance(payload, dict) else None
+                try:
+                    canonical = prepare_reference({"reference_clock": echoed})[1]
+                except (ValueError, RuntimeError, TypeError):
+                    raise MCPReferenceClockError("mcp_reference_clock_mismatch") from None
+                if canonical != contract:
+                    raise MCPReferenceClockError("mcp_reference_clock_mismatch")
         return result
 
     def list_tools(self) -> Any:
         return self._run(self._list_tools_async)
 
     def call_tool(self, name: str, arguments: dict) -> Any:
-        return self._run(lambda: self._call_tool_async(name, arguments))
+        submit_state = {"rpc_sent": False}
+        return self._run(
+            lambda: self._call_tool_async(name, arguments, submit_state=submit_state),
+            submit_state=submit_state,
+        )
 
     def close(self) -> None:
         with self._loop_lock:

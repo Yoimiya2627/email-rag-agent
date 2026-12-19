@@ -35,7 +35,7 @@ from core.tool_compaction import (
     revalidate_restored_evidence,
 )
 from core.model_errors import PermanentModelProviderError
-from core.model_outcomes import display_text, outcome_metadata, text_from_choice
+from core.model_outcomes import display_text, outcome_metadata, strip_thinking_tags, text_from_choice
 from core.evidence import evidence_reference
 from core.model_clients import (get_model_client,create_completion,model_metrics_snapshot,ModelBudgetExceeded,
                                ensure_model_usage,restore_model_metrics)
@@ -508,7 +508,7 @@ def run_agent_loop(request: AgentRequest, memory=None, *, owner_id: str = "local
                         status = completion_metadata["status"]
                         save_checkpoint(True,round_no,answer_only=True,partial_answer=str(text))
                     break
-                messages.append({"role": "assistant", "content": message.content or "",
+                messages.append({"role": "assistant", "content": strip_thinking_tags(message.content or ""),
                                  "tool_calls": _serialize_tool_calls(calls)})
                 for call in calls:
                     name = call.function.name

@@ -24,6 +24,7 @@ from core.model_clients import (
     router_model,
     router_model_revision,
     stage_max_tokens,
+    strip_thinking_tags,
 )
 from agents.runtime import RunCancelled, ContextBudgetExceeded
 from core.model_errors import find_permanent_model_error
@@ -102,7 +103,7 @@ def rewrite_query(query: str, history=None) -> str:
             timeout=remaining_timeout(cfg.LLM_TIMEOUT),
         )
         choice = resp.choices[0]
-        rewritten = (choice.message.content or "").strip()
+        rewritten = strip_thinking_tags(choice.message.content or "").strip()
         if rewritten and getattr(choice, "finish_reason", None) == "stop":
             return rewritten
     except (TimeoutError, APITimeoutError, RunCancelled, ModelBudgetExceeded, ContextBudgetExceeded):
@@ -221,7 +222,7 @@ def extract_filters(
             raise ValueError("Filter response is incomplete")
         if getattr(choice.message, "tool_calls", None) or getattr(choice.message, "refusal", None):
             raise ValueError("Filter response is not a final JSON answer")
-        raw = (choice.message.content or "").strip()
+        raw = strip_thinking_tags(choice.message.content or "").strip()
         if not raw:
             # Reasoning may contain abandoned candidate filters. Only the
             # complete final content may establish the user's search scope.

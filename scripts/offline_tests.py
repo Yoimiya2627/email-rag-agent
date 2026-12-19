@@ -32,8 +32,11 @@ def _run_child(state, pytest_args):
                          'GMAIL_SYNC_OUTPUT_PATH':'emails.json','GMAIL_SYNC_STATE_PATH':'sync.json'}.items():
         os.environ[key]=str(state/filename)
     (state/'emails.json').write_text('[]',encoding='utf-8')
-    os.environ.update(DEEPSEEK_API_KEY='offline-placeholder',API_AUTH_TOKEN='',API_OWNER_ID='local',
-                      MCP_AUTH_TOKEN='',MCP_OWNER_ID='local',MAIL_PROVIDER='simulated',AGENT_TOOL_BACKEND='local',
+    os.environ.update(DEEPSEEK_API_KEY='offline-placeholder',LLM_API_KEY='',LLM_BASE_URL='',LLM_MODEL='',
+                      LLM_THINKING_MODE='',LLM_VLLM_DISABLE_THINKING='false',
+                      API_AUTH_TOKEN='',API_OWNER_ID='local',
+                      MCP_HOST='127.0.0.1',MCP_AUTH_TOKEN='',MCP_PUBLIC_URL='',MCP_ALLOWED_HOSTS='',MCP_ALLOWED_ORIGINS='',
+                      MCP_OWNER_ID='local',MAIL_PROVIDER='simulated',AGENT_TOOL_BACKEND='local',
                       ENABLE_AGENT_TRACE='false',ENABLE_MCP_AUDIT='false',ENABLE_REAL_EMAIL_SEND='false',
                       MAIL_SCHEDULER_ENABLED='false',
                       PYTHONDONTWRITEBYTECODE='1')

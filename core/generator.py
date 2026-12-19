@@ -12,10 +12,20 @@ import config.settings as cfg
 from agents.runtime import remaining_timeout, RunCancelled, ContextBudgetExceeded
 from core.memory import build_model_messages
 from core.evidence import evidence_text, rendered_evidence, source_coverage
-from core.model_outcomes import ModelText, ModelOutputError, text_from_choice
+from core.model_outcomes import (
+    ModelText,
+    ModelOutputError,
+    _LeadingThinkFilter,
+    text_from_choice,
+)
 
 from core.model_errors import PermanentModelProviderError
-from core.model_clients import get_model_client, create_completion, ModelBudgetExceeded
+from core.model_clients import (
+    ModelBudgetExceeded,
+    _configured_model,
+    create_completion,
+    get_model_client,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -119,12 +129,13 @@ def generate_answer(
     context, references = build_context(results, return_references=True)
     user_msg = f"参考邮件内容：\n{context}\n\n用户问题：{query}"
 
-    messages = build_model_messages(system_prompt or _DEFAULT_SYSTEM, user_msg, history, stage="generate", model=cfg.DEEPSEEK_MODEL, model_revision=getattr(cfg, "MODEL_REVISION", None), max_output_tokens=1500, original_request=query)
+    active_model = _configured_model()
+    messages = build_model_messages(system_prompt or _DEFAULT_SYSTEM, user_msg, history, stage="generate", model=active_model, model_revision=getattr(cfg, "MODEL_REVISION", None), max_output_tokens=1500, original_request=query)
 
     client = _get_client()
     try:
         resp = create_completion(client, stage="generate", evidence_refs=references,
-            model=cfg.DEEPSEEK_MODEL,
+            model=active_model,
             messages=messages,
             temperature=0.3,
             max_tokens=1500,
@@ -157,6 +168,7 @@ def iter_stream_completion(stream, *, timeout: Optional[float] = None) -> Iterat
     """
     limit = cfg.LLM_TIMEOUT if timeout is None else timeout
     parts = []
+    think_filter = _LeadingThinkFilter()
     finish_reason = None
     saw_refusal = False
     saw_tool_calls = False
@@ -181,8 +193,14 @@ def iter_stream_completion(stream, *, timeout: Optional[float] = None) -> Iterat
                 saw_tool_calls = True
             content = getattr(delta, "content", None)
             if content:
-                parts.append(content)
-                yield content
+                visible = think_filter.feed(content)
+                if visible:
+                    parts.append(visible)
+                    yield visible
+        tail = think_filter.flush()
+        if tail:
+            parts.append(tail)
+            yield tail
         remaining_timeout(limit)
         answer = "".join(parts)
         if not answer.strip():
@@ -230,11 +248,12 @@ def stream_generate(
     context, references = build_context(results, return_references=True)
     user_msg = f"参考邮件内容：\n{context}\n\n用户问题：{query}"
 
-    messages = build_model_messages(system_prompt or _DEFAULT_SYSTEM, user_msg, history, stage="stream_generate", model=cfg.DEEPSEEK_MODEL, model_revision=getattr(cfg, "MODEL_REVISION", None), max_output_tokens=1500, original_request=query)
+    active_model = _configured_model()
+    messages = build_model_messages(system_prompt or _DEFAULT_SYSTEM, user_msg, history, stage="stream_generate", model=active_model, model_revision=getattr(cfg, "MODEL_REVISION", None), max_output_tokens=1500, original_request=query)
 
     client = _get_client()
     stream = create_completion(client, stage="stream_generate", evidence_refs=references,
-        model=cfg.DEEPSEEK_MODEL,
+        model=active_model,
         messages=messages,
         temperature=0.3,
         max_tokens=1500,

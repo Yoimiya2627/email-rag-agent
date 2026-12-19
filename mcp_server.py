@@ -10,27 +10,178 @@ from __future__ import annotations
 import argparse
 from contextlib import nullcontext
 import functools
+import hashlib
 import hmac
 import inspect
+import ipaddress
 import json
-import hashlib
 import logging
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Annotated, Any, Callable
+from urllib.parse import urlsplit
 
+import anyio
 from pydantic import Field
 
 import config.settings as cfg
+from agents.execution_scope import ExecutionScope, use_execution_scope
 from agents.tool_policy import ToolPolicy
 from agents.tool_registry import TOOL_REGISTRY, ToolSpec, tool_dispatch
 from agents.tools import email_stats, get_email
-from agents.mcp_adapter import REFERENCE_CLOCK_META
+from agents.mcp_adapter import IDEMPOTENCY_KEY_META, REFERENCE_CLOCK_META
 from agents.runtime import RunContext, use_run_context, normalize_tool_result, tool_error
 
 _AUDIT_LOCK = threading.Lock()
+_WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", "[::]", ""})
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+
+
+def _offload_sync(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Offload synchronous MCP tool/resource handlers to a worker thread with ContextVars."""
+    sig = inspect.signature(fn, eval_str=True)
+    annotations = {
+        name: param.annotation
+        for name, param in sig.parameters.items()
+        if param.annotation is not inspect.Parameter.empty
+    }
+    if sig.return_annotation is not inspect.Signature.empty:
+        annotations["return"] = sig.return_annotation
+
+    @functools.wraps(fn)
+    async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+        return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+
+    async_wrapper.__signature__ = sig
+    async_wrapper.__annotations__ = annotations
+    return async_wrapper
+
+
+def _format_host_for_url(host: str) -> str:
+    cleaned = host.strip()
+    if ":" in cleaned and not (cleaned.startswith("[") and cleaned.endswith("]")):
+        return f"[{cleaned}]"
+    return cleaned
+
+
+def _is_wildcard_host(host: str) -> bool:
+    cleaned = host.strip().lower()
+    if cleaned in _WILDCARD_HOSTS:
+        return True
+    unbracketed = cleaned[1:-1] if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
+    try:
+        return ipaddress.ip_address(unbracketed).is_unspecified
+    except ValueError:
+        return False
+
+
+def _public_mcp_urls() -> tuple[str, str]:
+    """Resolve reachable (issuer_url, resource_server_url); never emit 0.0.0.0 or ::."""
+    raw_public = (getattr(cfg, "MCP_PUBLIC_URL", "") or "").strip()
+    if raw_public:
+        parsed = urlsplit(raw_public)
+        hostname = (parsed.hostname or "").strip().lower()
+        try:
+            port_num = parsed.port
+        except ValueError as exc:
+            raise ValueError("MCP_PUBLIC_URL must have a valid port number") from exc
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.netloc
+            or not hostname
+            or _is_wildcard_host(hostname)
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("MCP_PUBLIC_URL must be a reachable http(s) URL, not a wildcard bind address")
+        host_fmt = _format_host_for_url(hostname)
+        canonical_netloc = f"{host_fmt}:{port_num}" if port_num is not None else host_fmt
+        clean_path = parsed.path.rstrip("/")
+        origin = f"{parsed.scheme}://{canonical_netloc}"
+        if clean_path.endswith("/mcp"):
+            prefix = clean_path[:-4]
+            issuer_url = f"{origin}{prefix}" if prefix else origin
+            resource_url = f"{origin}{clean_path}"
+        else:
+            issuer_url = f"{origin}{clean_path}" if clean_path else origin
+            resource_url = f"{issuer_url}/mcp"
+        return issuer_url, resource_url
+
+    host = str(getattr(cfg, "MCP_HOST", "127.0.0.1") or "").strip()
+    port = int(getattr(cfg, "MCP_PORT", 8001))
+    url_host = "127.0.0.1" if _is_wildcard_host(host) else _format_host_for_url(host.lower())
+    base_url = f"http://{url_host}:{port}"
+    return base_url, f"{base_url}/mcp"
+
+
+def _transport_security_kwargs() -> dict[str, Any]:
+    """Explicitly configure DNS rebinding protection, including when binding 0.0.0.0/::."""
+    try:
+        from mcp.server.transport_security import TransportSecuritySettings
+    except ImportError:
+        return {}
+
+    allowed_hosts: list[str] = [
+        "127.0.0.1:*",
+        "localhost:*",
+        "[::1]:*",
+        "127.0.0.1",
+        "localhost",
+        "[::1]",
+    ]
+    allowed_origins: list[str] = [
+        "http://127.0.0.1:*",
+        "http://localhost:*",
+        "http://[::1]:*",
+        "http://127.0.0.1",
+        "http://localhost",
+        "http://[::1]",
+    ]
+
+    def _add_unique(items: list[str], value: str) -> None:
+        if value and value not in items:
+            items.append(value)
+
+    issuer_url, _ = _public_mcp_urls()
+    parsed = urlsplit(issuer_url)
+    if parsed.hostname:
+        host_fmt = _format_host_for_url(parsed.hostname.lower())
+        _add_unique(allowed_hosts, parsed.netloc)
+        _add_unique(allowed_hosts, host_fmt)
+        _add_unique(allowed_hosts, f"{host_fmt}:*")
+        _add_unique(allowed_origins, f"{parsed.scheme}://{parsed.netloc}")
+        _add_unique(allowed_origins, f"{parsed.scheme}://{host_fmt}")
+        _add_unique(allowed_origins, f"{parsed.scheme}://{host_fmt}:*")
+
+    raw_host = str(getattr(cfg, "MCP_HOST", "127.0.0.1") or "").strip()
+    port = int(getattr(cfg, "MCP_PORT", 8001))
+    if raw_host and not _is_wildcard_host(raw_host):
+        bind_fmt = _format_host_for_url(raw_host.lower())
+        _add_unique(allowed_hosts, f"{bind_fmt}:{port}")
+        _add_unique(allowed_hosts, bind_fmt)
+        _add_unique(allowed_hosts, f"{bind_fmt}:*")
+        _add_unique(allowed_origins, f"http://{bind_fmt}:{port}")
+        _add_unique(allowed_origins, f"http://{bind_fmt}")
+        _add_unique(allowed_origins, f"http://{bind_fmt}:*")
+
+    for extra_host in getattr(cfg, "MCP_ALLOWED_HOSTS", ()) or ():
+        if isinstance(extra_host, str) and extra_host.strip():
+            _add_unique(allowed_hosts, extra_host.strip().lower())
+    for extra_origin in getattr(cfg, "MCP_ALLOWED_ORIGINS", ()) or ():
+        if isinstance(extra_origin, str) and extra_origin.strip():
+            _add_unique(allowed_origins, extra_origin.strip().lower())
+
+    return {
+        "transport_security": TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=allowed_hosts,
+            allowed_origins=allowed_origins,
+        )
+    }
 
 
 def _server_audit(event: str, *, request_id: str, target: str, status: str,
@@ -57,9 +208,10 @@ def _server_audit(event: str, *, request_id: str, target: str, status: str,
 class StaticBearerTokenVerifier:
     """Minimal bearer-token verifier for local/portfolio MCP deployments."""
 
-    def __init__(self, token: str, client_id: str = "email-rag-agent"):
+    def __init__(self, token: str, client_id: str = "email-rag-agent", resource_url: str | None = None):
         self.token = token
         self.client_id = client_id
+        self.resource_url = resource_url
 
     async def verify_token(self, token: str):
         started, request_id = time.perf_counter(), str(uuid.uuid4())
@@ -68,28 +220,29 @@ class StaticBearerTokenVerifier:
             return None
         from mcp.server.auth.provider import AccessToken
 
+        resource = self.resource_url or _public_mcp_urls()[1]
         return AccessToken(
             token=token,
             client_id=self.client_id,
             scopes=["tools:read", "tools:call"],
             expires_at=int(time.time()) + 3600,
-            resource=f"http://{cfg.MCP_HOST}:{cfg.MCP_PORT}/mcp",
+            resource=resource,
         )
 
 
 def _auth_kwargs() -> dict[str, Any]:
     """Return FastMCP auth kwargs when bearer-token auth is configured."""
-    if not cfg.MCP_AUTH_TOKEN:
+    if not str(cfg.MCP_AUTH_TOKEN or "").strip():
         return {}
 
     from mcp.server.auth.settings import AuthSettings
 
-    base_url = f"http://{cfg.MCP_HOST}:{cfg.MCP_PORT}"
+    issuer_url, resource_url = _public_mcp_urls()
     return {
-        "token_verifier": StaticBearerTokenVerifier(cfg.MCP_AUTH_TOKEN),
+        "token_verifier": StaticBearerTokenVerifier(cfg.MCP_AUTH_TOKEN, resource_url=resource_url),
         "auth": AuthSettings(
-            issuer_url=base_url,
-            resource_server_url=f"{base_url}/mcp",
+            issuer_url=issuer_url,
+            resource_server_url=resource_url,
             required_scopes=["tools:read", "tools:call"],
         ),
     }
@@ -98,8 +251,11 @@ def _auth_kwargs() -> dict[str, Any]:
 def _tool_decorator(server: Any, spec: ToolSpec) -> Callable:
     """Return a FastMCP tool decorator, with compatibility for older SDKs."""
     try:
-        return server.tool(name=spec.name, description=spec.description,
-                           meta={REFERENCE_CLOCK_META: 1})
+        return server.tool(
+            name=spec.name,
+            description=spec.description,
+            meta={REFERENCE_CLOCK_META: 1, IDEMPOTENCY_KEY_META: 1},
+        )
     except TypeError:
         # Legacy SDKs do not advertise clock support; live calls stay compatible.
         try:
@@ -115,7 +271,8 @@ def register_tools(server: Any, policy: ToolPolicy | None = None) -> list[str]:
     registered = []
     for name, spec in visible_specs.items():
         fn = dispatch[name]
-        _tool_decorator(server, spec)(_trusted_tool(name, fn, context_provider=getattr(server, "get_context", None)))
+        wrapped = _trusted_tool(name, fn, context_provider=getattr(server, "get_context", None))
+        _tool_decorator(server, spec)(_offload_sync(wrapped))
         registered.append(name)
     return registered
 
@@ -126,12 +283,18 @@ def _trusted_tool(name: str, function: Callable, *, context_provider=None) -> Ca
     def execute(*args, **kwargs):
         from agents.tools import call_tool
         started, request_id = time.perf_counter(), str(uuid.uuid4())
-        try:
-            arguments = dict(inspect.signature(function).bind(*args, **kwargs).arguments)
-        except TypeError:
-            _server_audit('tool_call', request_id=request_id, target=name, status='validation_error', started=started)
-            return tool_error("validation_error", "Invalid tool arguments.")
         prepared_reference = None
+        idempotency_key = None
+        invalid_idempotency_key = False
+
+        def _pre_exec_error(code: str, message: str, *, audit_status: str) -> dict[str, Any]:
+            err = tool_error(code, message)
+            if prepared_reference is not None:
+                err["reference_clock"] = prepared_reference[1]
+            err["server_request_id"] = request_id
+            _server_audit("tool_call", request_id=request_id, target=name, status=audit_status, started=started)
+            return err
+
         if context_provider is not None:
             try:
                 sdk_context = context_provider()
@@ -151,18 +314,53 @@ def _trusted_tool(name: str, function: Callable, *, context_provider=None) -> Ca
                     if REFERENCE_CLOCK_META in meta:
                         from core.run_reference import prepare_reference
                         prepared_reference = prepare_reference({"reference_clock": meta[REFERENCE_CLOCK_META]})
+                    if IDEMPOTENCY_KEY_META in meta:
+                        raw_idem = meta[IDEMPOTENCY_KEY_META]
+                        if (
+                            not isinstance(raw_idem, str)
+                            or not raw_idem.strip()
+                            or len(raw_idem.strip()) > 128
+                            or "\n" in raw_idem
+                            or "\r" in raw_idem
+                        ):
+                            invalid_idempotency_key = True
+                        else:
+                            idempotency_key = raw_idem.strip()
             except Exception:
-                _server_audit('tool_call', request_id=request_id, target=name, status='reference_clock_invalid', started=started)
-                return tool_error("mcp_reference_clock_invalid", "Invalid or unavailable reference clock context.")
+                return _pre_exec_error(
+                    "mcp_reference_clock_invalid",
+                    "Invalid or unavailable reference clock context.",
+                    audit_status="reference_clock_invalid",
+                )
+        if invalid_idempotency_key:
+            return _pre_exec_error(
+                "mcp_idempotency_key_invalid",
+                "Invalid idempotency key context.",
+                audit_status="idempotency_key_invalid",
+            )
+        try:
+            arguments = dict(inspect.signature(function).bind(*args, **kwargs).arguments)
+        except TypeError:
+            return _pre_exec_error(
+                "validation_error",
+                "Invalid tool arguments.",
+                audit_status="validation_error",
+            )
+        owner_id = getattr(cfg, "MCP_OWNER_ID", getattr(cfg, "API_OWNER_ID", "local"))
         context = RunContext(
-            owner_id=getattr(cfg, "MCP_OWNER_ID", getattr(cfg, "API_OWNER_ID", "local")),
+            owner_id=owner_id,
             session_id="mcp",
             deadline=time.monotonic() + float(getattr(cfg, "AGENT_RUN_TIMEOUT", 120)),
             context_char_limit=int(getattr(cfg, "AGENT_CONTEXT_CHAR_LIMIT", 60000)),
         )
+        scope_cm = (
+            use_execution_scope(ExecutionScope(owner_id=owner_id, operation_key=idempotency_key))
+            if idempotency_key is not None
+            else nullcontext()
+        )
         from core.run_reference import run_reference
         clock_scope = run_reference(prepared=prepared_reference) if prepared_reference is not None else nullcontext()
-        with use_run_context(context), clock_scope:
+        with use_run_context(context), scope_cm, clock_scope:
             try:
                 result = normalize_tool_result(call_tool(name, arguments))
             except BaseException:
@@ -258,7 +456,7 @@ def register_resources(server: Any) -> list[str]:
         ("email-corpus://stats", read_email_corpus_stats_resource),
     ]
     for uri, fn in resources:
-        server.resource(uri)(fn)
+        server.resource(uri)(_offload_sync(fn))
     return [uri for uri, _ in resources]
 
 
@@ -297,18 +495,30 @@ def build_server(
     ``server_factory`` is injectable so tests can verify registration without
     requiring the MCP SDK or opening a transport.
     """
-    if not cfg.MCP_AUTH_TOKEN and cfg.MCP_HOST not in {"localhost", "127.0.0.1", "::1"}:
+    host_norm = str(cfg.MCP_HOST or "").strip().lower()
+    if not str(cfg.MCP_AUTH_TOKEN or "").strip() and host_norm not in _LOOPBACK_HOSTS:
         raise ValueError("MCP_AUTH_TOKEN is required when binding outside loopback")
     if server_factory is None:
         from mcp.server.fastmcp import FastMCP
 
         server_factory = FastMCP
 
+    ts_kwargs = _transport_security_kwargs()
+    try:
+        factory_params = inspect.signature(server_factory).parameters
+        if "transport_security" not in factory_params and not any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in factory_params.values()
+        ):
+            ts_kwargs = {}
+    except (TypeError, ValueError):
+        pass
+
     server = server_factory(
         "Email RAG Agent",
         json_response=True,
         host=cfg.MCP_HOST,
         port=cfg.MCP_PORT,
+        **ts_kwargs,
         **_auth_kwargs(),
     )
     register_tools(server, policy=policy)

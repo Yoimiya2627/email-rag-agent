@@ -12,19 +12,19 @@ import logging
 import json
 from typing import Iterator
 
-from openai import OpenAI, APITimeoutError
+from openai import OpenAI
 
 from models.schemas import AgentRequest, AgentResponse, SearchResult
 from core.pipeline import retrieve
 from core.embedder import get_indexed_email
 from core.generator import AgentStreamHandle, iter_stream_completion
-from agents.runtime import remaining_timeout, RunCancelled, ContextBudgetExceeded
+from agents.runtime import remaining_timeout
 from core.memory import build_model_messages
 from core.evidence import evidence_reference, source_coverage
 from core.model_outcomes import ModelText, display_text, outcome_metadata, text_from_choice
 import config.settings as cfg
 
-from core.model_clients import get_model_client, create_completion, ModelBudgetExceeded
+from core.model_clients import _configured_model, create_completion, get_model_client
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +79,7 @@ def _build_reply_prompt(email: dict, instruction: str = "", *, history=None):
         f"{context}\n\n用户要求：{ask}",
         history,
         stage="write_reply",
-        model=cfg.DEEPSEEK_MODEL,
+        model=_configured_model(),
         model_revision=getattr(cfg, "MODEL_REVISION", None),
         max_output_tokens=1000,
         original_request=ask,
@@ -97,9 +97,10 @@ def draft_reply_for_email(email: dict, instruction: str = "", *, history=None) -
 
     `email` keys used: sender / date / subject / body (or content).
     """
+    active_model = _configured_model()
     messages, references = _build_reply_prompt(email, instruction, history=history)
     resp = create_completion(_get_client(), stage="write_reply", evidence_refs=references,
-        model=cfg.DEEPSEEK_MODEL,
+        model=active_model,
         messages=messages,
         temperature=0.5,
         max_tokens=1000,
@@ -212,6 +213,7 @@ class WriterAgent:
         coverage = _draft_coverage(email)
         sources = [SearchResult(**chunk) for chunk in email["chunks"]]
         base_metadata = {"coverage": copy.deepcopy(coverage)}
+        active_model = _configured_model()
         messages, references = _build_reply_prompt(
             email,
             effective_instruction,
@@ -224,7 +226,7 @@ class WriterAgent:
                 _get_client(),
                 stage="write_reply",
                 evidence_refs=references,
-                model=cfg.DEEPSEEK_MODEL,
+                model=active_model,
                 messages=messages,
                 temperature=0.5,
                 max_tokens=1000,

@@ -59,7 +59,8 @@ def generate_qa_batch(client: OpenAI, emails: list, count: int) -> list:
                 temperature=0.7,
                 max_tokens=3000,
             )
-            raw = resp.choices[0].message.content.strip()
+            from core.model_outcomes import strip_thinking_tags
+            raw = strip_thinking_tags(resp.choices[0].message.content or "").strip()
             if "```" in raw:
                 raw = raw.split("```")[1].lstrip("json").strip()
                 if "```" in raw:

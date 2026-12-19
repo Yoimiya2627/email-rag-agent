@@ -4,7 +4,6 @@ Generates diverse Chinese business emails and saves to data/emails.json.
 Supports resume: if output file already has emails, continues from where it left off.
 """
 import json
-import os
 import sys
 import time
 import random
@@ -165,7 +164,8 @@ def generate_batch(client: OpenAI, batch_id: int, count: int, used_ids: set) -> 
                 temperature=0.9,
                 max_tokens=6000,
             )
-            raw = resp.choices[0].message.content.strip()
+            from core.model_outcomes import strip_thinking_tags
+            raw = strip_thinking_tags(resp.choices[0].message.content or "").strip()
             # Strip markdown fences
             if "```" in raw:
                 raw = raw.split("```")[1].lstrip("json").strip()

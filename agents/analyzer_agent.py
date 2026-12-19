@@ -23,7 +23,7 @@ from core.memory import build_model_messages
 from core.model_outcomes import ModelText, display_text, outcome_metadata, text_from_choice
 import config.settings as cfg
 
-from core.model_clients import get_model_client, create_completion
+from core.model_clients import _configured_model, create_completion, get_model_client
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +112,7 @@ class AnalyzerAgent:
             f"邮件统计数据如下：\n{stats_json}\n\n用户问题：{query}",
             history,
             stage="analyze",
-            model=cfg.DEEPSEEK_MODEL,
+            model=_configured_model(),
             model_revision=getattr(cfg, "MODEL_REVISION", None),
             max_output_tokens=1000,
             original_request=query,
@@ -120,9 +120,10 @@ class AnalyzerAgent:
         return stats, messages
 
     def run(self, request: AgentRequest, memory=None) -> AgentResponse:
+        active_model = _configured_model()
         stats, messages = self._prepare(request, memory=memory)
         resp = create_completion(self._client, stage="analyze",
-            model=cfg.DEEPSEEK_MODEL,
+            model=active_model,
             messages=messages,
             temperature=0.2,
             max_tokens=1000,
@@ -137,6 +138,7 @@ class AnalyzerAgent:
         )
 
     def stream_run(self, request: AgentRequest | str, memory=None) -> AgentStreamHandle:
+        active_model = _configured_model()
         stats, messages = self._prepare(request, memory=memory)
         base_metadata = copy.deepcopy(stats)
         stream_state = {"completed": False}
@@ -145,7 +147,7 @@ class AnalyzerAgent:
             stream = create_completion(
                 self._client,
                 stage="analyze",
-                model=cfg.DEEPSEEK_MODEL,
+                model=active_model,
                 messages=messages,
                 temperature=0.2,
                 max_tokens=1000,

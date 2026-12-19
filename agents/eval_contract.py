@@ -35,19 +35,27 @@ SAFE_CONFIG_FIELDS = (
     'GPU_VRAM_HEADROOM_MB','GPU_BULK_EMBED_THRESHOLD','GPU_EMBEDDING_BATCH_SIZE',
     'ENABLE_UNIFIED_QUERY_PLANNER','ENABLE_FUSED_REWRITE_FILTER','LLM_ROUTER_MODEL',
     'LLM_KEEPALIVE_EXPIRY_SECONDS','LLM_MAX_CONNECTIONS','LLM_MAX_KEEPALIVE_CONNECTIONS',
+    'LLM_VLLM_DISABLE_THINKING','LLM_MAX_RETRIES','LLM_RETRY_BASE_DELAY','LLM_RETRY_MAX_DELAY',
     'CONTEXT_TOOL_COMPACTION_PRESSURE',
 )
 
 
 def effective_config(settings):
+    from config.settings import resolve_llm_setting
     values = {name:getattr(settings,name) for name in SAFE_CONFIG_FIELDS if hasattr(settings,name)}
+    if 'DEEPSEEK_MODEL' in values or hasattr(settings, 'LLM_MODEL'):
+        values['DEEPSEEK_MODEL'] = resolve_llm_setting(settings, 'LLM_MODEL', 'DEEPSEEK_MODEL', strip=True)
+    if 'DEEPSEEK_THINKING_MODE' in values or hasattr(settings, 'LLM_THINKING_MODE'):
+        values['DEEPSEEK_THINKING_MODE'] = resolve_llm_setting(
+            settings, 'LLM_THINKING_MODE', 'DEEPSEEK_THINKING_MODE', 'disabled', strip=True, lower=True
+        )
     # Model selectors may be local absolute paths rather than public hub IDs.
-    for name in ('EMBEDDING_MODEL','CROSS_ENCODER_MODEL'):
+    for name in ('DEEPSEEK_MODEL','AGENT_PLANNER_MODEL','LLM_ROUTER_MODEL','EMBEDDING_MODEL','CROSS_ENCODER_MODEL'):
         value = values.get(name)
         if isinstance(value,str) and (Path(value).is_absolute() or PureWindowsPath(value).is_absolute()
                                       or value.startswith(('./','../','.\\','..\\','~'))):
             values[name] = {'kind':'local_path','sha256':hashlib.sha256(value.encode()).hexdigest()}
-    base_url = str(getattr(settings,'DEEPSEEK_BASE_URL',''))
+    base_url = resolve_llm_setting(settings, 'LLM_BASE_URL', 'DEEPSEEK_BASE_URL', strip=True)
     values['model_endpoint_sha256'] = hashlib.sha256(base_url.encode('utf-8')).hexdigest()
     return values
 

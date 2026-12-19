@@ -20,7 +20,6 @@ Usage:
 """
 import argparse
 import json
-import os
 import sys
 import time
 import logging
@@ -33,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from openai import OpenAI
 import config.settings as cfg
-from core.model_outcomes import outcome_metadata
+from core.model_outcomes import outcome_metadata, strip_thinking_tags
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -168,7 +167,7 @@ def score_response(client: OpenAI, question: str, answer: str, contexts: List[st
                 max_tokens=3000,
             )
             choice = resp.choices[0]
-            raw = choice.message.content or ""
+            raw = strip_thinking_tags(choice.message.content or "")
             finish = getattr(choice, "finish_reason", None)
 
             # content 为空时尝试从 reasoning_content（推理模型独有字段）兜底

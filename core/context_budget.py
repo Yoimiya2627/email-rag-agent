@@ -101,7 +101,13 @@ def model_profile(model, stage=None):
     if base_capacity:
         capacity = min(base_capacity, capacity) if capacity else base_capacity
     revision = result.get('revision')
-    if revision is None and model == getattr(cfg, 'DEEPSEEK_MODEL', None):
+    resolve_setting = getattr(cfg, 'resolve_llm_setting', None)
+    primary_model = (
+        resolve_setting(cfg, 'LLM_MODEL', 'DEEPSEEK_MODEL', strip=True)
+        if callable(resolve_setting)
+        else getattr(cfg, 'DEEPSEEK_MODEL', None)
+    )
+    if revision is None and primary_model and model == primary_model:
         revision = getattr(cfg, 'MODEL_REVISION', None)
     if revision is not None and (not isinstance(revision, str) or not revision):
         raise ValueError('invalid model revision')

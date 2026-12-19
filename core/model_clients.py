@@ -19,8 +19,12 @@ from collections.abc import Mapping
 from urllib.parse import urlsplit
 
 import httpx
-from openai import DefaultHttpxClient, OpenAI
+from openai import APIStatusError, DefaultHttpxClient, OpenAI
 from core.model_errors import provider_error_from_sdk
+from core.model_outcomes import (
+    _LeadingThinkFilter as _LeadingThinkFilter,
+    strip_thinking_tags as strip_thinking_tags,
+)
 
 import config.settings as cfg
 from core.context_budget import measure_context, model_profile
@@ -46,6 +50,29 @@ _REASONING_MODEL_RE = re.compile(
     r"(reasoner|thinking|qwq|(?:^|[^a-z0-9])(?:r1|o1|o3)(?:$|[^a-z0-9]))",
     re.IGNORECASE,
 )
+_QWEN3_MODEL_RE = re.compile(
+    r"(?:^|[^a-z0-9])qwen[-_]?3(?:$|[^0-9])",
+    re.IGNORECASE,
+)
+_TRANSIENT_RETRY_STATUSES = frozenset({429, 502, 503, 504})
+
+
+def _configured_api_key() -> str:
+    return cfg.resolve_llm_setting(cfg, "LLM_API_KEY", "DEEPSEEK_API_KEY", strip=False)
+
+
+def _configured_base_url() -> str:
+    return cfg.resolve_llm_setting(cfg, "LLM_BASE_URL", "DEEPSEEK_BASE_URL", strip=True)
+
+
+def _configured_model() -> str:
+    return cfg.resolve_llm_setting(cfg, "LLM_MODEL", "DEEPSEEK_MODEL", strip=True)
+
+
+def _configured_thinking_mode() -> str:
+    return cfg.resolve_llm_setting(
+        cfg, "LLM_THINKING_MODE", "DEEPSEEK_THINKING_MODE", "disabled", strip=True, lower=True
+    )
 
 
 class _SSEKeepAliveStream(httpx.SyncByteStream):
@@ -169,14 +196,32 @@ def _is_official_deepseek_endpoint(base_url: Any) -> bool:
         return False
 
 
+def _is_vllm_compatible_endpoint(base_url: Any) -> bool:
+    raw = "" if base_url is None else str(base_url).strip()
+    if not raw:
+        return False
+    try:
+        url = urlsplit(raw)
+        host = (url.hostname or "").strip().lower()
+        if url.scheme not in {"http", "https"} or not host:
+            return False
+        if _is_official_deepseek_endpoint(raw):
+            return False
+        if host == "api.openai.com" or host.endswith(".openai.azure.com"):
+            return False
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
 def router_model() -> str:
-    """Return optional lightweight router model, falling back to DEEPSEEK_MODEL."""
-    return (getattr(cfg, "LLM_ROUTER_MODEL", "") or "").strip() or cfg.DEEPSEEK_MODEL
+    """Return optional lightweight router model, falling back to configured primary model."""
+    return (getattr(cfg, "LLM_ROUTER_MODEL", "") or "").strip() or _configured_model()
 
 
 def router_model_revision(model: str, stage: str) -> str | None:
     """Resolve model revision without leaking primary MODEL_REVISION to an independent router model."""
-    if model == cfg.DEEPSEEK_MODEL:
+    if model == _configured_model():
         return getattr(cfg, "MODEL_REVISION", None)
     return model_profile(model, stage).get("revision")
 
@@ -190,14 +235,20 @@ def stage_max_tokens(
     base_url: str | None = None,
 ) -> int:
     """Choose a thinking-safe max_tokens budget for lightweight structured stages."""
-    resolved_model = (model if model is not None else getattr(cfg, "DEEPSEEK_MODEL", "")) or ""
-    resolved_model = str(resolved_model).strip() or str(getattr(cfg, "DEEPSEEK_MODEL", "") or "").strip()
+    primary_model = _configured_model()
+    resolved_model = (model if model is not None else primary_model) or ""
+    resolved_model = str(resolved_model).strip() or primary_model.strip()
     lower_model = resolved_model.lower()
     if _REASONING_MODEL_RE.search(lower_model):
         return thinking_tokens
+    if _QWEN3_MODEL_RE.search(lower_model):
+        resolved_base_url = _configured_base_url() if base_url is None else base_url
+        if bool(getattr(cfg, "LLM_VLLM_DISABLE_THINKING", False)) and _is_vllm_compatible_endpoint(resolved_base_url):
+            return compact_tokens
+        return thinking_tokens
     if lower_model in _DEEPSEEK_V4_MODELS:
-        resolved_base_url = getattr(cfg, "DEEPSEEK_BASE_URL", "") if base_url is None else base_url
-        mode = str(getattr(cfg, "DEEPSEEK_THINKING_MODE", "disabled") or "").strip().lower()
+        resolved_base_url = _configured_base_url() if base_url is None else base_url
+        mode = _configured_thinking_mode()
         if mode == "disabled" and _is_official_deepseek_endpoint(resolved_base_url):
             return compact_tokens
         return thinking_tokens
@@ -216,7 +267,7 @@ def get_model_client(legacy=None, *, factory=None):
     with _CLIENT_LOCK:
         if legacy is not None and _MANAGED.get(id(legacy)) is not legacy:
             return legacy
-        api_key, base_url = str(cfg.DEEPSEEK_API_KEY), str(cfg.DEEPSEEK_BASE_URL)
+        api_key, base_url = _configured_api_key(), _configured_base_url()
         is_openai = factory is OpenAI
         pool = _pool_limits_config() if is_openai else None
         key = (factory, base_url, hashlib.sha256(api_key.encode()).digest(), pool)
@@ -295,7 +346,7 @@ def _model_prices(model):
             raise ValueError("model price entry requires input and output rates")
         return (_number(entry["input"], "model input price"),
                 _number(entry["output"], "model output price"))
-    if model == cfg.DEEPSEEK_MODEL:
+    if model == _configured_model():
         return _price("MODEL_INPUT_COST_PER_MILLION"), _price("MODEL_OUTPUT_COST_PER_MILLION")
     # A planner/reranker can use another model; never reuse its provider's
     # primary-model price silently for a differently priced model.
@@ -602,28 +653,109 @@ class _MeasuredStream:
 
 
 def _apply_deepseek_thinking(client, kwargs):
-    """Scope provider extensions to the actual official V4 transport/model."""
+    """Scope provider extensions to official DeepSeek V4 or configured vLLM/Qwen3."""
     extra = kwargs.get('extra_body')
     if extra is not None and not isinstance(extra, Mapping):
         return  # Preserve SDK-specific sentinels and its argument validation.
     model = extra.get('model', kwargs.get('model')) if extra is not None else kwargs.get('model')
-    if model not in _DEEPSEEK_V4_MODELS:
+    client_base_url = getattr(client, 'base_url', None)
+    is_official_ds = _is_official_deepseek_endpoint(client_base_url)
+    if model in _DEEPSEEK_V4_MODELS and is_official_ds:
+        body = copy.deepcopy(dict(extra)) if extra is not None else {}
+        if 'thinking' not in body:
+            mode = _configured_thinking_mode()
+            if mode not in {'enabled', 'disabled'}:
+                raise ValueError('DEEPSEEK_THINKING_MODE must be enabled or disabled')
+            body['thinking'] = {'type': mode}
+        kwargs['extra_body'] = body
         return
-    # Injected clients may point elsewhere even when application config is
-    # DeepSeek. Never infer their destination from global settings.
-    if not _is_official_deepseek_endpoint(getattr(client, 'base_url', '')):
-        return
-    body = copy.deepcopy(dict(extra)) if extra is not None else {}
-    if 'thinking' not in body:
-        mode = getattr(cfg, 'DEEPSEEK_THINKING_MODE', 'disabled')
-        if mode not in {'enabled', 'disabled'}:
-            raise ValueError('DEEPSEEK_THINKING_MODE must be enabled or disabled')
-        body['thinking'] = {'type': mode}
-    kwargs['extra_body'] = body
+    model_norm = str(model or '').strip().lower()
+    if (
+        bool(getattr(cfg, 'LLM_VLLM_DISABLE_THINKING', False))
+        and model_norm not in _DEEPSEEK_V4_MODELS
+        and _is_vllm_compatible_endpoint(client_base_url)
+    ):
+        body = copy.deepcopy(dict(extra)) if extra is not None else {}
+        ct_kwargs = body.get('chat_template_kwargs')
+        if ct_kwargs is None:
+            body['chat_template_kwargs'] = {'enable_thinking': False}
+        elif isinstance(ct_kwargs, Mapping) and 'enable_thinking' not in ct_kwargs:
+            merged = dict(ct_kwargs)
+            merged['enable_thinking'] = False
+            body['chat_template_kwargs'] = merged
+        kwargs['extra_body'] = body
+
+
+def _is_transient_retryable_sdk_error(exc: BaseException) -> bool:
+    return (
+        isinstance(exc, APIStatusError)
+        and type(getattr(exc, "status_code", None)) is int
+        and exc.status_code in _TRANSIENT_RETRY_STATUSES
+    )
+
+
+def _retry_config() -> tuple[int, float, float]:
+    raw_retries = getattr(cfg, "LLM_MAX_RETRIES", 2)
+    if isinstance(raw_retries, bool) or not isinstance(raw_retries, int) or raw_retries < 0:
+        max_retries = 2
+    else:
+        max_retries = min(raw_retries, 10)
+
+    raw_base = getattr(cfg, "LLM_RETRY_BASE_DELAY", 0.25)
+    if (
+        isinstance(raw_base, bool)
+        or not isinstance(raw_base, (int, float))
+        or not math.isfinite(raw_base)
+        or raw_base < 0.0
+    ):
+        base_delay = 0.25
+    else:
+        base_delay = float(raw_base)
+
+    raw_max = getattr(cfg, "LLM_RETRY_MAX_DELAY", 4.0)
+    if (
+        isinstance(raw_max, bool)
+        or not isinstance(raw_max, (int, float))
+        or not math.isfinite(raw_max)
+        or raw_max < base_delay
+    ):
+        max_delay = max(4.0, base_delay)
+    else:
+        max_delay = float(raw_max)
+
+    return max_retries, base_delay, max_delay
+
+
+def _wait_before_retry(delay: float, run: Any) -> None:
+    """Sleep with exponential backoff while strictly guarding run=None, cancel_event=None, and deadline."""
+    from agents.runtime import RunCancelled, RunDeadlineExceeded
+
+    cancel_event = getattr(run, "cancel_event", None) if run is not None else None
+    if cancel_event is not None and cancel_event.is_set():
+        raise RunCancelled("run cancelled")
+
+    wait_seconds = max(0.0, float(delay))
+    deadline = getattr(run, "deadline", None) if run is not None else None
+    if deadline is not None:
+        left = deadline - time.monotonic()
+        if left <= 0 or wait_seconds >= left:
+            raise RunDeadlineExceeded("run deadline exceeded")
+
+    if wait_seconds > 0:
+        if cancel_event is not None and callable(getattr(cancel_event, "wait", None)):
+            if cancel_event.wait(timeout=wait_seconds):
+                raise RunCancelled("run cancelled")
+        else:
+            time.sleep(wait_seconds)
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise RunCancelled("run cancelled")
+    if deadline is not None and (deadline - time.monotonic()) <= 0:
+        raise RunDeadlineExceeded("run deadline exceeded")
 
 
 def create_completion(client, *, stage="other", evidence_refs=None, **kwargs):
-    """One provider request, never retry/replay. Return the SDK response/stream.
+    """Execute one logical provider request with bounded transient 429/502/503/504 backoff.
 
     Transport success does not assert a complete model answer; callers must
     retain the ModelText/finish_reason checks. Missing usage reserves the full
@@ -632,8 +764,11 @@ def create_completion(client, *, stage="other", evidence_refs=None, **kwargs):
     from agents.runtime import current_run
     _apply_deepseek_thinking(client, kwargs)
     run = current_run()
+    requested_timeout = None
     if run is not None:
-        kwargs["timeout"] = run.remaining(float(kwargs.get("timeout", cfg.LLM_TIMEOUT)))
+        raw_timeout = kwargs.get("timeout", cfg.LLM_TIMEOUT)
+        requested_timeout = float(cfg.LLM_TIMEOUT if raw_timeout is None else raw_timeout)
+        kwargs["timeout"] = run.remaining(requested_timeout)
     if kwargs.get("stream") and getattr(cfg, "MODEL_STREAM_INCLUDE_USAGE", True):
         kwargs.setdefault("stream_options", {"include_usage": True})
     # The last shared boundary validates the actual model output reservation,
@@ -644,16 +779,24 @@ def create_completion(client, *, stage="other", evidence_refs=None, **kwargs):
         model=kwargs.get("model"), model_revision=model_profile(kwargs.get("model"), stage)["revision"], stage=stage,
         max_output_tokens=output)[0]
     call = _Call(run, stage, kwargs)
+    max_retries, base_delay, max_delay = _retry_config()
     try:
-        if run is not None:
-            kwargs["timeout"] = run.remaining(float(kwargs.get("timeout", cfg.LLM_TIMEOUT)))
-        try:
-            response = client.chat.completions.create(**kwargs)
-        except Exception as exc:
-            failure = provider_error_from_sdk(exc, stage=stage)
-            if failure is not None:
-                raise failure from None
-            raise
+        response = None
+        for attempt in range(max_retries + 1):
+            if run is not None and requested_timeout is not None:
+                kwargs["timeout"] = run.remaining(requested_timeout)
+            try:
+                response = client.chat.completions.create(**kwargs)
+                break
+            except Exception as exc:
+                failure = provider_error_from_sdk(exc, stage=stage)
+                if failure is not None:
+                    raise failure from None
+                if attempt < max_retries and _is_transient_retryable_sdk_error(exc):
+                    delay = min(max_delay, base_delay * (2 ** attempt))
+                    _wait_before_retry(delay, run)
+                    continue
+                raise
         if evidence_refs:
             from agents.runtime import record_generation_evidence
             record_generation_evidence(evidence_refs)

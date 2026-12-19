@@ -7,8 +7,137 @@ strings remain compatible with deterministic responses and test doubles.
 """
 from __future__ import annotations
 
+import re
+
 _FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_call"}
 _EMPTY_MESSAGE = "模型未返回有效回答，任务尚未完成。"
+_LEADING_THINK_BLOCK_RE = re.compile(
+    r"^\s*<think\s*>.*?</think\s*>\s*",
+    re.IGNORECASE | re.DOTALL,
+)
+_LEADING_UNCLOSED_THINK_RE = re.compile(
+    r"^\s*<think\s*>.*\Z",
+    re.IGNORECASE | re.DOTALL,
+)
+_OPEN_THINK_TAG_RE = re.compile(r"^<think\s*>", re.IGNORECASE)
+_CLOSE_THINK_TAG_RE = re.compile(r"</think\s*>", re.IGNORECASE)
+
+
+def strip_thinking_tags(text: str | None) -> str:
+    """Strip leading <think>...</think> blocks (and unclosed leading <think>) safely."""
+    if not isinstance(text, str) or not text:
+        return ""
+    current = text
+    while True:
+        updated = _LEADING_THINK_BLOCK_RE.sub("", current, count=1)
+        if updated == current:
+            break
+        current = updated
+    if _LEADING_UNCLOSED_THINK_RE.match(current):
+        return ""
+    return current
+
+
+def _is_open_think_prefix(candidate: str) -> bool:
+    if not candidate:
+        return False
+    lower = candidate.lower()
+    if len(lower) <= 6:
+        return "<think".startswith(lower)
+    return lower.startswith("<think") and ">" not in lower[6:] and lower[6:].strip() == ""
+
+
+def _is_close_think_prefix(candidate: str) -> bool:
+    if not candidate:
+        return False
+    lower = candidate.lower()
+    if len(lower) <= 7:
+        return "</think".startswith(lower)
+    return lower.startswith("</think") and ">" not in lower[7:] and lower[7:].strip() == ""
+
+
+class _LeadingThinkFilter:
+    """Streaming state machine stripping leading <think>...</think> across split chunks."""
+
+    __slots__ = ("_state", "_buf")
+
+    def __init__(self) -> None:
+        self._state = "leading"
+        self._buf = ""
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        if self._state == "passthrough":
+            return chunk
+
+        self._buf += chunk
+        while self._buf:
+            if self._state == "leading":
+                stripped = self._buf.lstrip()
+                if not stripped:
+                    return ""
+                open_match = _OPEN_THINK_TAG_RE.match(stripped)
+                if open_match is not None:
+                    self._buf = stripped[open_match.end():]
+                    self._state = "in_think"
+                    continue
+                if _is_open_think_prefix(stripped):
+                    return ""
+                out = self._buf
+                self._buf = ""
+                self._state = "passthrough"
+                return out
+
+            if self._state == "in_think":
+                close_match = _CLOSE_THINK_TAG_RE.search(self._buf)
+                if close_match is not None:
+                    self._buf = self._buf[close_match.end():]
+                    self._state = "after_think"
+                    continue
+                last_lt = self._buf.rfind("<")
+                if last_lt != -1:
+                    tail = self._buf[last_lt:]
+                    if _is_close_think_prefix(tail):
+                        self._buf = tail
+                        return ""
+                self._buf = ""
+                return ""
+
+            if self._state == "after_think":
+                stripped = self._buf.lstrip()
+                if not stripped:
+                    self._buf = ""
+                    return ""
+                open_match = _OPEN_THINK_TAG_RE.match(stripped)
+                if open_match is not None:
+                    self._buf = stripped[open_match.end():]
+                    self._state = "in_think"
+                    continue
+                if _is_open_think_prefix(stripped):
+                    self._buf = stripped
+                    return ""
+                self._buf = ""
+                self._state = "passthrough"
+                return stripped
+
+        return ""
+
+    def flush(self) -> str:
+        if self._state == "passthrough":
+            return ""
+        if self._state == "in_think":
+            self._buf = ""
+            return ""
+        if self._state == "after_think":
+            out = self._buf.lstrip()
+            self._buf = ""
+            self._state = "passthrough"
+            return out
+        out = self._buf
+        self._buf = ""
+        self._state = "passthrough"
+        return out
 
 
 class ModelText(str):
@@ -32,7 +161,7 @@ def text_from_choice(choice) -> ModelText:
     lightweight test doubles; an explicitly null reason is unfinished.
     """
     content = getattr(getattr(choice, "message", None), "content", None)
-    text = content.strip() if isinstance(content, str) else ""
+    text = strip_thinking_tags(content).strip() if isinstance(content, str) else ""
     reason = getattr(choice, "finish_reason", "stop")
     if not text:
         return ModelText("", completion_status="error", finish_reason=reason,

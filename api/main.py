@@ -48,7 +48,7 @@ from typing import Literal
 import config.settings as cfg
 from core.jobs import AdmissionGate, CapacityExceeded, JobStore, JobManager, SQLiteConnectionPool
 from api.readiness import Readiness
-from core.model_clients import ModelBudgetExceeded,model_metrics_snapshot
+from core.model_clients import ModelBudgetExceeded, _configured_model, model_metrics_snapshot
 from core.run_reference import reference_error_code
 from core.session_repository import SessionRepository
 from core.session_state import ContextRepositoryMixin
@@ -1106,7 +1106,7 @@ def _summary_generate(*, payload, budget=None):
     from core.model_clients import create_completion, get_model_client
     from core.session_summary import SUMMARY_PROMPT
     response = create_completion(get_model_client(), stage='session_summary',
-        model=cfg.DEEPSEEK_MODEL, temperature=0,
+        model=_configured_model(), temperature=0,
         max_tokens=cfg.CONTEXT_SUMMARY_MAX_OUTPUT_TOKENS, timeout=cfg.LLM_TIMEOUT,
         messages=[{'role':'system', 'content':SUMMARY_PROMPT},
                   {'role':'user', 'content':json.dumps(payload, ensure_ascii=False)}])
@@ -1138,12 +1138,12 @@ def _prepare_session_context(owner, sid, query, memory, context, scope):
             if cfg.ENABLE_CONTEXT_SUMMARY and not resuming:
                 outcome = sessions.generate_summary(owner, sid, generate=_summary_generate, budget=context,
                     min_turns=cfg.CONTEXT_SUMMARY_MIN_TURNS, max_attempts=cfg.CONTEXT_SUMMARY_MAX_ATTEMPTS,
-                    model_id=cfg.DEEPSEEK_MODEL,model_revision=cfg.MODEL_REVISION or 'unknown')
+                    model_id=_configured_model(),model_revision=cfg.MODEL_REVISION or 'unknown')
                 context.context_metrics['summary'] = {key:outcome.get(key) for key in
                     ('status','reason','reused','attempts') if key in outcome}
             if cfg.ENABLE_CONTEXT_CANDIDATES and not resuming:
                 outcome=sessions.extract_candidates(owner,sid,generate=_candidate_generate,budget=context,
-                    model_id=cfg.DEEPSEEK_MODEL,model_revision=cfg.MODEL_REVISION or 'unknown')
+                    model_id=_configured_model(),model_revision=cfg.MODEL_REVISION or 'unknown')
                 context.context_metrics['memory_candidates']={key:outcome.get(key) for key in ('status','reason') if key in outcome}
             if cfg.CONTEXT_TOOL_RESULTS_ENABLED and context.tool_result_store is None:
                 from core.tool_results import ToolResultStore
@@ -1170,7 +1170,7 @@ def _prepare_session_context(owner, sid, query, memory, context, scope):
 def _candidate_generate(*, payload, budget=None):
     from core.model_clients import create_completion,get_model_client
     from core.session_candidates import CANDIDATE_PROMPT
-    response=create_completion(get_model_client(),stage='context_candidates',model=cfg.DEEPSEEK_MODEL,
+    response=create_completion(get_model_client(),stage='context_candidates',model=_configured_model(),
         temperature=0,max_tokens=cfg.CONTEXT_CANDIDATE_MAX_OUTPUT_TOKENS,timeout=cfg.LLM_TIMEOUT,
         messages=[{'role':'system','content':CANDIDATE_PROMPT},
                   {'role':'user','content':json.dumps(payload,ensure_ascii=False)}])
@@ -2123,7 +2123,7 @@ def _rebuild_summary(owner, sid):
     with admission.slot(), use_run_context(context):
         result=sessions.generate_summary(owner,sid,generate=_summary_generate,budget=context,force=True,
             min_turns=1,max_attempts=cfg.CONTEXT_SUMMARY_MAX_ATTEMPTS,
-            model_id=cfg.DEEPSEEK_MODEL,model_revision=cfg.MODEL_REVISION or 'unknown')
+            model_id=_configured_model(),model_revision=cfg.MODEL_REVISION or 'unknown')
         return {**result,'model_usage':model_metrics_snapshot(context)}
 
 

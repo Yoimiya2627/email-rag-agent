@@ -25,6 +25,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from openai import OpenAI
 import config.settings as cfg
+from core.model_clients import _configured_api_key, _configured_base_url, _configured_model
+from core.model_outcomes import strip_thinking_tags
 
 # Generous timeout so we MEASURE true latency instead of being cut off by the
 # production LLM_TIMEOUT (currently 15s, the very value under question).
@@ -50,7 +52,7 @@ _SEARCH_TOOL = {
 
 
 def _client() -> OpenAI:
-    return OpenAI(api_key=cfg.DEEPSEEK_API_KEY, base_url=cfg.DEEPSEEK_BASE_URL)
+    return OpenAI(api_key=_configured_api_key(), base_url=_configured_base_url())
 
 
 def probe_latency(model: str) -> float | None:
@@ -74,7 +76,7 @@ def probe_latency(model: str) -> float | None:
         return None
     elapsed = time.time() - t0
     choice = resp.choices[0]
-    content = choice.message.content or ""
+    content = strip_thinking_tags(choice.message.content or "")
     rc = getattr(choice.message, "reasoning_content", None) or ""
     print(
         f"  [{model}] latency={elapsed:.1f}s  finish={choice.finish_reason!r}  "
@@ -112,33 +114,33 @@ def probe_function_calling(model: str) -> bool:
         return True
     print(
         f"  [{model}] NO tool_calls ({elapsed:.1f}s)  "
-        f"finish={resp.choices[0].finish_reason!r}  content={msg.content!r}"
+        f"finish={resp.choices[0].finish_reason!r}  content={strip_thinking_tags(msg.content or '')!r}"
     )
     return False
 
 
 def main():
-    if not cfg.DEEPSEEK_API_KEY:
-        print("DEEPSEEK_API_KEY not set — fill .env first.")
+    if not _configured_api_key():
+        print("DEEPSEEK_API_KEY / LLM_API_KEY not set — fill .env first.")
         sys.exit(1)
 
-    configured = cfg.DEEPSEEK_MODEL
+    configured = _configured_model()
     candidates = [configured]
     if "deepseek-chat" not in candidates:
         candidates.append("deepseek-chat")
 
-    print(f"\n=== Config ===")
-    print(f"  base_url        = {cfg.DEEPSEEK_BASE_URL}")
+    print("\n=== Config ===")
+    print(f"  base_url        = {_configured_base_url()}")
     print(f"  configured model= {configured}")
     print(f"  LLM_TIMEOUT     = {cfg.LLM_TIMEOUT}s  (current production value)")
 
-    print(f"\n=== 1. Latency (plain chat, realistic prompt) ===")
+    print("\n=== 1. Latency (plain chat, realistic prompt) ===")
     latencies = {m: probe_latency(m) for m in candidates}
 
-    print(f"\n=== 2. Function calling (tools param → tool_calls) ===")
+    print("\n=== 2. Function calling (tools param → tool_calls) ===")
     fc_support = {m: probe_function_calling(m) for m in candidates}
 
-    print(f"\n=== Verdict ===")
+    print("\n=== Verdict ===")
     for m in candidates:
         lat = latencies.get(m)
         lat_s = f"{lat:.1f}s" if lat is not None else "n/a"
@@ -146,7 +148,7 @@ def main():
         print(f"  {m:24s} function_calling={fc:4s} latency={lat_s}")
 
     # Recommendation
-    print(f"\n=== Recommendation ===")
+    print("\n=== Recommendation ===")
     max_lat = max((v for v in latencies.values() if v is not None), default=None)
     if max_lat is not None:
         suggested = int(max_lat * 2) + 5
@@ -159,8 +161,8 @@ def main():
     if planning_model:
         print(f"  Agent planning model: use {planning_model!r} (function calling confirmed working)")
     else:
-        print(f"  WARNING: no tested model returned tool_calls — agent loop needs a")
-        print(f"           manual JSON-protocol fallback instead of native function calling.")
+        print("  WARNING: no tested model returned tool_calls — agent loop needs a")
+        print("           manual JSON-protocol fallback instead of native function calling.")
 
 
 if __name__ == "__main__":
