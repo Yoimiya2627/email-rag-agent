@@ -66,12 +66,12 @@
 
 ### 历史 30 题检索消融边界声明
 
-历史配对实验曾记录 30 题合成子集的检索上下文召回率对比（V2 混检 `66.67%` → V7 Cross-Encoder 重排 `86.67%`，归档于 [docs/validation/2026-11-02/release-acceptance.md](docs/validation/2026-11-02/release-acceptance.md) 与 [docs/evaluation.md](docs/evaluation.md)）。该数据**仅属于 `n=30` 合成子集的方向性检索消融**，样本量小且不包含多步工具规划与审批契约，**不代表完整端到端 Agent 成功率**；端到端主质量门禁一律以上方 105 题防篡改 EvalOps 成绩为准。
+历史配对实验曾记录 30 题合成子集的检索上下文召回率对比（2026-11-02 配对验收 V2 混检 `66.67%` → V7 Cross-Encoder 重排 `86.67%`，归档于 [docs/validation/2026-11-02/release-acceptance.md](docs/validation/2026-11-02/release-acceptance.md)；更早期的 V1–V7 30 题消融 `61.67%` → `80.00%` 见 [docs/evaluation.md](docs/evaluation.md)）。该数据**仅属于 `n=30` 合成子集的方向性检索消融**，样本量小且不包含多步工具规划与审批契约，**不代表完整端到端 Agent 成功率**；端到端主质量门禁一律以上方 105 题防篡改 EvalOps 成绩为准。
 
 ### 离线零外网回归测试
 
 在冻结提交 `44c8c2f` 上执行 `scripts/offline_tests.py tests/ -q`（经 `sys.addaudithook` 阻断全部 `socket.connect`、源码写盘与 `.env`/凭据读取）：
-- **全量回归**：**`2,467 passed, 3 skipped`（POSIX 平台差异跳过）`, 190 subtests passed, 0 failed`**（0 清理报错）；
+- **全量回归**：**`2,467 passed, 3 skipped, 190 subtests passed, 0 failed`**（3 项为 POSIX 平台差异跳过，0 清理报错）；
 - **LangGraph HITL 专项门禁**（`tests/test_approval_graph.py`）：**`28 passed, 0 skipped`**。
 
 ---
