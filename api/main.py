@@ -38,6 +38,7 @@ from agents.mcp_adapter import MCPAuditLogger, MCPReferenceClockError
 from api.security import Identity, require_identity
 from api.sessions import SessionStore, SessionBusyError
 from api.evidence_routes import evidence_router
+from api.graph_routes import close_graph_runtime, graph_router, stop_active_graph_streams
 from api.mailbox_routes import mailbox_router
 from api.context_routes import context_router
 from agents.runtime import RunContext, RunCancelled, ContextBudgetExceeded, use_run_context, remaining_timeout
@@ -104,6 +105,7 @@ def clear_approval_store_cache() -> None:
 def clear_store_caches() -> None:
     """Close and evict all cached API and mailbox SQLite store handles."""
     clear_approval_store_cache()
+    close_graph_runtime()
     from api.mailbox_routes import clear_store_caches as clear_mailbox_store_caches
     clear_mailbox_store_caches()
 
@@ -114,6 +116,7 @@ def _stop_and_drain_active_streams(timeout: float = 5.0) -> bool:
         entries = list(_active_streams)
     for stop_ev, _ in entries:
         stop_ev.set()
+    stop_active_graph_streams(timeout=max(0.0, deadline - time.monotonic()))
     for _, worker in entries:
         if worker is not None and worker.is_alive():
             remaining = max(0.0, deadline - time.monotonic())
@@ -1851,6 +1854,7 @@ def history_evidence(session_id: str = Query(...,min_length=1,max_length=128),
 
 # Read-only evidence endpoints share admission limits with model/index work.
 app.include_router(evidence_router(admission, _safe_error))
+app.include_router(graph_router(admission, _safe_error))
 
 
 def _run_background_job(job, cancel_event, progress, checkpoint_callback):

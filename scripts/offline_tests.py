@@ -25,6 +25,7 @@ def _run_child(state, pytest_args):
                          'AGENT_TRACE_LOG_PATH':'trace.jsonl','MCP_AUDIT_LOG_PATH':'audit.jsonl',
                          'MCP_SERVER_AUDIT_LOG_PATH':'mcp-server.jsonl','SESSION_STORE_PATH':'sessions.sqlite3',
                          'JOB_STORE_PATH':'jobs.sqlite3','TOOL_RESULT_STORE_PATH':'tool_results.sqlite3',
+                         'GRAPH_CHECKPOINT_PATH':'graph_checkpoints.sqlite3',
                          'MAIL_ACCOUNTS_PATH':'mail-accounts.sqlite3','IMAP_DATA_ROOT':'imap-mail',
                          'MAIL_SCHEDULE_PATH':'mail-schedules.sqlite3',
                          'GMAIL_CREDENTIALS_PATH':'no-client.json',

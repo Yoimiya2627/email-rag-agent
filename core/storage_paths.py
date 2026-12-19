@@ -109,6 +109,7 @@ def _default_index_roots_and_exclusions() -> tuple[list[Path], set[Path], set[Pa
     for attr in (
         "SESSION_STORE_PATH",
         "TOOL_RESULT_STORE_PATH",
+        "GRAPH_CHECKPOINT_PATH",
         "JOB_STORE_PATH",
         "APPROVAL_STORE_PATH",
         "MAIL_ACCOUNTS_PATH",

@@ -14,6 +14,8 @@ python-dotenv>=1.0.0
 sseclient-py>=1.7.2
 pytest>=8.0.0
 mcp>=1.0.0,<2
+langgraph>=1.0.0
+langgraph-checkpoint-sqlite>=3.0.0
 
 # Optional Gmail Draft provider (only needed when MAIL_PROVIDER=gmail)
 google-api-python-client>=2.130.0
