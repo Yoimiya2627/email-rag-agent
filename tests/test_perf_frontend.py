@@ -7,11 +7,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
-import requests
-from requests.adapters import HTTPAdapter
 
 st = pytest.importorskip("streamlit")
 AppTest = pytest.importorskip("streamlit.testing.v1").AppTest
+requests = pytest.importorskip("requests")
+HTTPAdapter = pytest.importorskip("requests.adapters").HTTPAdapter
 
 APP = Path(__file__).resolve().parents[1] / "frontend" / "app.py"
 ACCOUNT = {

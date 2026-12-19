@@ -7,7 +7,6 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 import pytest
-import requests
 
 import api.main as api
 from api.sessions import SessionStore
@@ -17,10 +16,14 @@ from core.session_repository import (
     format_session_title,
 )
 
-st = pytest.importorskip("streamlit")
-AppTest = pytest.importorskip("streamlit.testing.v1").AppTest
-
 APP = Path(__file__).resolve().parents[1] / "frontend" / "app.py"
+
+
+def _require_frontend_deps():
+    st_mod = pytest.importorskip("streamlit")
+    app_test = pytest.importorskip("streamlit.testing.v1").AppTest
+    requests_mod = pytest.importorskip("requests")
+    return st_mod, app_test, requests_mod
 
 
 def _ok(value, status_code=200):
@@ -256,6 +259,7 @@ def test_in_memory_session_store_list_sessions_title_parity():
 
 
 def test_sidebar_label_formatting_fallback_and_markdown_safety():
+    _require_frontend_deps()
     import frontend.app as app_mod
 
     label, tooltip = app_mod._format_sidebar_session_label(
@@ -305,6 +309,7 @@ def test_sidebar_theme_css_enforces_left_aligned_titles_without_shifting_delete_
 
 
 def test_invalidate_sessions_cache_evicts_only_chat_sessions_entries():
+    _require_frontend_deps()
     import frontend.app as app_mod
 
     fake_state = {
@@ -329,6 +334,7 @@ class _SidebarBackend:
     """Stateful in-memory backend stub for exercising real Streamlit sidebar workflows."""
 
     def __init__(self, sessions=None, histories=None, *, offline_sessions=False, fail_delete_ids=None, fail_history_ids=None):
+        self._requests = pytest.importorskip("requests")
         self.sessions = list(sessions or [])
         self.histories = {k: list(v) for k, v in (histories or {}).items()}
         self.offline_sessions = offline_sessions
@@ -349,7 +355,7 @@ class _SidebarBackend:
             return _ok({"email_count": 0, "chunk_count": 0})
         if url.endswith("/chat/sessions"):
             if self.offline_sessions:
-                raise requests.exceptions.ConnectionError("offline")
+                raise self._requests.exceptions.ConnectionError("offline")
             offset = int(params.get("offset", 0))
             limit = int(params.get("limit", 50))
             chunk = self.sessions[offset: offset + limit]
@@ -358,7 +364,7 @@ class _SidebarBackend:
         if url.endswith("/chat/history"):
             sid = params.get("session_id")
             if sid in self.fail_history_ids:
-                raise requests.exceptions.ConnectionError("history offline")
+                raise self._requests.exceptions.ConnectionError("history offline")
             turns = self.histories.get(sid, [])
             next_after = turns[-1]["seq"] if turns else 0
             return _ok({"session_id": sid, "turns": turns, "has_more": False, "next_after": next_after})
@@ -410,7 +416,7 @@ class _SidebarBackend:
         self.deletes.append((url, params))
         sid = params.get("session_id")
         if sid in self.fail_delete_ids:
-            raise requests.exceptions.HTTPError("409 conflict")
+            raise self._requests.exceptions.HTTPError("409 conflict")
         self.sessions = [s for s in self.sessions if s["session_id"] != sid]
         self.histories.pop(sid, None)
         return _ok({"success": True, "session_id": sid, "history_inaccessible": True, "cleanup_pending": []})
@@ -424,6 +430,7 @@ def _sidebar_btn(app, key_prefix: str, session_id: str):
 
 
 def test_sidebar_lists_sessions_highlights_active_and_switches_workspace():
+    _, AppTest, _ = _require_frontend_deps()
     backend = _SidebarBackend(
         sessions=[
             {"session_id": "sid-1", "title": "查找 Q3 发票邮件", "turn_count": 2},
@@ -480,6 +487,7 @@ def test_sidebar_lists_sessions_highlights_active_and_switches_workspace():
 
 
 def test_sidebar_delete_inactive_and_active_sessions():
+    _, AppTest, _ = _require_frontend_deps()
     backend = _SidebarBackend(
         sessions=[
             {"session_id": "sid-active", "title": "当前活跃对话", "turn_count": 1},
@@ -538,6 +546,7 @@ def test_sidebar_delete_inactive_and_active_sessions():
 
 
 def test_sidebar_sessions_cache_hits_on_idle_reruns_and_invalidates_after_chat_turn():
+    st, AppTest, _ = _require_frontend_deps()
     backend = _SidebarBackend(sessions=[], histories={})
     fake_now = [200.0]
 
@@ -577,6 +586,8 @@ def test_sidebar_sessions_cache_hits_on_idle_reruns_and_invalidates_after_chat_t
 
 
 def test_sidebar_sessions_invalidates_after_streaming_turn():
+    _, AppTest, _ = _require_frontend_deps()
+    pytest.importorskip("sseclient")
     backend = _SidebarBackend(sessions=[], histories={})
 
     def fake_sse(resp):
@@ -612,6 +623,7 @@ def test_sidebar_sessions_invalidates_after_streaming_turn():
 
 
 def test_sidebar_handles_offline_backend_bounded_list_and_action_errors_gracefully():
+    _, AppTest, _ = _require_frontend_deps()
     import frontend.app as app_mod
 
     # 1) Offline /chat/sessions shows explicit offline caption without crashing.
@@ -660,6 +672,7 @@ def test_sidebar_handles_offline_backend_bounded_list_and_action_errors_graceful
 
 
 def test_new_conversation_and_popover_controls_coexist_with_sidebar():
+    _, AppTest, _ = _require_frontend_deps()
     backend = _SidebarBackend(
         sessions=[{"session_id": "sid-saved", "title": "已保存的历史会话", "turn_count": 2}],
         histories={

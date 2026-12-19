@@ -440,6 +440,7 @@ def test_api_jobs_approvals_and_send_email_tool_attach_state_info(tmp_path, monk
 
 def test_frontend_jobs_and_approvals_render_human_labels_and_session_invalidated_guidance():
     st_testing = pytest.importorskip("streamlit.testing.v1")
+    pytest.importorskip("requests")
     app_path = ROOT / "frontend" / "app.py"
 
     def ok(value):
@@ -575,11 +576,15 @@ def test_state_summary_scales_beyond_page_limits_stays_readonly_and_handles_lega
         assert len(executing_items) == 1
         assert executing_items[0]["endpoint"] == "GET /agent/approvals?status=executing"
     finally:
-        os.chmod(appr_path, stat.S_IWRITE | stat.S_IREAD)
-        os.chmod(job_path, stat.S_IWRITE | stat.S_IREAD)
+        for base in (appr_path, job_path):
+            for sidecar in (base, Path(f"{base}-wal"), Path(f"{base}-shm")):
+                if sidecar.exists():
+                    os.chmod(sidecar, stat.S_IWRITE | stat.S_IREAD)
 
     # Following the executing endpoint returns the exact record.
-    follow = client.get("/agent/approvals", params={"status": "executing"}).json()
+    follow_resp = client.get("/agent/approvals", params={"status": "executing"})
+    assert follow_resp.status_code == 200
+    follow = follow_resp.json()
     assert len(follow["approvals"]) == 1
     assert follow["approvals"][0]["approval_id"] == exec_rec["approval_id"]
 
@@ -1008,6 +1013,8 @@ def test_restored_and_retention_redacted_jobs_surface_exact_block_reasons_end_to
 
 
 def test_frontend_render_metadata_and_submission_recovery_retry_use_state_info(monkeypatch):
+    pytest.importorskip("streamlit")
+    pytest.importorskip("requests")
     import frontend.app as app_mod
 
     warnings: list[str] = []
@@ -1500,8 +1507,7 @@ def test_runtime_validate_transition_enforcement_across_stores(tmp_path, monkeyp
 
 # ── 6. Adversarial Edge Cases (Stale state_info, Legacy Index, Guards) ────────
 
-def test_stream_accumulator_refreshes_stale_state_info_and_resolve_detects_mismatch(monkeypatch):
-    import frontend.app as app_mod
+def test_stream_accumulator_refreshes_stale_state_info_and_resolve_detects_mismatch():
     from frontend.client import StreamAccumulator
 
     # 1. Server emits success state_info, then stream drops before [DONE].
@@ -1519,26 +1525,6 @@ def test_stream_accumulator_refreshes_stale_state_info_and_resolve_detects_misma
     assert res["metadata"]["completion_status"] == "incomplete"
     assert res["metadata"]["state_info"]["effective_state"] == "incomplete"
     assert res["metadata"]["state_info"]["requires_human_attention"] is True
-
-    warnings: list[str] = []
-
-    class FakeSt:
-        session_state: dict = {}
-
-        def warning(self, text):
-            warnings.append(str(text))
-
-        def info(self, text):
-            pass
-
-        def caption(self, text):
-            pass
-
-    monkeypatch.setattr(app_mod, "st", FakeSt())
-    monkeypatch.setattr(app_mod, "render_context_metrics", lambda *a, **k: None)
-    app_mod._render_metadata(res["metadata"])
-    assert len(warnings) == 1
-    assert "incomplete" in warnings[0]
 
     # 2. Direct resolve_state_info guard detects mutated status disagreeing with embedded state_info.
     stale_payload = {
@@ -1559,6 +1545,44 @@ def test_stream_accumulator_refreshes_stale_state_info_and_resolve_detects_misma
     )
     assert resolved["effective_state"] == "incomplete"
     assert resolved["label"] == "回答未完整结束"
+
+
+def test_frontend_render_metadata_warns_on_stream_accumulator_incomplete_state_info(monkeypatch):
+    pytest.importorskip("streamlit")
+    pytest.importorskip("requests")
+    import frontend.app as app_mod
+    from frontend.client import StreamAccumulator
+
+    acc = StreamAccumulator()
+    acc.feed({"token": "partial answer"})
+    acc.feed({
+        "metadata": {
+            "status": "success",
+            "completion_status": "complete",
+            "state_info": describe_agent_run_state({"status": "success", "completion_status": "complete"}),
+        }
+    })
+    res = acc.result()
+
+    warnings: list[str] = []
+
+    class FakeSt:
+        session_state: dict = {}
+
+        def warning(self, text):
+            warnings.append(str(text))
+
+        def info(self, text):
+            pass
+
+        def caption(self, text):
+            pass
+
+    monkeypatch.setattr(app_mod, "st", FakeSt())
+    monkeypatch.setattr(app_mod, "render_context_metrics", lambda *a, **k: None)
+    app_mod._render_metadata(res["metadata"])
+    assert len(warnings) == 1
+    assert "incomplete" in warnings[0]
 
 
 def test_mail_index_handles_disabled_missing_and_malformed_meta_safely(tmp_path, monkeypatch):
@@ -1911,6 +1935,7 @@ def test_approval_endpoints_reuse_store_and_release_windows_handles_on_path_swit
 
 def test_frontend_reconcile_form_blocks_not_executed_and_prefills_observed_draft_id():
     st_testing = pytest.importorskip("streamlit.testing.v1")
+    pytest.importorskip("requests")
     app_path = ROOT / "frontend" / "app.py"
     posted_reconciles: list[tuple[str, dict]] = []
 
@@ -2745,7 +2770,6 @@ def test_review_hardening_sessions_readonly_approval_race_and_edge_guards(tmp_pa
     from core import gpu_runtime, mail_search, reranker
     from core.mail_schedule import MailScheduleStore, MailScheduler
     from core.mail_sync import MailSyncStore
-    import frontend.app as app_mod
 
     reranker.reset_circuit_breaker()
     monkeypatch.setattr(cfg, "API_AUTH_TOKEN", "")
@@ -2791,7 +2815,9 @@ def test_review_hardening_sessions_readonly_approval_race_and_edge_guards(tmp_pa
         assert body_ro["jobs"]["counts"]["attention_required"] == 0
 
         # 1b. Corrupt sessions.sqlite3 -> fails closed with HTTP 200 & jobs.status='unavailable'.
-        os.chmod(sess_path, stat.S_IWRITE | stat.S_IREAD)
+        for sidecar in (sess_path, Path(f"{sess_path}-wal"), Path(f"{sess_path}-shm")):
+            if sidecar.exists():
+                os.chmod(sidecar, stat.S_IWRITE | stat.S_IREAD)
         sess_path.write_bytes(b"corrupted-not-sqlite")
         resp_bad = client.get("/system/state-summary")
         assert resp_bad.status_code == 200
@@ -2817,8 +2843,9 @@ def test_review_hardening_sessions_readonly_approval_race_and_edge_guards(tmp_pa
         assert resp_abs.json()["jobs"]["counts"]["resumable"] == 1
         assert not sess_path.exists()
     finally:
-        if sess_path.exists():
-            os.chmod(sess_path, stat.S_IWRITE | stat.S_IREAD)
+        for sidecar in (sess_path, Path(f"{sess_path}-wal"), Path(f"{sess_path}-shm")):
+            if sidecar.exists():
+                os.chmod(sidecar, stat.S_IWRITE | stat.S_IREAD)
         sstore.repository.close()
 
     # 2. P1-3: Legacy approvals.json with non-dict list entries fails closed as InvalidLegacyStore.
@@ -2882,7 +2909,78 @@ def test_review_hardening_sessions_readonly_approval_race_and_edge_guards(tmp_pa
     finally:
         api.clear_approval_store_cache()
 
-    # 4. P1-2: _render_approvals respects string-valued allowed_actions (compact state_info).
+    # 5. P2-1: MailSyncStore.snapshot tolerates non-int UID strings & int uidvalidity.
+    box = MailSyncStore(tmp_path / "imap_nonint", "d" * 32)
+    try:
+        assert box.snapshot("INBOX", 10, ["bad-uid"]) == {}
+    finally:
+        box.close()
+
+    # 6. P2-1: mail_search.update surfaces locked SQLite OperationalError as MailSearchError,
+    #    NOT spurious InvalidStateTransition.
+    class _LockedDB:
+        def execute(self, *a, **k):
+            raise sqlite3.OperationalError("database is locked")
+
+    with pytest.raises(mail_search.MailSearchError) as err_lock:
+        mail_search.update(_LockedDB(), "k1", None)
+    assert err_lock.value.code == "index_write_failed"
+
+    # 7. P2-1: GPUModelCoordinator register_model(None) validates unregister & draining GPU transitions.
+    coord_edge = gpu_runtime.GPUModelCoordinator()
+    fake_gpu = object()
+    with patch.object(gpu_runtime, "inspect_model_device_dtype", return_value=("cuda:0", "float16")):
+        coord_edge.register_model("embedder", fake_gpu, device="cuda:0", dtype="float16")
+        slot_e = coord_edge._get_slot("embedder")
+        slot_e.draining_waiters = 1
+        assert coord_edge._slot_state(slot_e) == "draining"
+        coord_edge.register_model("embedder", None)
+        assert coord_edge._slot_state(slot_e) == "unloaded"
+        coord_edge.register_model("embedder", fake_gpu, device="cuda:0", dtype="float16")
+        assert coord_edge._slot_state(slot_e) == "draining"
+        coord_edge._begin_transition(slot_e, "cuda:0")
+        assert coord_edge._slot_state(slot_e) == "transitioning"
+        coord_edge._finish_transition(slot_e)
+        assert coord_edge._slot_state(slot_e) == "draining"
+
+    # 8. P2-3: MailScheduleStore.upsert enforces transitions even after 8 submit failures (blocked -> active).
+    sched_store = MailScheduleStore(tmp_path / "rev_sched.sqlite3")
+    sched_jobs = JobStore(tmp_path / "rev_sched_jobs.sqlite3")
+    try:
+        aid = "e" * 32
+        now_box = [1000.0]
+        sched_store.upsert("owner-rev", aid, enabled=True, folders=["INBOX"], interval_seconds=60, max_messages=10)
+        boom_mgr = SimpleNamespace(
+            store=sched_jobs,
+            submit=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("submit boom")),
+        )
+        sched = MailScheduler(
+            sched_store,
+            lambda: boom_mgr,
+            lambda o, a, f, m: {"account_id": a, "credential_version": 1, "folders": f, "max_messages": m, "retry_failed": False},
+            clock=lambda: now_box[0],
+        )
+        for _ in range(9):
+            now_box[0] += 4000.0
+            sched.tick()
+        assert sched_store.get("owner-rev", aid)["state"] == "blocked"
+        resaved = sched_store.upsert("owner-rev", aid, enabled=True, folders=["INBOX"], interval_seconds=60, max_messages=10)
+        assert resaved["state"] == "active"
+        paused = sched_store.upsert("owner-rev", aid, enabled=False, folders=["INBOX"], interval_seconds=60, max_messages=10)
+        assert paused["state"] == "disabled"
+        reenabled = sched_store.upsert("owner-rev", aid, enabled=True, folders=["INBOX"], interval_seconds=60, max_messages=10)
+        assert reenabled["state"] == "active"
+    finally:
+        sched_store.close()
+        sched_jobs.close()
+
+
+def test_review_hardening_render_approvals_respects_compact_allowed_actions():
+    pytest.importorskip("streamlit")
+    pytest.importorskip("requests")
+    import frontend.app as app_mod
+
+    # P1-2: _render_approvals respects string-valued allowed_actions (compact state_info).
     captured_options: list[list[str]] = []
 
     class _DummyCtx:
@@ -2957,71 +3055,6 @@ def test_review_hardening_sessions_readonly_approval_race_and_edge_guards(tmp_pa
     ):
         app_mod._render_approvals()
     assert captured_options == [["仍无法确认", "已找到草稿"]]
-
-    # 5. P2-1: MailSyncStore.snapshot tolerates non-int UID strings & int uidvalidity.
-    box = MailSyncStore(tmp_path / "imap_nonint", "d" * 32)
-    try:
-        assert box.snapshot("INBOX", 10, ["bad-uid"]) == {}
-    finally:
-        box.close()
-
-    # 6. P2-1: mail_search.update surfaces locked SQLite OperationalError as MailSearchError,
-    #    NOT spurious InvalidStateTransition.
-    class _LockedDB:
-        def execute(self, *a, **k):
-            raise sqlite3.OperationalError("database is locked")
-
-    with pytest.raises(mail_search.MailSearchError) as err_lock:
-        mail_search.update(_LockedDB(), "k1", None)
-    assert err_lock.value.code == "index_write_failed"
-
-    # 7. P2-1: GPUModelCoordinator register_model(None) validates unregister & draining GPU transitions.
-    coord_edge = gpu_runtime.GPUModelCoordinator()
-    fake_gpu = object()
-    with patch.object(gpu_runtime, "inspect_model_device_dtype", return_value=("cuda:0", "float16")):
-        coord_edge.register_model("embedder", fake_gpu, device="cuda:0", dtype="float16")
-        slot_e = coord_edge._get_slot("embedder")
-        slot_e.draining_waiters = 1
-        assert coord_edge._slot_state(slot_e) == "draining"
-        coord_edge.register_model("embedder", None)
-        assert coord_edge._slot_state(slot_e) == "unloaded"
-        coord_edge.register_model("embedder", fake_gpu, device="cuda:0", dtype="float16")
-        assert coord_edge._slot_state(slot_e) == "draining"
-        coord_edge._begin_transition(slot_e, "cuda:0")
-        assert coord_edge._slot_state(slot_e) == "transitioning"
-        coord_edge._finish_transition(slot_e)
-        assert coord_edge._slot_state(slot_e) == "draining"
-
-    # 8. P2-3: MailScheduleStore.upsert enforces transitions even after 8 submit failures (blocked -> active).
-    sched_store = MailScheduleStore(tmp_path / "rev_sched.sqlite3")
-    sched_jobs = JobStore(tmp_path / "rev_sched_jobs.sqlite3")
-    try:
-        aid = "e" * 32
-        now_box = [1000.0]
-        sched_store.upsert("owner-rev", aid, enabled=True, folders=["INBOX"], interval_seconds=60, max_messages=10)
-        boom_mgr = SimpleNamespace(
-            store=sched_jobs,
-            submit=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("submit boom")),
-        )
-        sched = MailScheduler(
-            sched_store,
-            lambda: boom_mgr,
-            lambda o, a, f, m: {"account_id": a, "credential_version": 1, "folders": f, "max_messages": m, "retry_failed": False},
-            clock=lambda: now_box[0],
-        )
-        for _ in range(9):
-            now_box[0] += 4000.0
-            sched.tick()
-        assert sched_store.get("owner-rev", aid)["state"] == "blocked"
-        resaved = sched_store.upsert("owner-rev", aid, enabled=True, folders=["INBOX"], interval_seconds=60, max_messages=10)
-        assert resaved["state"] == "active"
-        paused = sched_store.upsert("owner-rev", aid, enabled=False, folders=["INBOX"], interval_seconds=60, max_messages=10)
-        assert paused["state"] == "disabled"
-        reenabled = sched_store.upsert("owner-rev", aid, enabled=True, folders=["INBOX"], interval_seconds=60, max_messages=10)
-        assert reenabled["state"] == "active"
-    finally:
-        sched_store.close()
-        sched_jobs.close()
 
 
 def test_state_summary_legacy_chroma_oserror_fails_closed_without_500(tmp_path, monkeypatch):
