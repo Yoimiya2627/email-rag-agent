@@ -48,7 +48,7 @@ def main(argv=None):
     args=parser.parse_args(argv)
     output=Path(args.output)
     output.parent.mkdir(parents=True,exist_ok=True)
-    roots=TEST_ROOTS+(['chromadb'] if args.profile in {'storage','application'} else [])
+    roots=TEST_ROOTS+(['chromadb','langgraph-checkpoint-sqlite'] if args.profile in {'storage','application'} else [])
     if args.profile=='application':
         roots+=['streamlit','sseclient-py','google-api-python-client','google-auth-oauthlib','google-auth-httplib2']
     output.write_text(installed_constraints(roots),encoding='utf-8')

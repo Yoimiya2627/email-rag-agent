@@ -156,3 +156,25 @@ def test_permanent_failure_on_last_task_still_marks_batch_stopped(monkeypatch,tm
     gate=evaluate_gate(output,GateThresholds(min_tasks=1,min_task_success_rate=0,
                                             min_tool_accuracy=0,require_current_revision=False))
     assert not gate.passed and 'evaluation batch did not complete all requested tasks' in gate.failures
+
+
+def test_judge_retries_transient_429_and_fails_immediately_on_400(monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr(evaluation.time, 'sleep', sleeps.append)
+
+    ok_resp = NS(choices=[NS(finish_reason='stop', message=NS(content='{"success": 1, "reason": "recovered"}'))])
+    create_429 = Mock(side_effect=[sdk_failure(429), ok_resp])
+    res_ok = evaluation.judge_success(NS(chat=NS(completions=NS(create=create_429))), 'task', 'answer')
+    assert res_ok['success'] == 1
+    assert res_ok['scoring_status'] == 'ok'
+    assert create_429.call_count == 2
+    assert sleeps == [0.5]
+
+    sleeps.clear()
+    create_400 = Mock(side_effect=sdk_failure(400))
+    res_400 = evaluation.judge_success(NS(chat=NS(completions=NS(create=create_400))), 'task', 'answer')
+    assert res_400['success'] == 0
+    assert res_400['scoring_status'] == 'error'
+    assert res_400['scoring_error_code'] == 'judge_provider_error'
+    assert create_400.call_count == 1
+    assert sleeps == []

@@ -16,7 +16,6 @@ import config.settings as cfg
 import core.pipeline as pipeline_mod
 import core.reranker as reranker_mod
 import core.retriever as retriever_mod
-from agents.approvals import ApprovalStore
 from agents.runtime import RunContext, normalize_tool_result, use_run_context
 from agents.tool_registry import openai_tool_schemas
 from agents.tracing import load_events
@@ -684,6 +683,18 @@ def test_eval_tasks_isolate_search_pages_cache_without_breaking_artifact_retenti
     monkeypatch.setattr(evaluation, "judge_success", lambda *a, **kw: {"success": 1, "reason": "ok", "scoring_method": "llm_binary_v2", "scoring_status": "ok"})
 
     def fake_agent_loop(request: AgentRequest, *, owner_id: str, session_id: str):
+        scope = tools_mod.current_execution_scope()
+        if scope is not None and scope.tool_result_store is not None:
+            scope.tool_result_store.put(
+                owner=owner_id,
+                session=session_id,
+                run=f"run-{session_id}",
+                call_id="c-1",
+                epoch=scope.context_epoch,
+                tool="search_emails",
+                argument_hash="a" * 64,
+                value={"status": "success", "items": 2},
+            )
         ctx = RunContext(owner_id=owner_id, session_id=session_id)
         with use_run_context(ctx):
             p1 = tools_mod.search_emails(query="相同的跨题查询词", limit=2)
@@ -712,23 +723,6 @@ def test_eval_tasks_isolate_search_pages_cache_without_breaking_artifact_retenti
     assert retrieve_calls == 2
     assert r1["success"] == 1 and r2["success"] == 1
 
-    # Verify artifact_retention.py (both line 123 run_dir check and line 129 approvals owner check) passes cleanly!
-    # Clean up evaluation_task_scope's working context DBs to match completed isolated eval layout (agent_eval.json + approvals.sqlite3 + trace.jsonl)
-    for extra in ("sessions.sqlite3", "sessions.sqlite3-wal", "sessions.sqlite3-shm", "tool_results.sqlite3", "tool_results.sqlite3-wal", "tool_results.sqlite3-shm"):
-        p = run_dir / extra
-        if p.exists():
-            p.unlink()
-    for wal_extra in ("approvals.sqlite3-wal", "approvals.sqlite3-shm"):
-        p = run_dir / wal_extra
-        if p.exists():
-            # Checkpoint WAL into main DB before retention inspection
-            store = ApprovalStore(run_dir / "approvals.sqlite3")
-            with store._pool.connection(write=False) as conn:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            store.close()
-            if p.exists():
-                p.unlink()
-
     report_payload = {
         "schema_version": 2,
         "summary": {"n_tasks": 2},
@@ -740,7 +734,15 @@ def test_eval_tasks_isolate_search_pages_cache_without_breaking_artifact_retenti
         },
     }
     (run_dir / "agent_eval.json").write_text(json.dumps(report_payload, ensure_ascii=False), encoding="utf-8")
+    (run_dir / "records.jsonl").write_text(
+        "\n".join(json.dumps(row, ensure_ascii=False) for row in (r1, r2)) + "\n",
+        encoding="utf-8",
+    )
     (run_dir / "trace.jsonl").write_text("{}\n", encoding="utf-8")
+
+    # Real evaluation outputs (sessions.sqlite3, tool_results.sqlite3, approvals.sqlite3, records.jsonl) remain in place!
+    for expected_member in ("agent_eval.json", "approvals.sqlite3", "sessions.sqlite3", "tool_results.sqlite3", "records.jsonl", "trace.jsonl"):
+        assert (run_dir / expected_member).is_file(), f"missing {expected_member}"
 
     old_ts = time.time() - 3600
     for member in run_dir.rglob("*"):
@@ -749,3 +751,6 @@ def test_eval_tasks_isolate_search_pages_cache_without_breaking_artifact_retenti
 
     plan = artifact_retention.plan_retention(eval_root, "eval", before=time.time() - 120, service_stopped=True)
     assert plan["decisions"][0]["status"] == "eligible", plan["decisions"]
+    applied = artifact_retention.apply_retention(plan, root=eval_root, service_stopped=True)
+    assert applied["removed_directories"] == ["run_isolated"]
+    assert not run_dir.exists()

@@ -11,6 +11,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+import time
 import uuid
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -84,9 +85,12 @@ class ApprovalGraphDeps:
     max_tokens: int | None = None
 
 
-def _is_approval_tool(name: str) -> bool:
+def is_approval_tool(name: str) -> bool:
     spec = TOOL_REGISTRY.get(name)
     return name == "send_email" or bool(spec and spec.requires_approval)
+
+
+_is_approval_tool = is_approval_tool
 
 
 def _close_store_handle(store: Any, *, close_all: bool = False) -> None:
@@ -224,6 +228,33 @@ def is_waiting_human_review(snap: Any) -> bool:
     if getattr(snap, "interrupts", ()):
         return True
     return any(getattr(task, "interrupts", ()) for task in (getattr(snap, "tasks", ()) or ()))
+
+
+def is_terminal_approval_replay_state(snap: Any) -> bool:
+    if getattr(snap, "next", ()):
+        return False
+    values = getattr(snap, "values", None) or {}
+    return (
+        bool(values.get("approval_id"))
+        and values.get("status") in _TERMINAL_STATUSES
+        and values.get("approval_status") != "pending"
+    )
+
+
+def is_pending_approval_handoff_gap(snap: Any) -> bool:
+    if is_waiting_human_review(snap):
+        return False
+    nxt = tuple(getattr(snap, "next", ()) or ())
+    if nxt not in ((), ("human_review",)):
+        return False
+    values = getattr(snap, "values", None) or {}
+    return (
+        values.get("status") == "running"
+        and bool(values.get("approval_id"))
+        and values.get("approval_status") == "pending"
+        and not values.get("pending_tool_calls")
+        and not values.get("pending_approval_call")
+    )
 
 
 def _open_wal_sqlite(checkpoint_path: str | Path) -> tuple[Path, sqlite3.Connection]:
@@ -494,7 +525,7 @@ def _build_nodes(deps: ApprovalGraphDeps):
 
     # IRON LAW: interrupt() MUST be line 1 of human_review with zero side effects before it.
     def node_human_review(state: ApprovalGraphState) -> dict[str, Any]:
-        resume_value = interrupt(state["approval_payload"])
+        resume_value = interrupt(state.get("approval_payload"))
         raw_decision = resume_value.get("decision") if isinstance(resume_value, dict) else resume_value
         decision = str(raw_decision or "").strip().lower()
         note = str(resume_value.get("note") or "")[:2000] if isinstance(resume_value, dict) else ""
@@ -576,7 +607,41 @@ class ApprovalGraphRuntime:
 
     def __init__(self, checkpoint_path: Path, conn: sqlite3.Connection, checkpointer: Any, graph: Any, deps: ApprovalGraphDeps):
         self.checkpoint_path, self.conn, self.checkpointer, self.graph, self.deps = checkpoint_path, conn, checkpointer, graph, deps
-        self._close_lock, self._closed = threading.Lock(), False
+        self._close_lock = threading.Lock()
+        self._close_cond = threading.Condition(self._close_lock)
+        self._closed = False
+        self._closing_done = False
+        self._close_pending = False
+        self._refs = 0
+
+    def try_borrow(self) -> bool:
+        with self._close_lock:
+            if self._closed or self._close_pending:
+                return False
+            self._refs += 1
+            return True
+
+    def release(self) -> None:
+        should_close = False
+        with self._close_lock:
+            if self._refs > 0:
+                self._refs -= 1
+            if self._refs == 0:
+                self._close_cond.notify_all()
+                if self._close_pending and not self._closed:
+                    self._closed = True
+                    should_close = True
+        if should_close:
+            self._finalize_conn_close()
+
+    @contextmanager
+    def borrow(self) -> Iterator[ApprovalGraphRuntime]:
+        if not self.try_borrow():
+            raise RuntimeError("Graph runtime is closing")
+        try:
+            yield self
+        finally:
+            self.release()
 
     def config_for(self, thread_id: str) -> dict[str, Any]:
         return {"configurable": {"thread_id": _normalize_thread_id(thread_id)}}
@@ -603,6 +668,11 @@ class ApprovalGraphRuntime:
         state = self.initial_state(query, thread_id=thread_id, owner_id=owner_id, session_id=session_id, operation_key=operation_key, max_steps=max_steps)
         return self.graph.stream(state, self.config_for(state["thread_id"]), stream_mode=["custom", "updates"])
 
+    def advance_pending_approval_handoff(self, thread_id: str) -> Any:
+        norm_thread = _normalize_thread_id(thread_id)
+        self.graph.invoke(None, self.config_for(norm_thread))
+        return self.get_state(norm_thread)
+
     def resume(self, thread_id: str, *, decision: str, note: str = "") -> dict[str, Any]:
         from langgraph.types import Command
         norm_thread = _normalize_thread_id(thread_id)
@@ -613,7 +683,12 @@ class ApprovalGraphRuntime:
         values = getattr(snap, "values", None) or {}
         if snap is None or (getattr(snap, "created_at", None) is None and not values):
             raise KeyError(f"Graph thread {norm_thread!r} not found")
+        if is_pending_approval_handoff_gap(snap):
+            snap = self.advance_pending_approval_handoff(norm_thread)
+            values = getattr(snap, "values", None) or {}
         if not getattr(snap, "next", ()):
+            if not is_terminal_approval_replay_state(snap):
+                raise ValueError("Thread is not at a terminal or resumable human approval checkpoint")
             return dict(values)
         if not is_waiting_human_review(snap):
             raise ValueError("Thread is not waiting at a human approval checkpoint")
@@ -622,17 +697,46 @@ class ApprovalGraphRuntime:
     def get_state(self, thread_id: str) -> Any:
         return self.graph.get_state(self.config_for(thread_id))
 
-    def close(self) -> None:
-        with self._close_lock:
-            if self._closed:
-                return
-            self._closed = True
+    def _finalize_conn_close(self) -> None:
+        try:
             saver_lock = getattr(self.checkpointer, "lock", None)
             if saver_lock is not None:
                 with saver_lock:
                     self.conn.close()
             else:
                 self.conn.close()
+        finally:
+            with self._close_lock:
+                self._closing_done = True
+                self._close_cond.notify_all()
+
+    def close(self, *, defer_if_busy: bool = False, wait_timeout: float | None = None) -> None:
+        should_close = False
+        with self._close_lock:
+            self._close_pending = True
+            if wait_timeout is not None and self._refs > 0 and not self._closed:
+                deadline = time.monotonic() + max(0.0, float(wait_timeout))
+                while self._refs > 0 and not self._closed:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._close_cond.wait(timeout=rem)
+            if self._closed:
+                if not defer_if_busy and not self._closing_done:
+                    wait_rem = 5.0 if wait_timeout is None else max(0.0, float(wait_timeout))
+                    end = time.monotonic() + wait_rem
+                    while not self._closing_done:
+                        rem = end - time.monotonic()
+                        if rem <= 0:
+                            break
+                        self._close_cond.wait(timeout=rem)
+                return
+            if self._refs > 0 and defer_if_busy:
+                return
+            self._closed = True
+            should_close = True
+        if should_close:
+            self._finalize_conn_close()
 
     def __enter__(self) -> ApprovalGraphRuntime:
         return self

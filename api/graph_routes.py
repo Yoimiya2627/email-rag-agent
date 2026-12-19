@@ -8,9 +8,10 @@ import queue
 import threading
 import time
 import uuid
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Annotated, Any, Literal, Optional
+from typing import Annotated, Any, Iterator, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
@@ -18,9 +19,13 @@ from pydantic import AfterValidator, BaseModel, Field
 
 import config.settings as cfg
 from agents.approval_graph import (
+    _TERMINAL_STATUSES,
     ApprovalGraphDeps,
     ApprovalGraphRuntime,
     build_approval_graph,
+    is_approval_tool,
+    is_pending_approval_handoff_gap,
+    is_terminal_approval_replay_state,
     is_waiting_human_review,
     resolve_operation_key,
     resolve_session_id,
@@ -30,6 +35,7 @@ from agents.runtime import RunContext, use_run_context
 from api.security import Identity, require_identity
 from models.schemas import QueryText
 
+_runtime_build_lock = threading.Lock()
 _runtime_lock = threading.Lock()
 _runtime_cache: tuple[tuple[str, Any, int], ApprovalGraphRuntime] | None = None
 _deps_override: ApprovalGraphDeps | None = None
@@ -68,7 +74,7 @@ class GraphResumeRequest(BaseModel):
 def _file_identity(path: Path):
     try:
         st = os.stat(path)
-        return (st.st_dev, st.st_ino, st.st_ctime_ns)
+        return (st.st_dev, st.st_ino)
     except OSError:
         return None
 
@@ -116,12 +122,13 @@ def stop_active_graph_streams(timeout: float = 5.0) -> None:
 def close_graph_runtime(timeout: float = 5.0) -> None:
     """Drain active graph SSE workers and close the SQLite WAL checkpointer cleanly."""
     global _runtime_cache
-    stop_active_graph_streams(timeout=timeout)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    stop_active_graph_streams(timeout=max(0.0, deadline - time.monotonic()))
     with _runtime_lock:
         cached = _runtime_cache
         _runtime_cache = None
     if cached is not None:
-        cached[1].close()
+        cached[1].close(defer_if_busy=True, wait_timeout=max(0.0, deadline - time.monotonic()))
 
 
 def set_graph_deps(deps: ApprovalGraphDeps | None) -> None:
@@ -145,40 +152,77 @@ def override_graph_deps(deps: ApprovalGraphDeps):
         set_graph_deps(previous)
 
 
-def get_graph_runtime() -> ApprovalGraphRuntime:
+def _acquire_graph_runtime(*, borrow: bool) -> ApprovalGraphRuntime:
     global _runtime_cache
     for _ in range(3):
         resolved = Path(cfg.GRAPH_CHECKPOINT_PATH).expanduser().resolve()
-        ident, stale = _file_identity(resolved), None
+        ident = _file_identity(resolved)
         with _runtime_lock:
-            version = _deps_version
-            key = (str(resolved), ident, version)
-            if _runtime_cache is not None and _runtime_cache[0] == key and ident is not None:
-                return _runtime_cache[1]
-            if _runtime_cache is not None:
-                stale = _runtime_cache[1]
-                _runtime_cache = None
-            deps = _deps_override or ApprovalGraphDeps()
-        if stale is not None:
-            stale.close()
-        try:
-            runtime = build_approval_graph(resolved, deps=deps)
-        except ImportError:
-            raise HTTPException(503, "Graph HITL mode requires langgraph and langgraph-checkpoint-sqlite") from None
-        new_key, duplicate, active = (str(resolved), _file_identity(resolved), version), None, None
-        with _runtime_lock:
-            if _deps_version != version:
-                duplicate = runtime
-            elif _runtime_cache is not None and _runtime_cache[0] == new_key:
-                duplicate, active = runtime, _runtime_cache[1]
-            else:
-                duplicate = _runtime_cache[1] if _runtime_cache is not None else None
-                _runtime_cache, active = (new_key, runtime), runtime
-        if duplicate is not None and duplicate is not active:
-            duplicate.close()
-        if active is not None:
-            return active
+            key = (str(resolved), ident, _deps_version)
+            if _runtime_cache is not None and ident is not None and _runtime_cache[0] == key:
+                rt = _runtime_cache[1]
+                if borrow:
+                    if rt.try_borrow():
+                        return rt
+                elif not rt._closed and not rt._close_pending:
+                    return rt
+
+        with _runtime_build_lock:
+            resolved = Path(cfg.GRAPH_CHECKPOINT_PATH).expanduser().resolve()
+            ident = _file_identity(resolved)
+            stale: ApprovalGraphRuntime | None = None
+            with _runtime_lock:
+                version = _deps_version
+                key = (str(resolved), ident, version)
+                if _runtime_cache is not None and ident is not None and _runtime_cache[0] == key:
+                    rt = _runtime_cache[1]
+                    if borrow:
+                        if rt.try_borrow():
+                            return rt
+                    elif not rt._closed and not rt._close_pending:
+                        return rt
+                if _runtime_cache is not None:
+                    stale = _runtime_cache[1]
+                    _runtime_cache = None
+                deps = _deps_override or ApprovalGraphDeps()
+            if stale is not None:
+                stale.close(defer_if_busy=True)
+            try:
+                runtime = build_approval_graph(resolved, deps=deps)
+            except ImportError:
+                raise HTTPException(503, "Graph HITL mode requires langgraph and langgraph-checkpoint-sqlite") from None
+            new_key = (str(resolved), _file_identity(resolved), version)
+            discard: ApprovalGraphRuntime | None = None
+            active: ApprovalGraphRuntime | None = None
+            with _runtime_lock:
+                if _deps_version != version:
+                    discard = runtime
+                else:
+                    if _runtime_cache is not None:
+                        discard = _runtime_cache[1]
+                    if not borrow or runtime.try_borrow():
+                        _runtime_cache = (new_key, runtime)
+                        active = runtime
+                    else:
+                        discard = runtime
+            if discard is not None and discard is not active:
+                discard.close(defer_if_busy=True)
+            if active is not None:
+                return active
     raise HTTPException(503, "Graph runtime is reconfiguring; retry")
+
+
+def get_graph_runtime() -> ApprovalGraphRuntime:
+    return _acquire_graph_runtime(borrow=False)
+
+
+@contextmanager
+def _borrow_graph_runtime_ctx() -> Iterator[ApprovalGraphRuntime]:
+    runtime = _acquire_graph_runtime(borrow=True)
+    try:
+        yield runtime
+    finally:
+        runtime.release()
 
 
 def _effective_resolved_decision(values: dict[str, Any]) -> str | None:
@@ -199,7 +243,7 @@ def _validate_stream_thread(runtime: ApprovalGraphRuntime, thread_id: str, owner
         return
     if existing_values.get("owner_id") != owner_id:
         raise HTTPException(403, "Resource access denied")
-    if is_waiting_human_review(existing):
+    if is_waiting_human_review(existing) or is_pending_approval_handoff_gap(existing):
         raise HTTPException(409, "Thread is waiting for human approval; call /chat/graph/agent/resume")
     if getattr(existing, "next", ()):
         raise HTTPException(409, "Thread did not finish cleanly; start a new thread_id")
@@ -207,6 +251,8 @@ def _validate_stream_thread(runtime: ApprovalGraphRuntime, thread_id: str, owner
         raise HTTPException(409, "Thread has an unknown approval outcome; reconcile before starting a new thread")
     if existing_values.get("approval_id"):
         raise HTTPException(409, "Thread already completed an approval workflow; start a new thread_id")
+    if existing_values.get("status") not in _TERMINAL_STATUSES:
+        raise HTTPException(409, "Thread did not finish cleanly; start a new thread_id")
 
 
 def _extract_interrupt_payload(raw_interrupt: Any) -> dict[str, Any]:
@@ -249,14 +295,29 @@ def graph_router(admission, safe_error) -> APIRouter:
         session_id = resolve_session_id(thread_id, identity.owner_id, request.session_id, request.operation_key)
 
         def _preflight() -> ApprovalGraphRuntime:
-            rt = get_graph_runtime()
-            _validate_stream_thread(rt, thread_id, identity.owner_id, check_busy=True)
+            rt = _acquire_graph_runtime(borrow=True)
+            try:
+                _validate_stream_thread(rt, thread_id, identity.owner_id, check_busy=True)
+            except BaseException:
+                rt.release()
+                raise
             return rt
 
         try:
             runtime = await asyncio.to_thread(_preflight)
         except Exception as exc:
             raise safe_error(exc) from None
+
+        release_lock = threading.Lock()
+        runtime_released = False
+
+        def _release_runtime() -> None:
+            nonlocal runtime_released
+            with release_lock:
+                if runtime_released:
+                    return
+                runtime_released = True
+            runtime.release()
 
         stopped, events = threading.Event(), queue.Queue(maxsize=128)
         deadline = time.monotonic() + float(getattr(cfg, "AGENT_RUN_TIMEOUT", 120))
@@ -284,19 +345,30 @@ def graph_router(admission, safe_error) -> APIRouter:
                         request.query, thread_id=thread_id, owner_id=identity.owner_id,
                         session_id=session_id, operation_key=operation_key,
                     )
+                    approval_handoff = False
                     try:
                         for mode, chunk in stream_iter:
-                            if stopped.is_set():
-                                return
                             if mode == "custom" and isinstance(chunk, dict):
                                 ev_type = str(chunk.get("type") or "")
-                                if ev_type in {"token", "tool_start", "tool_end"}:
-                                    if not emit(ev_type, {**chunk, "thread_id": thread_id}):
-                                        return
-                            elif mode == "updates" and isinstance(chunk, dict) and "__interrupt__" in chunk:
-                                interrupted = _extract_interrupt_payload(chunk["__interrupt__"])
-                                if not emit("approval_required", {**interrupted, "type": "approval_required", "thread_id": thread_id}):
+                                if ev_type == "tool_end" and is_approval_tool(str(chunk.get("tool") or "")):
+                                    approval_handoff = True
+                                if not approval_handoff and stopped.is_set():
                                     return
+                                if ev_type in {"token", "tool_start", "tool_end"}:
+                                    if not stopped.is_set() and not emit(ev_type, {**chunk, "thread_id": thread_id}):
+                                        if not approval_handoff:
+                                            return
+                            elif mode == "updates" and isinstance(chunk, dict):
+                                if "prepare_approval" in chunk:
+                                    approval_handoff = True
+                                if not approval_handoff and stopped.is_set():
+                                    return
+                                if "__interrupt__" in chunk:
+                                    interrupted = _extract_interrupt_payload(chunk["__interrupt__"])
+                                    if not stopped.is_set():
+                                        emit("approval_required", {**interrupted, "type": "approval_required", "thread_id": thread_id})
+                            elif not approval_handoff and stopped.is_set():
+                                return
                     finally:
                         close_iter = getattr(stream_iter, "close", None)
                         if callable(close_iter):
@@ -311,12 +383,14 @@ def graph_router(admission, safe_error) -> APIRouter:
                                         "interrupted": False, "answer": values.get("final_answer", ""),
                                         "approval_id": values.get("approval_id"), "approval_status": values.get("approval_status"),
                                         "error_code": values.get("error_code"), "tool_history": values.get("tool_history") or []}
-                if done_payload is not None:
+                if done_payload is not None and not stopped.is_set():
                     emit("done", done_payload)
             except Exception as exc:
-                emit("error", {"type": "error", "thread_id": thread_id, "error": safe_error(exc).detail, "error_code": type(exc).__name__})
-                emit("done", {"type": "done", "thread_id": thread_id, "status": "error", "interrupted": False, "error_code": type(exc).__name__})
+                if not stopped.is_set():
+                    emit("error", {"type": "error", "thread_id": thread_id, "error": safe_error(exc).detail, "error_code": type(exc).__name__})
+                    emit("done", {"type": "done", "thread_id": thread_id, "status": "error", "interrupted": False, "error_code": type(exc).__name__})
             finally:
+                _release_runtime()
                 while not stopped.is_set() and time.monotonic() < deadline:
                     try:
                         events.put(None, timeout=0.1)
@@ -337,6 +411,7 @@ def graph_router(admission, safe_error) -> APIRouter:
             except BaseException:
                 with _active_streams_lock:
                     _active_streams.discard(registered)
+                _release_runtime()
                 raise
             saw_done = False
             try:
@@ -365,17 +440,18 @@ def graph_router(admission, safe_error) -> APIRouter:
             finally:
                 stopped.set()
 
-        return StreamingResponse(
+        response = StreamingResponse(
             event_generator(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+        weakref.finalize(response, _release_runtime)
+        return response
 
     @router.post("/resume")
     def chat_graph_agent_resume(request: GraphResumeRequest, identity: Identity = Depends(require_identity)):
         try:
-            runtime = get_graph_runtime()
-            with _thread_guard(request.thread_id, blocking=True):
+            with _borrow_graph_runtime_ctx() as runtime, _thread_guard(request.thread_id, blocking=True):
                 snap = runtime.get_state(request.thread_id)
                 values = getattr(snap, "values", None) or {}
                 if snap is None or (getattr(snap, "created_at", None) is None and not values):
@@ -383,13 +459,16 @@ def graph_router(admission, safe_error) -> APIRouter:
                 if values.get("owner_id") != identity.owner_id:
                     raise HTTPException(403, "Resource access denied")
                 if not getattr(snap, "next", ()):
-                    if not values.get("approval_id"):
-                        raise HTTPException(409, "Thread has no approval checkpoint to resume")
-                    prior = _effective_resolved_decision(values)
-                    if prior and prior != request.decision:
-                        raise HTTPException(409, f"Thread already resolved with decision '{prior}'")
-                    return _resume_payload(request.thread_id, values, idempotent_replay=True)
-                if not is_waiting_human_review(snap):
+                    if is_terminal_approval_replay_state(snap):
+                        prior = _effective_resolved_decision(values)
+                        if prior and prior != request.decision:
+                            raise HTTPException(409, f"Thread already resolved with decision '{prior}'")
+                        return _resume_payload(request.thread_id, values, idempotent_replay=True)
+                    if not is_pending_approval_handoff_gap(snap):
+                        if not values.get("approval_id") and values.get("status") in _TERMINAL_STATUSES:
+                            raise HTTPException(409, "Thread has no approval checkpoint to resume")
+                        raise HTTPException(409, "Thread is in an incomplete non-resumable state")
+                elif not is_waiting_human_review(snap) and not is_pending_approval_handoff_gap(snap):
                     raise HTTPException(409, "Thread is not waiting at a human approval checkpoint")
 
                 deadline = time.monotonic() + float(getattr(cfg, "AGENT_RUN_TIMEOUT", 120))
@@ -399,6 +478,10 @@ def graph_router(admission, safe_error) -> APIRouter:
                 with admission.slot(), _execution_contexts(
                     runtime, identity.owner_id, session_id, request.thread_id, operation_key, deadline,
                 ):
+                    if is_pending_approval_handoff_gap(snap):
+                        snap = runtime.advance_pending_approval_handoff(request.thread_id)
+                        if not is_waiting_human_review(snap):
+                            raise HTTPException(409, "Thread is not waiting at a human approval checkpoint")
                     final_values = runtime.resume(request.thread_id, decision=request.decision, note=request.note)
                 resolved = _effective_resolved_decision(final_values)
                 if resolved and resolved != request.decision:

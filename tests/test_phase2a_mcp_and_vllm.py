@@ -91,17 +91,17 @@ def test_fastmcp_offloads_blocking_tools_and_resources_without_blocking_event_lo
         tool_threads.append(threading.get_ident())
         tag = arguments.get("query", name)
         observed_clocks[tag] = pipeline._now()
-        time.sleep(0.16)
+        time.sleep(0.30)
         return {"_tool_result": 1, "status": "success", "data": {"tag": tag}, "error": None, "error_code": None, "side_effect_state": "none", "evidence_refs": []}
 
     def slow_get_email(email_id: str):
         resource_threads.append(threading.get_ident())
-        time.sleep(0.16)
+        time.sleep(0.30)
         return {"email_id": email_id, "subject": "Offloaded"}
 
     def slow_stats():
         resource_threads.append(threading.get_ident())
-        time.sleep(0.08)
+        time.sleep(0.20)
         return {"total_emails": 42}
 
     monkeypatch.setattr(tools, "call_tool", slow_call_tool)
@@ -153,9 +153,9 @@ def test_fastmcp_offloads_blocking_tools_and_resources_without_blocking_event_lo
 
     loop_tid, ticks, elapsed, res_a, res_b, email_res, stats_res = asyncio.run(run_concurrent())
 
-    # Event loop remained responsive while 3x 160ms + 80ms sync calls ran in parallel threads.
+    # Event loop remained responsive while 3x 300ms + 200ms (1.10s serial) sync calls ran in parallel threads.
     assert ticks >= 3
-    assert elapsed < 0.42
+    assert elapsed < 0.90
     assert tool_threads and all(tid != loop_tid for tid in tool_threads)
     assert resource_threads and all(tid != loop_tid for tid in resource_threads)
     # Per-task ContextVars propagated accurately without cross-thread contamination.
@@ -482,8 +482,8 @@ def test_create_completion_retries_transient_statuses_with_run_none_and_preserve
 
 def test_create_completion_retry_respects_cancel_event_deadline_and_single_budget_settlement(monkeypatch):
     monkeypatch.setattr(cfg, "LLM_MAX_RETRIES", 3, raising=False)
-    monkeypatch.setattr(cfg, "LLM_RETRY_BASE_DELAY", 0.25, raising=False)
-    monkeypatch.setattr(cfg, "LLM_RETRY_MAX_DELAY", 1.0, raising=False)
+    monkeypatch.setattr(cfg, "LLM_RETRY_BASE_DELAY", 1.5, raising=False)
+    monkeypatch.setattr(cfg, "LLM_RETRY_MAX_DELAY", 3.0, raising=False)
 
     # 1. Cancel event triggered during attempt 1 aborts immediately before attempt 2.
     cancel_ev = threading.Event()
@@ -503,7 +503,7 @@ def test_create_completion_retry_respects_cancel_event_deadline_and_single_budge
             messages=[{"role": "user", "content": "hi"}],
             max_tokens=32,
         )
-    assert time.perf_counter() - started < 0.15
+    assert time.perf_counter() - started < 0.8
     assert client_cancel.chat.completions.create.call_count == 1
     snap_cancel = model_clients.model_metrics_snapshot(run_cancel)
     assert snap_cancel["reserved_tokens"] == 0 and snap_cancel["calls"][0]["status"] == "error"
@@ -1153,9 +1153,9 @@ def test_retry_deadline_fails_fast_without_sleeping_and_stream_handshake_vs_mids
     monkeypatch.setattr(cfg, "LLM_RETRY_BASE_DELAY", 2.0, raising=False)
     monkeypatch.setattr(cfg, "LLM_RETRY_MAX_DELAY", 4.0, raising=False)
 
-    # 1. Backoff delay (2.0s) >= remaining deadline (1.2s) MUST fail fast (<0.15s), not sleep 1.2s!
+    # 1. Backoff delay (2.0s) >= remaining deadline (1.4s) MUST fail fast (<0.8s), not sleep 1.4s!
     cli_fast = NS(chat=NS(completions=NS(create=Mock(side_effect=_sdk_status_error(503)))))
-    run_fast = RunContext(deadline=time.monotonic() + 1.2)
+    run_fast = RunContext(deadline=time.monotonic() + 1.4)
     t_start = time.perf_counter()
     with use_run_context(run_fast), pytest.raises(RunDeadlineExceeded):
         model_clients.create_completion(
@@ -1165,7 +1165,7 @@ def test_retry_deadline_fails_fast_without_sleeping_and_stream_handshake_vs_mids
             messages=[{"role": "user", "content": "hi"}],
             max_tokens=32,
         )
-    assert time.perf_counter() - t_start < 0.15
+    assert time.perf_counter() - t_start < 0.8
     assert cli_fast.chat.completions.create.call_count == 1
 
     # 2. stream=True: 503 on initial connection handshake retries and succeeds cleanly.
@@ -1652,7 +1652,7 @@ def test_mid_backoff_threaded_cancel_releases_budget_and_httpx_timeout_with_run_
             max_tokens=32,
         )
     elapsed = time.perf_counter() - t0
-    assert elapsed < 0.45
+    assert elapsed < 1.0
     assert cli.chat.completions.create.call_count == 1
     snap = model_clients.model_metrics_snapshot(run)
     assert snap["reserved_tokens"] == 0

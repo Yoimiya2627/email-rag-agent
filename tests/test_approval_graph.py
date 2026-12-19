@@ -113,6 +113,55 @@ def _parse_sse(raw_text: str) -> list[tuple[str, dict]]:
     return events
 
 
+def _asgi_stream_until_disconnect(payload: dict, should_disconnect) -> tuple[int, list[str]]:
+    """Drive FastAPI's raw ASGI 3.0 interface to trigger genuine mid-stream http.disconnect."""
+    import asyncio
+
+    async def _drive() -> tuple[int, list[str]]:
+        raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        request_sent = False
+        disconnect_ev = asyncio.Event()
+        status_code = 0
+        frames: list[str] = []
+
+        async def receive():
+            nonlocal request_sent
+            if not request_sent:
+                request_sent = True
+                return {"type": "http.request", "body": raw_body, "more_body": False}
+            await disconnect_ev.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+            elif message["type"] == "http.response.body":
+                chunk = (message.get("body") or b"").decode("utf-8")
+                if chunk:
+                    frames.append(chunk)
+                    if should_disconnect(chunk, frames):
+                        disconnect_ev.set()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/chat/graph/agent/stream",
+            "raw_path": b"/chat/graph/agent/stream",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json"), (b"host", b"127.0.0.1")],
+            "client": ("127.0.0.1", 50000),
+            "server": ("127.0.0.1", 8000),
+        }
+        await api.app(scope, receive, send)
+        return status_code, frames
+
+    return asyncio.run(_drive())
+
+
 def _send_email_args(**overrides) -> dict:
     base = {
         "to": ["alice@example.test"],
@@ -1112,20 +1161,20 @@ elif mode == "resume":
         def close(self):
             stream_closed.set()
 
+    slow = _SlowStream()
     deps_disc = ApprovalGraphDeps(
-        llm_client_factory=lambda: NS(chat=NS(completions=NS(create=lambda **kw: _SlowStream()))),
+        llm_client_factory=lambda: NS(chat=NS(completions=NS(create=lambda **kw: slow))),
         approval_store_path=work_dir / "a.sqlite3",
     )
-    with override_graph_deps(deps_disc), TestClient(api.app) as client:
-        with client.stream("POST", "/chat/graph/agent/stream", json={"query": "长文本", "thread_id": "t-disc"}) as resp:
-            assert resp.status_code == 200
-            seen = 0
-            for line in resp.iter_lines():
-                if line:
-                    seen += 1
-                if seen >= 6:
-                    break
+    with override_graph_deps(deps_disc), TestClient(api.app):
+        status_code, frames = _asgi_stream_until_disconnect(
+            {"query": "长文本", "thread_id": "t-disc"},
+            lambda _chunk, seen_frames: len(seen_frames) >= 3,
+        )
+        assert status_code == 200
+        assert len(frames) >= 3
         assert stream_closed.wait(timeout=3.0)
+        assert slow.i < 500
         deadline = time.monotonic() + 3.0
         while (len(_active_streams) > 0 or api.admission.active > 0) and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -1400,6 +1449,265 @@ def test_non_resolved_terminal_outcomes_and_standalone_runtime_guards(monkeypatc
         with pytest.raises(ValueError):
             rt.resume("t-cancel-prop", decision="approve")
         assert safe_ran == ["email_stats"]
+
+
+# ── 7. Pre-Phase-3 Hardening: Linux st_ctime_ns / Cold-Start Safety & Approval Handoff Gap
+
+
+def test_runtime_cache_survives_wal_checkpoint_ctime_mutation_and_concurrent_cold_start(monkeypatch, tmp_path):
+    import os
+    import threading
+    import time
+    import api.graph_routes as gr
+
+    work_dir = tmp_path / "wal_ctime_safety"
+    cp_path = work_dir / "cp.sqlite3"
+    approval_path = work_dir / "approvals.sqlite3"
+    monkeypatch.setattr(cfg, "GRAPH_CHECKPOINT_PATH", str(cp_path))
+    monkeypatch.setattr(cfg, "APPROVAL_STORE_PATH", str(approval_path))
+    monkeypatch.setattr(cfg, "WARMUP_ON_START", False)
+    monkeypatch.setattr(cfg, "MAIL_SCHEDULER_ENABLED", False)
+    monkeypatch.setattr(cfg, "CHROMA_PERSIST_DIR", str(work_dir / "chroma"))
+
+    close_graph_runtime()
+    build_count = 0
+    build_count_lock = threading.Lock()
+    orig_build = gr.build_approval_graph
+
+    def _counting_build(*args, **kwargs):
+        nonlocal build_count
+        with build_count_lock:
+            build_count += 1
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(gr, "build_approval_graph", _counting_build)
+
+    llm = _ScriptedLLM([lambda: _text_stream(["ok"]) for _ in range(16)])
+    deps = ApprovalGraphDeps(llm_client_factory=lambda: llm, approval_store_path=approval_path)
+
+    with override_graph_deps(deps):
+        build_count = 0
+        # 1. Concurrent cold-start before cp.sqlite3 exists: all threads share 1 live runtime, 0 premature closes.
+        barrier = threading.Barrier(8)
+        cold_runtimes: list = []
+        cold_errors: list[BaseException] = []
+        cold_lock = threading.Lock()
+
+        def _cold_worker(idx: int):
+            try:
+                barrier.wait(timeout=5.0)
+                with gr._borrow_graph_runtime_ctx() as rt:
+                    rt.conn.execute("SELECT 1").fetchone()
+                    time.sleep(0.01)
+                    assert rt._closed is False
+                    with cold_lock:
+                        cold_runtimes.append(rt)
+            except BaseException as exc:
+                with cold_lock:
+                    cold_errors.append(exc)
+
+        threads = [threading.Thread(target=_cold_worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+
+        assert cold_errors == []
+        assert len(cold_runtimes) == 8
+        first_rt = cold_runtimes[0]
+        assert all(rt is first_rt for rt in cold_runtimes)
+        assert build_count == 1
+        assert first_rt._closed is False and first_rt._refs == 0
+
+        # 2. Simulate Linux st_ctime_ns / st_mtime_ns advancing on main DB write(2) & PRAGMA wal_checkpoint(TRUNCATE)
+        #    while (st_dev, st_ino) remain identical -> same instance reused, 0 closed-DB errors under concurrency.
+        real_os_stat = os.stat
+        fake_ctime_bump = [0]
+
+        class _CtimeMutatedStat:
+            def __init__(self, st, bump: int):
+                self._st = st
+                self.st_dev = st.st_dev
+                self.st_ino = st.st_ino
+                self.st_ctime_ns = st.st_ctime_ns + bump
+                self.st_mtime_ns = st.st_mtime_ns + bump
+
+            def __getattr__(self, name: str):
+                return getattr(self._st, name)
+
+        def _linux_like_stat(target, *a, **kw):
+            st = real_os_stat(target, *a, **kw)
+            try:
+                if Path(target).resolve() == cp_path.resolve():
+                    return _CtimeMutatedStat(st, fake_ctime_bump[0])
+            except Exception:
+                pass
+            return st
+
+        monkeypatch.setattr(gr.os, "stat", _linux_like_stat)
+
+        wal_errors: list[BaseException] = []
+        seen_rts: list = []
+        wal_barrier = threading.Barrier(6)
+
+        def _concurrent_writer_and_getter(idx: int):
+            try:
+                wal_barrier.wait(timeout=5.0)
+                for step in range(5):
+                    fake_ctime_bump[0] += 1_000_000 * (idx + 1)
+                    with gr._borrow_graph_runtime_ctx() as rt:
+                        seen_rts.append(rt)
+                        if idx == 0 and step == 2:
+                            list(rt.stream_start("ping", thread_id=f"t-wal-{idx}-{step}"))
+                            with rt.checkpointer.lock:
+                                rt.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                            os.utime(cp_path, None)
+                        else:
+                            with rt.checkpointer.lock:
+                                rt.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                        assert rt._closed is False
+            except BaseException as exc:
+                wal_errors.append(exc)
+
+        w_threads = [threading.Thread(target=_concurrent_writer_and_getter, args=(i,)) for i in range(6)]
+        for t in w_threads:
+            t.start()
+        for t in w_threads:
+            t.join(timeout=10.0)
+
+        assert wal_errors == []
+        assert all(rt is first_rt for rt in seen_rts)
+        assert first_rt._closed is False
+        assert build_count == 1
+
+        # 3. Deferred close while an in-flight borrower holds first_rt: path rotation does NOT close active conn mid-flight.
+        monkeypatch.setattr(gr.os, "stat", real_os_stat)
+        with first_rt.borrow():
+            assert first_rt._refs == 1
+            cp_path_2 = work_dir / "cp_rotated.sqlite3"
+            monkeypatch.setattr(cfg, "GRAPH_CHECKPOINT_PATH", str(cp_path_2))
+            second_rt = get_graph_runtime()
+            assert second_rt is not first_rt
+            # first_rt was evicted while borrowed -> _close_pending=True, but conn is still alive!
+            assert first_rt._close_pending is True
+            assert first_rt._closed is False
+            assert first_rt.conn.execute("SELECT 1").fetchone()[0] == 1
+        # Upon exiting borrow(), _refs hits 0 and underlying SQLite connection closes immediately.
+        assert first_rt._refs == 0
+        assert first_rt._closed is True
+
+        close_graph_runtime()
+        assert second_rt._closed is True
+
+    # Windows NTFS handle verification: entire directory removes cleanly with 0 WinError 32.
+    shutil.rmtree(work_dir)
+    assert not work_dir.exists()
+
+
+def test_prepare_approval_sse_disconnect_and_sigkill_gap_resume_safely_or_fail_closed_409(monkeypatch, tmp_path):
+    import time
+    from api.graph_routes import _active_streams
+    work_dir = tmp_path / "handoff_gap"
+    cp_path = work_dir / "cp.sqlite3"
+    approval_path = work_dir / "approvals.sqlite3"
+    monkeypatch.setattr(cfg, "GRAPH_CHECKPOINT_PATH", str(cp_path))
+    monkeypatch.setattr(cfg, "APPROVAL_STORE_PATH", str(approval_path))
+    monkeypatch.setattr(cfg, "MAIL_PROVIDER", "simulated")
+    monkeypatch.setattr(cfg, "WARMUP_ON_START", False)
+    monkeypatch.setattr(cfg, "MAIL_SCHEDULER_ENABLED", False)
+    monkeypatch.setattr(cfg, "CHROMA_PERSIST_DIR", str(work_dir / "chroma"))
+
+    provider = _CountingProvider()
+    llm = _ScriptedLLM(
+        [
+            lambda: _tool_stream([("s-disc", "send_email", _send_email_args(subject="Disconnect at tool_end"))]),
+            lambda: _tool_stream([("s-kill", "send_email", _send_email_args(subject="SIGKILL gap"))]),
+            lambda: _text_stream(["Part1 ", "Part2 ", "Part3"]),
+        ]
+    )
+    deps = ApprovalGraphDeps(
+        llm_client_factory=lambda: llm,
+        approval_store_path=approval_path,
+        mail_provider_factory=lambda: provider,
+    )
+
+    with override_graph_deps(deps), TestClient(api.app) as client:
+        # (a) Client disconnects immediately upon receiving prepare_approval's tool_end SSE frame
+        #     (before approval_required / done are sent). Zero-LLM handoff drains to interrupt(), and /resume executes once.
+        disc_status, disc_frames = _asgi_stream_until_disconnect(
+            {"query": "发送审批邮件", "thread_id": "t-disc-tool-end"},
+            lambda chunk, _all: "event: tool_end" in chunk and '"send_email"' in chunk,
+        )
+        assert disc_status == 200
+        assert any("event: tool_end" in f for f in disc_frames)
+        assert not any("event: approval_required" in f for f in disc_frames)
+
+        # Wait briefly for background producer thread to finish zero-LLM handoff drain and release thread lock.
+        deadline = time.monotonic() + 3.0
+        while len(_active_streams) > 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        r_disc = client.post("/chat/graph/agent/resume", json={"thread_id": "t-disc-tool-end", "decision": "approve"})
+        assert r_disc.status_code == 200, r_disc.text
+        body_disc = r_disc.json()
+        assert body_disc["status"] == "completed"
+        assert body_disc["approval_status"] == "approved"
+        assert body_disc["idempotent_replay"] is False
+        assert len(provider.calls) == 1
+
+        # Subsequent replay is strictly idempotent (idempotent_replay=True, 0 extra sends).
+        r_disc_2 = client.post("/chat/graph/agent/resume", json={"thread_id": "t-disc-tool-end", "decision": "approve"})
+        assert r_disc_2.status_code == 200
+        assert r_disc_2.json()["idempotent_replay"] is True
+        assert len(provider.calls) == 1
+
+        # (b) Simulate SIGKILL / crash right between prepare_approval write and human_review interrupt():
+        #     checkpoint sits at snap.next == (), status == 'running', approval_id non-empty, approval_status == 'pending'.
+        rt = get_graph_runtime()
+        raw_iter = rt.stream_start("发送第二封审批邮件", thread_id="t-sigkill-gap", owner_id="local")
+        for mode, chunk in raw_iter:
+            if mode == "updates" and isinstance(chunk, dict) and "prepare_approval" in chunk:
+                raw_iter.close()
+                break
+        gap_snap = rt.get_state("t-sigkill-gap")
+        assert gap_snap.next == ()
+        assert gap_snap.values["status"] == "running"
+        assert gap_snap.values["approval_id"]
+        assert gap_snap.values["approval_status"] == "pending"
+
+        llm_calls_before = len(llm.calls)
+        r_gap = client.post("/chat/graph/agent/resume", json={"thread_id": "t-sigkill-gap", "decision": "approve"})
+        assert r_gap.status_code == 200, r_gap.text
+        body_gap = r_gap.json()
+        assert body_gap["status"] == "completed"
+        assert body_gap["approval_status"] == "approved"
+        assert body_gap["idempotent_replay"] is False
+        assert len(provider.calls) == 2
+        assert len(llm.calls) == llm_calls_before  # 0 extra LLM calls during recovery!
+
+        # (c) Fail-closed 409 on unrecoverable intermediate states (NEVER return false 200):
+        #     Case c1: status='running' without pending approval (e.g., interrupted mid-plan).
+        cfg_plan_dead = rt.config_for("t-running-no-approval")
+        st_plan_dead = rt.initial_state("未完成回答", thread_id="t-running-no-approval", owner_id="local")
+        rt.graph.update_state(cfg_plan_dead, st_plan_dead, as_node="finalize")
+        assert rt.get_state("t-running-no-approval").next == ()
+        assert rt.get_state("t-running-no-approval").values["status"] == "running"
+        r_dead_1 = client.post("/chat/graph/agent/resume", json={"thread_id": "t-running-no-approval", "decision": "approve"})
+        assert r_dead_1.status_code == 409
+
+        #     Case c2: corrupted dead checkpoint with next==(), status='running', approval_id set, approval_status='pending',
+        #     but NO pending prepare_approval writes to advance into human_review -> advance fails closed with 409!
+        cfg_corrupt = rt.config_for("t-corrupt-pending")
+        st_corrupt = rt.initial_state("损坏状态", thread_id="t-corrupt-pending", owner_id="local")
+        st_corrupt.update(status="running", approval_id="aid-corrupt", approval_status="pending")
+        rt.graph.update_state(cfg_corrupt, st_corrupt, as_node="finalize")
+        assert rt.get_state("t-corrupt-pending").next == ()
+        r_dead_2 = client.post("/chat/graph/agent/resume", json={"thread_id": "t-corrupt-pending", "decision": "approve"})
+        assert r_dead_2.status_code == 409
+        assert len(provider.calls) == 2
+
+    shutil.rmtree(work_dir)
+    assert not work_dir.exists()
 
 
 

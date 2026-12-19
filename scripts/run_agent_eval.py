@@ -31,7 +31,7 @@ from typing import Any, Dict, List
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from openai import OpenAI
+from openai import APIStatusError, OpenAI
 
 from agents.evalops import classify_eval_record, events_by_trace_id, build_eval_report
 from agents.tracing import load_events, AgentTraceRecorder
@@ -90,6 +90,9 @@ _JUDGE_PROMPT = """你是 AI agent 评测专家。判断 agent 是否成功完�
 评判标准：success=1 表示回答切题、确实完成了任务；success=0 表示答非所问、
 跑偏、信息明显错误或未完成。只返回 JSON，例如：{{"success": 1, "reason": "简短理由"}}"""
 
+_JUDGE_TRANSIENT_STATUSES = frozenset({429, 502, 503, 504})
+_JUDGE_RETRY_DELAYS = (0.5, 1.5)
+
 
 def judge_success(client: OpenAI, task: str, answer: str, *, success_criteria="", execution=None, sources=None) -> Dict[str, Any]:
     """LLM-as-judge: did the agent complete the task? Returns {success, reason}."""
@@ -137,13 +140,26 @@ def judge_success(client: OpenAI, task: str, answer: str, *, success_criteria=""
         # The evaluator keeps its own strict timeout and input budget.
         _apply_deepseek_thinking(bounded, request)
         error_code = 'judge_provider_error'
-        try:
-            resp = bounded.chat.completions.create(**request)
-        except Exception as exc:
-            provider_error = provider_error_from_sdk(exc, stage='judge')
-            if provider_error is not None:
-                raise provider_error from None
-            raise
+        resp = None
+        for attempt in range(len(_JUDGE_RETRY_DELAYS) + 1):
+            try:
+                resp = bounded.chat.completions.create(**request)
+                break
+            except Exception as exc:
+                is_transient = (
+                    isinstance(exc, APIStatusError)
+                    and type(getattr(exc, 'status_code', None)) is int
+                    and exc.status_code in _JUDGE_TRANSIENT_STATUSES
+                )
+                if is_transient and attempt < len(_JUDGE_RETRY_DELAYS):
+                    delay = _JUDGE_RETRY_DELAYS[attempt]
+                    if time.perf_counter() - started + delay < timeout:
+                        time.sleep(delay)
+                        continue
+                provider_error = provider_error_from_sdk(exc, stage='judge')
+                if provider_error is not None:
+                    raise provider_error from None
+                raise
         if time.perf_counter() - started > timeout:
             error_code = 'judge_timeout'
             raise TimeoutError('judge exceeded total call budget')

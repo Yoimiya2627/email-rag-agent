@@ -28,4 +28,14 @@ jobs:
       - if: matrix.profile == 'storage'
         run: python -m pip install -r requirements-test-storage.txt
       - run: python -m pip check
+      - if: matrix.profile == 'storage'
+        run: python -c "import langgraph, langgraph.checkpoint.sqlite"
+      - if: matrix.profile == 'storage'
+        run: >-
+          python -c "import re, subprocess, sys;
+          p = subprocess.run([sys.executable, '-B', 'scripts/offline_tests.py', 'tests/test_approval_graph.py', '-v'],
+          text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT);
+          sys.stdout.write(p.stdout);
+          ok = p.returncode == 0 and bool(re.search(r'\b\d+\s+passed\b', p.stdout)) and not re.search(r'\b(\d+\s+skipped|SKIPPED)\b', p.stdout);
+          raise SystemExit(0 if ok else (p.returncode or 1))"
       - run: python scripts/offline_tests.py tests/ -q

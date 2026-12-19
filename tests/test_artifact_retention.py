@@ -162,3 +162,107 @@ def test_file_budget_stops_directory_iterator_before_materializing_all_entries(t
     with pytest.raises(ValueError, match="file/byte budget"):
         plan_retention(root, "backup", before=time.time() - 100, service_stopped=True, max_files=1)
     assert visited == [0, 1]
+
+
+def _make_full_eval_run(run_dir: Path, eval_owner: str, *, session_owner: str | None = None, tool_owner: str | None = None):
+    from api.sessions import SessionStore
+    from core.tool_results import ToolResultStore
+
+    run_dir.mkdir(parents=True)
+    report = {
+        "schema_version": 2,
+        "summary": {"n_tasks": 1},
+        "records": [{"id": "case-1", "evaluation_owner": eval_owner}],
+        "provenance": {
+            "created_at": datetime.fromtimestamp(time.time() - 2000, timezone.utc).isoformat(),
+            "evaluation_owner": eval_owner,
+            "run_dir": str(run_dir.resolve()),
+        },
+    }
+    (run_dir / "agent_eval.json").write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+    (run_dir / "records.jsonl").write_text(
+        json.dumps({"id": "case-1", "evaluation_owner": eval_owner}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (run_dir / "trace.jsonl").write_text('{"event":"agent_start"}\n', encoding="utf-8")
+
+    sessions = SessionStore(path=run_dir / "sessions.sqlite3")
+    try:
+        sessions.record_current_request(eval_owner, "eval:sess-1", text="查询测试", request_id="eval:req-1")
+        if session_owner is not None:
+            sessions.record_current_request(session_owner, "foreign:sess", text="污染会话", request_id="foreign:req")
+    finally:
+        sessions.repository.close()
+
+    tool_store = ToolResultStore(run_dir / "tool_results.sqlite3")
+    try:
+        tool_store.put(
+            owner=eval_owner,
+            session="eval:sess-1",
+            run="run-1",
+            call_id="call-1",
+            epoch=0,
+            tool="email_stats",
+            argument_hash="a" * 64,
+            value={"total_emails": 5},
+        )
+        if tool_owner is not None:
+            tool_store.put(
+                owner=tool_owner,
+                session="foreign:sess",
+                run="run-2",
+                call_id="call-2",
+                epoch=0,
+                tool="email_stats",
+                argument_hash="b" * 64,
+                value={"total_emails": 9},
+            )
+    finally:
+        tool_store.close()
+
+    age_tree(run_dir)
+
+
+def test_eval_retention_accepts_isolated_sessions_tool_results_and_records_but_rejects_foreign_owners(tmp_path):
+    root = tmp_path / "eval_retention_owners"
+
+    # 1. Clean isolated run with sessions.sqlite3 + tool_results.sqlite3 + records.jsonl is eligible.
+    clean_run = root / "run-clean"
+    _make_full_eval_run(clean_run, "eval:clean123")
+
+    # 2. sessions.sqlite3 contaminated with non-evaluation owner -> fail-closed 'unknown'.
+    bad_sessions_run = root / "run-bad-sessions"
+    _make_full_eval_run(bad_sessions_run, "eval:sess123", session_owner="local")
+
+    # 3. tool_results.sqlite3 contaminated with non-evaluation owner -> fail-closed 'unknown'.
+    bad_tools_run = root / "run-bad-tools"
+    _make_full_eval_run(bad_tools_run, "eval:tool123", tool_owner="local")
+
+    # 4. Corrupted SQLite DB or malformed records.jsonl -> fail-closed 'unknown' (never crashes sibling planning).
+    corrupt_db_run = root / "run-corrupt-db"
+    _make_full_eval_run(corrupt_db_run, "eval:corrupt123")
+    (corrupt_db_run / "sessions.sqlite3").write_bytes(b"not-a-sqlite-database")
+    age_tree(corrupt_db_run)
+
+    bad_records_run = root / "run-bad-records"
+    _make_full_eval_run(bad_records_run, "eval:records123")
+    (bad_records_run / "records.jsonl").write_text('{"id":"x","evaluation_owner":"local"}\n', encoding="utf-8")
+    age_tree(bad_records_run)
+
+    plan = plan_retention(root, "eval", before=time.time() - 100, service_stopped=True)
+    by_name = {d["path"]: d["status"] for d in plan["decisions"]}
+    assert by_name == {
+        "run-bad-records": "unknown",
+        "run-bad-sessions": "unknown",
+        "run-bad-tools": "unknown",
+        "run-clean": "eligible",
+        "run-corrupt-db": "unknown",
+    }
+
+    applied = apply_retention(plan, root=root, service_stopped=True)
+    assert applied["removed_directories"] == ["run-clean"]
+    assert not clean_run.exists()
+    assert bad_sessions_run.exists()
+    assert bad_tools_run.exists()
+    assert corrupt_db_run.exists()
+    assert bad_records_run.exists()

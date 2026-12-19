@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import sqlite3
 import time
 import uuid
 
@@ -30,6 +31,40 @@ def _json(path, maximum=64 * 1024**2):
     if not path.is_file() or path.stat().st_size > maximum:
         raise ValueError("Metadata exceeds its read budget")
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _validate_jsonl(path, *, expected_owner=None, maximum=64 * 1024**2):
+    path = reject_links(path)
+    if not path.is_file() or path.stat().st_size > maximum:
+        raise ValueError("JSONL artifact exceeds its read budget")
+    with path.open("r", encoding="utf-8") as handle:
+        for raw_line in handle:
+            line = raw_line.strip()
+            if not line:
+                continue
+            item = json.loads(line)
+            if not isinstance(item, dict):
+                raise ValueError("JSONL entry must be a JSON object")
+            if expected_owner is not None and "evaluation_owner" in item and item["evaluation_owner"] != expected_owner:
+                raise ValueError("Evaluation journal contains non-evaluation record")
+
+
+_EVAL_SESSION_OWNER_TABLES = (
+    "sessions",
+    "session_turns",
+    "task_facts",
+    "turn_evidence",
+    "session_epochs",
+    "context_turn_tasks",
+    "candidate_attempts",
+    "context_event_changes",
+    "context_tasks",
+    "context_facts",
+    "context_events",
+    "semantic_summaries",
+    "summary_attempts",
+    "history_documents",
+)
 
 
 def _root(path):
@@ -111,7 +146,11 @@ def _backup(directory, rows, budgets):
 
 def _evaluation(directory, rows):
     names = {row["path"] for row in rows}
-    allowed = all(name in {"agent_eval.json", "approvals.sqlite3"} or re.fullmatch(r"trace\.jsonl(?:\.\d+)?", name) for name in names)
+    allowed = all(
+        name in {"agent_eval.json", "approvals.sqlite3", "sessions.sqlite3", "tool_results.sqlite3", "records.jsonl"}
+        or re.fullmatch(r"trace\.jsonl(?:\.\d+)?", name)
+        for name in names
+    )
     if "agent_eval.json" not in names or not allowed:
         raise ValueError("Evaluation directory has unrecognized members")
     report = _json(directory / "agent_eval.json")
@@ -122,12 +161,31 @@ def _evaluation(directory, rows):
             or not provenance["evaluation_owner"].startswith("eval:")
             or Path(provenance.get("run_dir", "")).resolve() != directory):
         raise ValueError("Not a complete isolated agent evaluation directory")
+    eval_owner = provenance["evaluation_owner"]
+    if "records.jsonl" in names:
+        _validate_jsonl(directory / "records.jsonl", expected_owner=eval_owner)
     if "approvals.sqlite3" in names:
         with closing(_open(directory / "approvals.sqlite3", readonly=True, snapshot=True)) as db:
             _validate(db, "approvals")
-            owners = {row[0] for row in db.execute("SELECT DISTINCT owner_id FROM approvals")}
-            if owners - {provenance["evaluation_owner"]}:
-                raise ValueError("Evaluation directory contains non-evaluation approvals")
+            for table in ("approvals", "approval_reconciliations"):
+                owners = {row[0] for row in db.execute(f"SELECT DISTINCT owner_id FROM {table}")}
+                if owners - {eval_owner}:
+                    raise ValueError("Evaluation directory contains non-evaluation approvals")
+    if "sessions.sqlite3" in names:
+        with closing(_open(directory / "sessions.sqlite3", readonly=True, snapshot=True)) as db:
+            _validate(db, "sessions")
+            existing_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table in _EVAL_SESSION_OWNER_TABLES:
+                if table in TABLES["sessions"] or table in existing_tables:
+                    owners = {row[0] for row in db.execute(f"SELECT DISTINCT owner_id FROM {table}")}
+                    if owners - {eval_owner}:
+                        raise ValueError("Evaluation directory contains non-evaluation sessions")
+    if "tool_results.sqlite3" in names:
+        with closing(_open(directory / "tool_results.sqlite3", readonly=True, snapshot=True)) as db:
+            _validate(db, "tool_results")
+            owners = {row[0] for row in db.execute("SELECT DISTINCT owner FROM tool_results")}
+            if owners - {eval_owner}:
+                raise ValueError("Evaluation directory contains non-evaluation tool results")
     return _timestamp(provenance["created_at"])
 
 
@@ -169,7 +227,7 @@ def plan_retention(root, kind, *, before, service_stopped=False, reference_manif
                     created = _backup(directory, rows, budgets) if kind == "backup" else _evaluation(directory, rows)
                     old = created < before and all(row["mtime_ns"] < before * 1_000_000_000 for row in rows)
                     decision.update(status="eligible" if old else "keep", reason="verified_expired_complete_directory" if old else "not_expired_or_recently_modified")
-                except (ValueError, TypeError, KeyError, OSError, AttributeError) as exc:
+                except (ValueError, TypeError, KeyError, OSError, AttributeError, sqlite3.Error) as exc:
                     decision.update(reason="validation_failed_" + type(exc).__name__)
             decisions.append(decision)
     elif kind == "raw":
