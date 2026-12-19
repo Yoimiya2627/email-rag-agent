@@ -178,3 +178,57 @@ def test_judge_retries_transient_429_and_fails_immediately_on_400(monkeypatch):
     assert res_400['scoring_error_code'] == 'judge_provider_error'
     assert create_400.call_count == 1
     assert sleeps == []
+
+
+def test_judge_exhausts_transient_429_and_shrinks_retry_timeout_budget(monkeypatch):
+    monkeypatch.setattr(evaluation.cfg, 'EVAL_JUDGE_TIMEOUT_SECONDS', 10.0, raising=False)
+    now = [100.0]
+    sleeps: list[float] = []
+    seen_timeouts: list[float] = []
+
+    monkeypatch.setattr(evaluation.time, 'perf_counter', lambda: now[0])
+
+    def _fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(evaluation.time, 'sleep', _fake_sleep)
+
+    def _slow_429(**kwargs):
+        seen_timeouts.append(kwargs['timeout'])
+        now[0] += 2.0
+        raise sdk_failure(429)
+
+    create_429 = Mock(side_effect=_slow_429)
+    res = evaluation.judge_success(NS(chat=NS(completions=NS(create=create_429))), 'task', 'answer')
+    assert create_429.call_count == 3
+    assert sleeps == [0.5, 1.5]
+    assert seen_timeouts == pytest.approx([10.0, 7.5, 4.0])
+    assert res['success'] == 0
+    assert res['scoring_status'] == 'error'
+    assert res['scoring_error_code'] == 'judge_provider_error'
+    assert res['provider_http_status'] is None
+
+    # If remaining budget hits <= 0 before the retry fires (e.g. slow 503 + oversleep), fail with judge_timeout without retrying.
+    monkeypatch.setattr(evaluation.cfg, 'EVAL_JUDGE_TIMEOUT_SECONDS', 5.0, raising=False)
+    now[0] = 200.0
+    sleeps.clear()
+
+    def _oversleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += 1.2
+
+    monkeypatch.setattr(evaluation.time, 'sleep', _oversleep)
+
+    def _slow_503(**kwargs):
+        now[0] += 4.0
+        raise sdk_failure(503)
+
+    create_503 = Mock(side_effect=_slow_503)
+    res_to = evaluation.judge_success(NS(chat=NS(completions=NS(create=create_503))), 'task', 'answer')
+    assert create_503.call_count == 1
+    assert sleeps == [0.5]
+    assert res_to['success'] == 0
+    assert res_to['scoring_status'] == 'error'
+    assert res_to['scoring_error_code'] == 'judge_timeout'
+    assert res_to['error_type'] == 'TimeoutError'

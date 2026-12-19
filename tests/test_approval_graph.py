@@ -1522,7 +1522,9 @@ def test_runtime_cache_survives_wal_checkpoint_ctime_mutation_and_concurrent_col
         # 2. Simulate Linux st_ctime_ns / st_mtime_ns advancing on main DB write(2) & PRAGMA wal_checkpoint(TRUNCATE)
         #    while (st_dev, st_ino) remain identical -> same instance reused, 0 closed-DB errors under concurrency.
         real_os_stat = os.stat
+        cp_resolved_norm = os.path.normcase(str(cp_path.resolve()))
         fake_ctime_bump = [0]
+        stat_mutated_hits = [0]
 
         class _CtimeMutatedStat:
             def __init__(self, st, bump: int):
@@ -1538,7 +1540,8 @@ def test_runtime_cache_survives_wal_checkpoint_ctime_mutation_and_concurrent_col
         def _linux_like_stat(target, *a, **kw):
             st = real_os_stat(target, *a, **kw)
             try:
-                if Path(target).resolve() == cp_path.resolve():
+                if os.path.normcase(os.path.abspath(os.fspath(target))) == cp_resolved_norm:
+                    stat_mutated_hits[0] += 1
                     return _CtimeMutatedStat(st, fake_ctime_bump[0])
             except Exception:
                 pass
@@ -1574,8 +1577,11 @@ def test_runtime_cache_survives_wal_checkpoint_ctime_mutation_and_concurrent_col
             t.start()
         for t in w_threads:
             t.join(timeout=10.0)
+            assert not t.is_alive()
 
         assert wal_errors == []
+        assert stat_mutated_hits[0] >= 30
+        assert len(seen_rts) == 30
         assert all(rt is first_rt for rt in seen_rts)
         assert first_rt._closed is False
         assert build_count == 1
@@ -1606,6 +1612,7 @@ def test_runtime_cache_survives_wal_checkpoint_ctime_mutation_and_concurrent_col
 
 def test_prepare_approval_sse_disconnect_and_sigkill_gap_resume_safely_or_fail_closed_409(monkeypatch, tmp_path):
     import time
+    from agents.approval_graph import is_pending_approval_handoff_gap, is_waiting_human_review
     from api.graph_routes import _active_streams
     work_dir = tmp_path / "handoff_gap"
     cp_path = work_dir / "cp.sqlite3"
@@ -1622,7 +1629,8 @@ def test_prepare_approval_sse_disconnect_and_sigkill_gap_resume_safely_or_fail_c
         [
             lambda: _tool_stream([("s-disc", "send_email", _send_email_args(subject="Disconnect at tool_end"))]),
             lambda: _tool_stream([("s-kill", "send_email", _send_email_args(subject="SIGKILL gap"))]),
-            lambda: _text_stream(["Part1 ", "Part2 ", "Part3"]),
+            lambda: _tool_stream([("s-standalone", "send_email", _send_email_args(subject="Standalone gap"))]),
+            lambda: _tool_stream([("s-ib", "send_email", _send_email_args(subject="Interrupt before human_review"))]),
         ]
     )
     deps = ApprovalGraphDeps(
@@ -1642,10 +1650,12 @@ def test_prepare_approval_sse_disconnect_and_sigkill_gap_resume_safely_or_fail_c
         assert any("event: tool_end" in f for f in disc_frames)
         assert not any("event: approval_required" in f for f in disc_frames)
 
-        # Wait briefly for background producer thread to finish zero-LLM handoff drain and release thread lock.
+        # Wait explicitly for background producer thread to exit and verify it actually reached human_review interrupt().
         deadline = time.monotonic() + 3.0
         while len(_active_streams) > 0 and time.monotonic() < deadline:
             time.sleep(0.01)
+        assert len(_active_streams) == 0
+        assert is_waiting_human_review(get_graph_runtime().get_state("t-disc-tool-end")) is True
 
         r_disc = client.post("/chat/graph/agent/resume", json={"thread_id": "t-disc-tool-end", "decision": "approve"})
         assert r_disc.status_code == 200, r_disc.text
@@ -1674,6 +1684,7 @@ def test_prepare_approval_sse_disconnect_and_sigkill_gap_resume_safely_or_fail_c
         assert gap_snap.values["status"] == "running"
         assert gap_snap.values["approval_id"]
         assert gap_snap.values["approval_status"] == "pending"
+        assert is_pending_approval_handoff_gap(gap_snap) is True
 
         llm_calls_before = len(llm.calls)
         r_gap = client.post("/chat/graph/agent/resume", json={"thread_id": "t-sigkill-gap", "decision": "approve"})
@@ -1684,6 +1695,33 @@ def test_prepare_approval_sse_disconnect_and_sigkill_gap_resume_safely_or_fail_c
         assert body_gap["idempotent_replay"] is False
         assert len(provider.calls) == 2
         assert len(llm.calls) == llm_calls_before  # 0 extra LLM calls during recovery!
+
+        # (b2) Standalone rt.resume() advances both nxt==() (prepare_approval) and nxt==("human_review",) handoff gaps.
+        raw_iter_sa = rt.stream_start("发送第三封审批邮件", thread_id="t-standalone-gap", owner_id="local")
+        for mode, chunk in raw_iter_sa:
+            if mode == "updates" and isinstance(chunk, dict) and "prepare_approval" in chunk:
+                raw_iter_sa.close()
+                break
+        sa_snap = rt.get_state("t-standalone-gap")
+        assert is_pending_approval_handoff_gap(sa_snap) is True
+        assert is_waiting_human_review(sa_snap) is False
+        llm_calls_sa = len(llm.calls)
+        out_sa = rt.resume("t-standalone-gap", decision="approve")
+        assert out_sa["status"] == "completed"
+        assert out_sa["approval_status"] == "approved"
+        assert len(provider.calls) == 3
+        assert len(llm.calls) == llm_calls_sa
+
+        st_ib = rt.initial_state("发送第四封审批邮件", thread_id="t-ib-gap", owner_id="local")
+        list(rt.graph.stream(st_ib, rt.config_for("t-ib-gap"), interrupt_before=["human_review"]))
+        ib_snap = rt.get_state("t-ib-gap")
+        assert ib_snap.next == ("human_review",)
+        assert is_waiting_human_review(ib_snap) is False
+        assert is_pending_approval_handoff_gap(ib_snap) is True
+        out_ib = rt.resume("t-ib-gap", decision="approve")
+        assert out_ib["status"] == "completed"
+        assert out_ib["approval_status"] == "approved"
+        assert len(provider.calls) == 4
 
         # (c) Fail-closed 409 on unrecoverable intermediate states (NEVER return false 200):
         #     Case c1: status='running' without pending approval (e.g., interrupted mid-plan).
@@ -1702,9 +1740,458 @@ def test_prepare_approval_sse_disconnect_and_sigkill_gap_resume_safely_or_fail_c
         st_corrupt.update(status="running", approval_id="aid-corrupt", approval_status="pending")
         rt.graph.update_state(cfg_corrupt, st_corrupt, as_node="finalize")
         assert rt.get_state("t-corrupt-pending").next == ()
+        assert is_pending_approval_handoff_gap(rt.get_state("t-corrupt-pending")) is False
         r_dead_2 = client.post("/chat/graph/agent/resume", json={"thread_id": "t-corrupt-pending", "decision": "approve"})
         assert r_dead_2.status_code == 409
-        assert len(provider.calls) == 2
+        assert len(provider.calls) == 4
+
+    shutil.rmtree(work_dir)
+    assert not work_dir.exists()
+
+
+# ── 8. Pre-Phase-3 Audit Fixes: Error-Task Replay Guard, Refcount/GC & Close/Cache Races
+
+
+def test_errored_human_review_never_replays_approve_on_reject_and_store_open_failure_fails_closed(monkeypatch, tmp_path):
+    import agents.approval_graph as ag
+
+    work_dir = tmp_path / "p0_1_errored_human_review"
+    cp_path = work_dir / "cp.sqlite3"
+    approval_path = work_dir / "approvals.sqlite3"
+    monkeypatch.setattr(cfg, "GRAPH_CHECKPOINT_PATH", str(cp_path))
+    monkeypatch.setattr(cfg, "APPROVAL_STORE_PATH", str(approval_path))
+    monkeypatch.setattr(cfg, "MAIL_PROVIDER", "simulated")
+    monkeypatch.setattr(cfg, "WARMUP_ON_START", False)
+    monkeypatch.setattr(cfg, "MAIL_SCHEDULER_ENABLED", False)
+    monkeypatch.setattr(cfg, "CHROMA_PERSIST_DIR", str(work_dir / "chroma"))
+
+    # Part A: Reproduce an errored human_review checkpoint after receiving Command(resume={"decision": "approve"})
+    # that writes (__resume__, ...) and (__error__, ...) to SQLite writes. Subsequent reject via HTTP or rt.resume()
+    # MUST NOT treat it as a handoff gap or replay the stale approve (provider 0 executions).
+    provider = _CountingProvider()
+    provider_should_fail = [True]
+
+    def _flaky_provider_factory():
+        if provider_should_fail[0]:
+            raise RuntimeError("transient-provider-factory-failure")
+        return provider
+
+    llm_a = _ScriptedLLM([lambda: _tool_stream([("s-err", "send_email", _send_email_args(subject="Errored Review"))])])
+    deps_a = ApprovalGraphDeps(
+        llm_client_factory=lambda: llm_a,
+        approval_store_path=approval_path,
+        mail_provider_factory=_flaky_provider_factory,
+    )
+    orig_map = ag._map_persisted_outcome
+    with override_graph_deps(deps_a), TestClient(api.app) as client:
+        res_start = client.post("/chat/graph/agent/stream", json={"query": "发邮件", "thread_id": "t-hr-err"})
+        assert res_start.status_code == 200
+        assert "approval_required" in dict(_parse_sse(res_start.text))
+
+        # Force an uncaught exception out of node_human_review during approve so LangGraph records (__error__, ...).
+        monkeypatch.setattr(ag, "_map_persisted_outcome", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("uncaught-hr-boom")))
+        rt = get_graph_runtime()
+        with pytest.raises(RuntimeError, match="uncaught-hr-boom"):
+            rt.resume("t-hr-err", decision="approve")
+        monkeypatch.setattr(ag, "_map_persisted_outcome", orig_map)
+        provider_should_fail[0] = False
+
+        err_snap = rt.get_state("t-hr-err")
+        assert any(getattr(t, "name", None) == "human_review" and getattr(t, "error", None) is not None for t in err_snap.tasks)
+        channels = [r[0] for r in rt.conn.execute("SELECT channel FROM writes").fetchall()]
+        assert "__error__" in channels and "__resume__" in channels
+        assert ag.is_waiting_human_review(err_snap) is False
+        assert ag.is_pending_approval_handoff_gap(err_snap) is False
+
+        # Direct advance_pending_approval_handoff must refuse without calling graph.invoke(None, cfg).
+        with pytest.raises(ValueError):
+            rt.advance_pending_approval_handoff("t-hr-err")
+        assert provider.calls == []
+
+        # Standalone rt.resume(..., decision="reject") must raise ValueError and execute provider 0 times.
+        with pytest.raises(ValueError):
+            rt.resume("t-hr-err", decision="reject")
+        assert provider.calls == []
+
+        # HTTP /resume(decision="reject") must return 409 and execute provider 0 times.
+        r_http_reject = client.post("/chat/graph/agent/resume", json={"thread_id": "t-hr-err", "decision": "reject"})
+        assert r_http_reject.status_code == 409
+        assert provider.calls == []
+
+    # Part B: Defense-in-depth — ApprovalStore open failure inside _approval_store_ctx fails closed (never 500 or __error__).
+    store_should_fail = [False]
+
+    def _flaky_store_factory():
+        if store_should_fail[0]:
+            raise RuntimeError("sqlite-open-transient-failure")
+        return ApprovalStore(path=approval_path)
+
+    llm_b = _ScriptedLLM(
+        [
+            lambda: _tool_stream([("s-open-a", "send_email", _send_email_args(subject="Store Open Fail Approve"))]),
+            lambda: _tool_stream([("s-open-r", "send_email", _send_email_args(subject="Store Open Fail Reject"))]),
+        ]
+    )
+    deps_b = ApprovalGraphDeps(
+        llm_client_factory=lambda: llm_b,
+        approval_store_factory=_flaky_store_factory,
+        approval_store_path=approval_path,
+        mail_provider_factory=lambda: provider,
+    )
+    with override_graph_deps(deps_b), TestClient(api.app) as client:
+        res_a = client.post("/chat/graph/agent/stream", json={"query": "发A", "thread_id": "t-store-fail-a"})
+        assert res_a.status_code == 200 and "approval_required" in dict(_parse_sse(res_a.text))
+        res_r = client.post("/chat/graph/agent/stream", json={"query": "发R", "thread_id": "t-store-fail-r"})
+        assert res_r.status_code == 200 and "approval_required" in dict(_parse_sse(res_r.text))
+
+        store_should_fail[0] = True
+        r_a = client.post("/chat/graph/agent/resume", json={"thread_id": "t-store-fail-a", "decision": "approve"})
+        assert r_a.status_code == 200, r_a.text
+        body_a = r_a.json()
+        assert body_a["status"] == "approval_unknown"
+        assert body_a["approval_status"] == "unknown"
+        assert body_a["error_code"] == "reconciliation_required"
+
+        r_r = client.post("/chat/graph/agent/resume", json={"thread_id": "t-store-fail-r", "decision": "reject"})
+        assert r_r.status_code == 200, r_r.text
+        body_r = r_r.json()
+        assert body_r["status"] == "error"
+        assert body_r["approval_status"] == "unknown"
+        assert body_r["error_code"] == "approval_store_unavailable"
+        assert provider.calls == []
+
+        rt_b = get_graph_runtime()
+        for tid in ("t-store-fail-a", "t-store-fail-r"):
+            snap_b = rt_b.get_state(tid)
+            assert snap_b.next == ()
+            assert not any(getattr(t, "error", None) is not None for t in snap_b.tasks)
+            err_rows = rt_b.conn.execute(
+                "SELECT channel FROM writes WHERE thread_id=? AND channel='__error__'", (tid,)
+            ).fetchall()
+            assert err_rows == []
+
+    shutil.rmtree(work_dir)
+    assert not work_dir.exists()
+
+
+def test_stream_preflight_cancel_bad_timeout_and_gc_disconnect_preserve_refcount_safety(monkeypatch, tmp_path):
+    import asyncio
+    import gc
+    import threading
+    import time
+    import weakref
+    import api.graph_routes as gr
+    from agents.approval_graph import is_waiting_human_review
+
+    # Part A: CancelledError during await asyncio.to_thread(_preflight) leaks 0 refs and releases Windows handles.
+    dir_cancel = tmp_path / "p0_2_cancel"
+    monkeypatch.setattr(cfg, "GRAPH_CHECKPOINT_PATH", str(dir_cancel / "cp.sqlite3"))
+    monkeypatch.setattr(cfg, "APPROVAL_STORE_PATH", str(dir_cancel / "approvals.sqlite3"))
+    monkeypatch.setattr(cfg, "WARMUP_ON_START", False)
+    monkeypatch.setattr(cfg, "MAIL_SCHEDULER_ENABLED", False)
+    monkeypatch.setattr(cfg, "CHROMA_PERSIST_DIR", str(dir_cancel / "chroma"))
+
+    deps_cancel = ApprovalGraphDeps(
+        llm_client_factory=lambda: _ScriptedLLM([lambda: _text_stream(["unused"])]),
+        approval_store_path=dir_cancel / "approvals.sqlite3",
+    )
+    entered = threading.Event()
+    release_preflight = threading.Event()
+    exited = threading.Event()
+    orig_validate = gr._validate_stream_thread
+
+    def _blocking_validate(runtime, thread_id, owner_id, *, check_busy):
+        try:
+            if check_busy:
+                entered.set()
+                assert release_preflight.wait(timeout=5.0)
+            return orig_validate(runtime, thread_id, owner_id, check_busy=check_busy)
+        finally:
+            if check_busy:
+                exited.set()
+
+    with override_graph_deps(deps_cancel):
+        rt_cancel = get_graph_runtime()
+        monkeypatch.setattr(gr, "_validate_stream_thread", _blocking_validate)
+
+        async def _cancel_during_preflight():
+            body = json.dumps({"query": "hi", "thread_id": "t-cancel-pf"}).encode("utf-8")
+            sent_req = False
+
+            async def receive():
+                nonlocal sent_req
+                if not sent_req:
+                    sent_req = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                await asyncio.sleep(5)
+                return {"type": "http.disconnect"}
+
+            async def send(_msg):
+                pass
+
+            scope = {
+                "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+                "scheme": "http", "path": "/chat/graph/agent/stream", "raw_path": b"/chat/graph/agent/stream",
+                "query_string": b"", "headers": [(b"content-type", b"application/json"), (b"host", b"127.0.0.1")],
+                "client": ("127.0.0.1", 50001), "server": ("127.0.0.1", 8000),
+            }
+            task = asyncio.create_task(api.app(scope, receive, send))
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(_cancel_during_preflight())
+        release_preflight.set()
+        assert exited.wait(timeout=5.0)
+        deadline = time.monotonic() + 3.0
+        while rt_cancel._refs != 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert rt_cancel._refs == 0
+        close_graph_runtime()
+        assert rt_cancel._closed is True and rt_cancel._closing_done is True
+
+    monkeypatch.setattr(gr, "_validate_stream_thread", orig_validate)
+    shutil.rmtree(dir_cancel)
+    assert not dir_cancel.exists()
+
+    # Part B: Invalid AGENT_RUN_TIMEOUT raising after _preflight() returns leaks 0 refs and releases Windows handles.
+    dir_bad_to = tmp_path / "p0_2_bad_timeout"
+    monkeypatch.setattr(cfg, "GRAPH_CHECKPOINT_PATH", str(dir_bad_to / "cp.sqlite3"))
+    monkeypatch.setattr(cfg, "APPROVAL_STORE_PATH", str(dir_bad_to / "approvals.sqlite3"))
+    monkeypatch.setattr(cfg, "CHROMA_PERSIST_DIR", str(dir_bad_to / "chroma"))
+    deps_bad_to = ApprovalGraphDeps(
+        llm_client_factory=lambda: _ScriptedLLM([lambda: _text_stream(["unused"])]),
+        approval_store_path=dir_bad_to / "approvals.sqlite3",
+    )
+    with override_graph_deps(deps_bad_to):
+        rt_bad_to = get_graph_runtime()
+        monkeypatch.setattr(cfg, "AGENT_RUN_TIMEOUT", "not-a-float")
+        client_no_raise = TestClient(api.app, raise_server_exceptions=False)
+        res_bad = client_no_raise.post("/chat/graph/agent/stream", json={"query": "hi", "thread_id": "t-bad-to"})
+        assert res_bad.status_code == 500
+        assert rt_bad_to._refs == 0
+        close_graph_runtime()
+        assert rt_bad_to._closed is True and rt_bad_to._closing_done is True
+
+    monkeypatch.setattr(cfg, "AGENT_RUN_TIMEOUT", 120)
+    shutil.rmtree(dir_bad_to)
+    assert not dir_bad_to.exists()
+
+    # Part C (P1-1): Client disconnects & GC collects StreamingResponse while producer is still running ->
+    # rt._refs >= 1, active_streams == 1, close_graph_runtime(timeout=0) / cache rotation MUST NOT close rt.conn
+    # until producer finishes cleanly with 0 ProgrammingError.
+    dir_gc = tmp_path / "p1_1_gc_disconnect"
+    cp_gc = dir_gc / "cp.sqlite3"
+    approval_gc = dir_gc / "approvals.sqlite3"
+    monkeypatch.setattr(cfg, "GRAPH_CHECKPOINT_PATH", str(cp_gc))
+    monkeypatch.setattr(cfg, "APPROVAL_STORE_PATH", str(approval_gc))
+    monkeypatch.setattr(cfg, "MAIL_PROVIDER", "simulated")
+    monkeypatch.setattr(cfg, "CHROMA_PERSIST_DIR", str(dir_gc / "chroma"))
+
+    in_handoff = threading.Event()
+    allow_handoff = threading.Event()
+
+    def _gated_store_factory():
+        in_handoff.set()
+        assert allow_handoff.wait(timeout=5.0)
+        return ApprovalStore(path=approval_gc)
+
+    llm_gc = _ScriptedLLM([lambda: _tool_stream([("s-gc", "send_email", _send_email_args(subject="GC Disconnect"))])])
+    deps_gc = ApprovalGraphDeps(
+        llm_client_factory=lambda: llm_gc,
+        approval_store_factory=_gated_store_factory,
+        approval_store_path=approval_gc,
+    )
+
+    resp_refs: list[weakref.ref] = []
+    orig_streaming_resp = gr.StreamingResponse
+
+    def _tracking_streaming_response(*args, **kwargs):
+        resp = orig_streaming_resp(*args, **kwargs)
+        resp_refs.append(weakref.ref(resp))
+        return resp
+
+    monkeypatch.setattr(gr, "StreamingResponse", _tracking_streaming_response)
+
+    with override_graph_deps(deps_gc):
+        rt_gc = get_graph_runtime()
+        status_code, frames = _asgi_stream_until_disconnect(
+            {"query": "发邮件", "thread_id": "t-p1-gc"},
+            lambda chunk, _all: "event: tool_end" in chunk and '"send_email"' in chunk,
+        )
+        assert status_code == 200
+        assert any("event: tool_end" in f for f in frames)
+        assert in_handoff.wait(timeout=5.0)
+
+        # Force GC of StreamingResponse while producer is still blocked inside prepare_approval handoff.
+        gc.collect()
+        gc.collect()
+        assert len(resp_refs) == 1 and resp_refs[0]() is None
+        assert rt_gc._refs >= 1
+        assert len(gr._active_streams) == 1
+
+        # Concurrent close_graph_runtime(timeout=0) and cache rebuild must NOT close rt_gc.conn before producer exits!
+        close_graph_runtime(timeout=0)
+        rt_rotated = get_graph_runtime()
+        assert rt_rotated is not rt_gc
+        assert rt_gc._close_pending is True
+        assert rt_gc._closed is False
+        assert rt_gc.conn.execute("SELECT 1").fetchone()[0] == 1
+
+        # Release producer: it completes prepare_approval + human_review interrupt writes to SQLite with 0 ProgrammingError.
+        allow_handoff.set()
+        deadline = time.monotonic() + 5.0
+        while (len(gr._active_streams) > 0 or not rt_gc._closing_done) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(gr._active_streams) == 0
+        assert rt_gc._refs == 0
+        assert rt_gc._closed is True and rt_gc._closing_done is True
+
+        # Verify producer's SQLite writes actually succeeded cleanly with no ProgrammingError!
+        snap_gc = rt_rotated.get_state("t-p1-gc")
+        assert is_waiting_human_review(snap_gc) is True
+        close_graph_runtime()
+        assert rt_rotated._closed is True and rt_rotated._closing_done is True
+
+    monkeypatch.setattr(gr, "StreamingResponse", orig_streaming_resp)
+    shutil.rmtree(dir_gc)
+    assert not dir_gc.exists()
+
+
+def test_deferred_close_waits_for_closing_done_and_respects_single_deadline(tmp_path):
+    import threading
+    import time
+
+    work_dir = tmp_path / "p1_2_closing_done"
+    rt = build_approval_graph(work_dir / "cp.sqlite3")
+    orig_finalize = rt._finalize_conn_close
+    in_finalize = threading.Event()
+    allow_finalize = threading.Event()
+    close_returned = threading.Event()
+
+    def _gated_finalize():
+        in_finalize.set()
+        assert allow_finalize.wait(timeout=5.0)
+        orig_finalize()
+
+    rt._finalize_conn_close = _gated_finalize
+
+    assert rt.try_borrow() is True
+    t_closer = threading.Thread(target=lambda: (rt.close(defer_if_busy=True, wait_timeout=2.0), close_returned.set()))
+    t_closer.start()
+
+    deadline = time.monotonic() + 3.0
+    while not rt._close_pending and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert rt._close_pending is True
+
+    t_release = threading.Thread(target=rt.release)
+    t_release.start()
+    assert in_finalize.wait(timeout=3.0)
+
+    # Last borrower set _closed=True and is mid-way through conn.close(); close(defer_if_busy=True, wait_timeout=2.0)
+    # MUST still wait for _closing_done rather than returning prematurely!
+    assert rt._closed is True
+    assert rt._closing_done is False
+    assert close_returned.wait(timeout=0.15) is False
+
+    allow_finalize.set()
+    t_release.join(timeout=5.0)
+    t_closer.join(timeout=5.0)
+    assert close_returned.is_set() is True
+    assert rt._closing_done is True
+
+    # Single deadline check for defer_if_busy=False: total wait across _refs + _closing_done must NOT double-wait.
+    work_dir2 = tmp_path / "p1_2_single_deadline"
+    rt2 = build_approval_graph(work_dir2 / "cp.sqlite3")
+    orig_finalize2 = rt2._finalize_conn_close
+    in_finalize2 = threading.Event()
+    allow_finalize2 = threading.Event()
+
+    def _gated_finalize2():
+        in_finalize2.set()
+        allow_finalize2.wait(timeout=5.0)
+        orig_finalize2()
+
+    rt2._finalize_conn_close = _gated_finalize2
+    assert rt2.try_borrow() is True
+
+    def _delayed_release():
+        time.sleep(0.08)
+        rt2.release()
+
+    t_rel2 = threading.Thread(target=_delayed_release)
+    t_rel2.start()
+    t0 = time.monotonic()
+    rt2.close(defer_if_busy=False, wait_timeout=0.2)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.35
+    allow_finalize2.set()
+    t_rel2.join(timeout=5.0)
+    assert rt2._closing_done is True
+
+    shutil.rmtree(work_dir)
+    shutil.rmtree(work_dir2)
+    assert not work_dir.exists() and not work_dir2.exists()
+
+
+@pytest.mark.parametrize("mode", ["close", "set_deps"])
+def test_inflight_build_never_backfills_cache_after_close_or_set_graph_deps(monkeypatch, tmp_path, mode):
+    import threading
+    from fastapi import HTTPException
+    import api.graph_routes as gr
+
+    work_dir = tmp_path / f"p1_3_backfill_{mode}"
+    cp_path = work_dir / "cp.sqlite3"
+    approval_path = work_dir / "approvals.sqlite3"
+    monkeypatch.setattr(cfg, "GRAPH_CHECKPOINT_PATH", str(cp_path))
+    monkeypatch.setattr(cfg, "APPROVAL_STORE_PATH", str(approval_path))
+    close_graph_runtime()
+
+    in_build = threading.Event()
+    allow_finish = threading.Event()
+    built_instances: list = []
+    orig_build = gr.build_approval_graph
+
+    def _paused_build(*args, **kwargs):
+        rt = orig_build(*args, **kwargs)
+        built_instances.append(rt)
+        in_build.set()
+        assert allow_finish.wait(timeout=5.0)
+        return rt
+
+    monkeypatch.setattr(gr, "build_approval_graph", _paused_build)
+    errors: list[BaseException] = []
+
+    def _caller():
+        try:
+            get_graph_runtime()
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        t_build = threading.Thread(target=_caller)
+        t_build.start()
+        assert in_build.wait(timeout=5.0)
+
+        if mode == "close":
+            gr.close_graph_runtime()
+        else:
+            gr.set_graph_deps(ApprovalGraphDeps(approval_store_path=work_dir / "approvals_new.sqlite3"))
+
+        allow_finish.set()
+        t_build.join(timeout=5.0)
+
+        assert len(built_instances) == 1
+        assert len(errors) == 1 and isinstance(errors[0], HTTPException) and errors[0].status_code == 503
+        assert gr._runtime_cache is None
+        assert built_instances[0]._closed is True
+        assert built_instances[0]._closing_done is True
+    finally:
+        monkeypatch.setattr(gr, "build_approval_graph", orig_build)
+        gr.set_graph_deps(None)
+        gr.close_graph_runtime()
 
     shutil.rmtree(work_dir)
     assert not work_dir.exists()

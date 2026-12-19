@@ -1,5 +1,5 @@
 # Installed dependency closure, not an untested production/model lock.
-# Captured on Windows / Python 3.10.11.
+# Captured on Windows / Python >= 3.11 (langgraph-checkpoint==4.4.1 / langgraph-checkpoint-sqlite==3.2.0 require Python >= 3.11).
 # Linux/other Python combinations require their own CI validation.
 # Roots: pytest, fastapi, pydantic, openai, httpx, python-dotenv, rank-bm25, mcp, langgraph, ijson, tzdata, PyYAML, chromadb, langgraph-checkpoint-sqlite
 aiohappyeyeballs==2.7.1

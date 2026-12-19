@@ -225,9 +225,12 @@ def is_waiting_human_review(snap: Any) -> bool:
     values = getattr(snap, "values", None) or {}
     if not values.get("approval_id"):
         return False
+    tasks = tuple(getattr(snap, "tasks", ()) or ())
+    if any(getattr(task, "error", None) is not None for task in tasks):
+        return False
     if getattr(snap, "interrupts", ()):
         return True
-    return any(getattr(task, "interrupts", ()) for task in (getattr(snap, "tasks", ()) or ()))
+    return any(getattr(task, "interrupts", ()) for task in tasks)
 
 
 def is_terminal_approval_replay_state(snap: Any) -> bool:
@@ -244,8 +247,20 @@ def is_terminal_approval_replay_state(snap: Any) -> bool:
 def is_pending_approval_handoff_gap(snap: Any) -> bool:
     if is_waiting_human_review(snap):
         return False
+    if getattr(snap, "interrupts", ()):
+        return False
     nxt = tuple(getattr(snap, "next", ()) or ())
     if nxt not in ((), ("human_review",)):
+        return False
+    tasks = tuple(getattr(snap, "tasks", ()) or ())
+    if not tasks:
+        return False
+    if any(getattr(t, "interrupts", ()) or getattr(t, "error", None) is not None for t in tasks):
+        return False
+    if nxt == ():
+        if not all(getattr(t, "name", None) == "prepare_approval" and getattr(t, "result", None) is not None for t in tasks):
+            return False
+    elif not all(getattr(t, "name", None) == "human_review" for t in tasks):
         return False
     values = getattr(snap, "values", None) or {}
     return (
@@ -535,24 +550,27 @@ def _build_nodes(deps: ApprovalGraphDeps):
         if decision not in {"approve", "reject"}:
             return {"approval_decision": decision, "status": "error", "error_code": "invalid_approval_decision",
                     "error_message": "Approval decision must be 'approve' or 'reject'."}
-        with _approval_store_ctx(deps) as store:
-            try:
-                if decision == "reject":
-                    record = store.reject(approval_id, reviewer=owner_id, note=note, owner_id=owner_id)
-                    return {"approval_decision": "reject", "approval_status": record.get("status", "rejected"),
-                            "approval_result": record.get("result"), "status": "rejected",
-                            "error_code": None, "error_message": None}
-                provider = deps.mail_provider_factory()
-                record = store.approve(approval_id, reviewer=owner_id, note=note, owner_id=owner_id, executor=provider.execute_approval)
-                return {"approval_decision": "approve", "approval_status": record.get("status", "approved"),
-                        "approval_result": record.get("result"), "status": "completed",
-                        "error_code": None, "error_message": None}
-            except Exception as exc:
+        try:
+            with _approval_store_ctx(deps) as store:
                 try:
-                    persisted = store.get(approval_id, owner_id=owner_id)
-                except Exception:
-                    persisted = None
-                return _map_persisted_outcome(decision, persisted, exc)
+                    if decision == "reject":
+                        record = store.reject(approval_id, reviewer=owner_id, note=note, owner_id=owner_id)
+                        return {"approval_decision": "reject", "approval_status": record.get("status", "rejected"),
+                                "approval_result": record.get("result"), "status": "rejected",
+                                "error_code": None, "error_message": None}
+                    provider = deps.mail_provider_factory()
+                    record = store.approve(approval_id, reviewer=owner_id, note=note, owner_id=owner_id, executor=provider.execute_approval)
+                    return {"approval_decision": "approve", "approval_status": record.get("status", "approved"),
+                            "approval_result": record.get("result"), "status": "completed",
+                            "error_code": None, "error_message": None}
+                except Exception as exc:
+                    try:
+                        persisted = store.get(approval_id, owner_id=owner_id)
+                    except Exception:
+                        persisted = None
+                    return _map_persisted_outcome(decision, persisted, exc)
+        except Exception as exc:
+            return _map_persisted_outcome(decision, None, exc)
 
     def node_finalize(state: ApprovalGraphState) -> dict[str, Any]:
         status = state.get("status") if state.get("status") in _TERMINAL_STATUSES else "error"
@@ -670,6 +688,9 @@ class ApprovalGraphRuntime:
 
     def advance_pending_approval_handoff(self, thread_id: str) -> Any:
         norm_thread = _normalize_thread_id(thread_id)
+        snap = self.get_state(norm_thread)
+        if not is_pending_approval_handoff_gap(snap):
+            raise ValueError("Thread is not at a pending approval handoff gap")
         self.graph.invoke(None, self.config_for(norm_thread))
         return self.get_state(norm_thread)
 
@@ -685,12 +706,13 @@ class ApprovalGraphRuntime:
             raise KeyError(f"Graph thread {norm_thread!r} not found")
         if is_pending_approval_handoff_gap(snap):
             snap = self.advance_pending_approval_handoff(norm_thread)
-            values = getattr(snap, "values", None) or {}
-        if not getattr(snap, "next", ()):
+            if not is_waiting_human_review(snap):
+                raise ValueError("Thread did not reach a human approval checkpoint after handoff")
+        elif not getattr(snap, "next", ()):
             if not is_terminal_approval_replay_state(snap):
                 raise ValueError("Thread is not at a terminal or resumable human approval checkpoint")
             return dict(values)
-        if not is_waiting_human_review(snap):
+        elif not is_waiting_human_review(snap):
             raise ValueError("Thread is not waiting at a human approval checkpoint")
         return self.graph.invoke(Command(resume={"decision": normalized, "note": note}), self.config_for(norm_thread))
 
@@ -712,19 +734,18 @@ class ApprovalGraphRuntime:
 
     def close(self, *, defer_if_busy: bool = False, wait_timeout: float | None = None) -> None:
         should_close = False
+        deadline = None if wait_timeout is None else time.monotonic() + max(0.0, float(wait_timeout))
         with self._close_lock:
             self._close_pending = True
-            if wait_timeout is not None and self._refs > 0 and not self._closed:
-                deadline = time.monotonic() + max(0.0, float(wait_timeout))
+            if deadline is not None and self._refs > 0 and not self._closed:
                 while self._refs > 0 and not self._closed:
                     rem = deadline - time.monotonic()
                     if rem <= 0:
                         break
                     self._close_cond.wait(timeout=rem)
             if self._closed:
-                if not defer_if_busy and not self._closing_done:
-                    wait_rem = 5.0 if wait_timeout is None else max(0.0, float(wait_timeout))
-                    end = time.monotonic() + wait_rem
+                if not self._closing_done and (not defer_if_busy or wait_timeout is not None):
+                    end = (time.monotonic() + 5.0) if deadline is None else deadline
                     while not self._closing_done:
                         rem = end - time.monotonic()
                         if rem <= 0:

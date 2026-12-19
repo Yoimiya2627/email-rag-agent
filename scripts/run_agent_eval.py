@@ -142,8 +142,13 @@ def judge_success(client: OpenAI, task: str, answer: str, *, success_criteria=""
         error_code = 'judge_provider_error'
         resp = None
         for attempt in range(len(_JUDGE_RETRY_DELAYS) + 1):
+            remaining = timeout - (time.perf_counter() - started)
+            if remaining <= 0:
+                error_code = 'judge_timeout'
+                raise TimeoutError('judge exceeded total call budget')
+            attempt_request = dict(request, timeout=remaining)
             try:
-                resp = bounded.chat.completions.create(**request)
+                resp = bounded.chat.completions.create(**attempt_request)
                 break
             except Exception as exc:
                 is_transient = (
