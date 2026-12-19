@@ -30,7 +30,7 @@ from agents.approval_graph import (
     resolve_session_id,
 )
 from agents.execution_scope import ExecutionScope, use_execution_scope
-from agents.runtime import RunContext, use_run_context
+from agents.runtime import RunCancelled, RunContext, use_run_context
 from api.security import Identity, require_identity
 from models.schemas import QueryText
 
@@ -141,8 +141,14 @@ def set_graph_deps(deps: ApprovalGraphDeps | None) -> None:
         cached = _runtime_cache
         _runtime_cache = None
     stop_active_graph_streams(timeout=max(0.0, deadline - time.monotonic()))
+    with _runtime_lock:
+        _deps_version += 1
+        rebuilt = _runtime_cache
+        _runtime_cache = None
     if cached is not None:
         cached[1].close(defer_if_busy=True, wait_timeout=max(0.0, deadline - time.monotonic()))
+    if rebuilt is not None and (cached is None or rebuilt[1] is not cached[1]):
+        rebuilt[1].close(defer_if_busy=True, wait_timeout=max(0.0, deadline - time.monotonic()))
 
 
 @contextmanager
@@ -157,11 +163,15 @@ def override_graph_deps(deps: ApprovalGraphDeps):
         set_graph_deps(previous)
 
 
-def _acquire_graph_runtime(*, borrow: bool) -> ApprovalGraphRuntime:
+def _acquire_graph_runtime(*, borrow: bool, cancel_event: threading.Event | None = None) -> ApprovalGraphRuntime:
     global _runtime_cache
+    if cancel_event is not None and cancel_event.is_set():
+        raise RunCancelled("run cancelled")
     resolved = Path(cfg.GRAPH_CHECKPOINT_PATH).expanduser().resolve()
     ident = _file_identity(resolved)
     with _runtime_lock:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RunCancelled("run cancelled")
         key = (str(resolved), ident, _deps_version)
         if _runtime_cache is not None and ident is not None and _runtime_cache[0] == key:
             rt = _runtime_cache[1]
@@ -172,10 +182,14 @@ def _acquire_graph_runtime(*, borrow: bool) -> ApprovalGraphRuntime:
                 return rt
 
     with _runtime_build_lock:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RunCancelled("run cancelled")
         resolved = Path(cfg.GRAPH_CHECKPOINT_PATH).expanduser().resolve()
         ident = _file_identity(resolved)
         stale: ApprovalGraphRuntime | None = None
         with _runtime_lock:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RunCancelled("run cancelled")
             version = _deps_version
             key = (str(resolved), ident, version)
             if _runtime_cache is not None and ident is not None and _runtime_cache[0] == key:
@@ -191,6 +205,8 @@ def _acquire_graph_runtime(*, borrow: bool) -> ApprovalGraphRuntime:
             deps = _deps_override or ApprovalGraphDeps()
         if stale is not None:
             stale.close(defer_if_busy=True)
+        if cancel_event is not None and cancel_event.is_set():
+            raise RunCancelled("run cancelled")
         try:
             candidate = build_approval_graph(resolved, deps=deps)
         except ImportError:
@@ -198,8 +214,12 @@ def _acquire_graph_runtime(*, borrow: bool) -> ApprovalGraphRuntime:
         new_key = (str(resolved), _file_identity(resolved), version)
         discard: ApprovalGraphRuntime | None = None
         active: ApprovalGraphRuntime | None = None
+        cancelled = False
         with _runtime_lock:
-            if _deps_version != version:
+            if cancel_event is not None and cancel_event.is_set():
+                discard = candidate
+                cancelled = True
+            elif _deps_version != version:
                 discard = candidate
             else:
                 if _runtime_cache is not None:
@@ -211,6 +231,8 @@ def _acquire_graph_runtime(*, borrow: bool) -> ApprovalGraphRuntime:
                     discard = candidate
         if discard is not None and discard is not active:
             discard.close(defer_if_busy=True)
+        if cancelled:
+            raise RunCancelled("run cancelled")
         if active is not None:
             return active
     raise HTTPException(503, "Graph runtime is reconfiguring; retry")
@@ -221,8 +243,8 @@ def get_graph_runtime() -> ApprovalGraphRuntime:
 
 
 @contextmanager
-def _borrow_graph_runtime_ctx() -> Iterator[ApprovalGraphRuntime]:
-    runtime = _acquire_graph_runtime(borrow=True)
+def _borrow_graph_runtime_ctx(cancel_event: threading.Event | None = None) -> Iterator[ApprovalGraphRuntime]:
+    runtime = _acquire_graph_runtime(borrow=True, cancel_event=cancel_event)
     try:
         yield runtime
     finally:
@@ -325,10 +347,14 @@ def graph_router(admission, safe_error) -> APIRouter:
             interrupted: dict[str, Any] | None = None
             done_payload: dict[str, Any] | None = None
             try:
-                with _borrow_graph_runtime_ctx() as runtime, _thread_guard(thread_id, blocking=False), admission.slot(), _execution_contexts(
+                if stopped.is_set():
+                    return
+                with _borrow_graph_runtime_ctx(cancel_event=stopped) as runtime, _thread_guard(thread_id, blocking=False), admission.slot(), _execution_contexts(
                     runtime, identity.owner_id, session_id, thread_id, operation_key, deadline, stopped,
                 ):
                     _validate_stream_thread(runtime, thread_id, identity.owner_id, check_busy=False)
+                    if stopped.is_set():
+                        return
                     stream_iter = runtime.stream_start(
                         request.query, thread_id=thread_id, owner_id=identity.owner_id,
                         session_id=session_id, operation_key=operation_key,
@@ -373,6 +399,8 @@ def graph_router(admission, safe_error) -> APIRouter:
                                         "error_code": values.get("error_code"), "tool_history": values.get("tool_history") or []}
                 if done_payload is not None and not stopped.is_set():
                     emit("done", done_payload)
+            except RunCancelled:
+                return
             except Exception as exc:
                 if not stopped.is_set():
                     emit("error", {"type": "error", "thread_id": thread_id, "error": safe_error(exc).detail, "error_code": type(exc).__name__})

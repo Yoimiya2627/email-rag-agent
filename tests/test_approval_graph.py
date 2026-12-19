@@ -1523,6 +1523,7 @@ def test_runtime_cache_survives_wal_checkpoint_ctime_mutation_and_concurrent_col
         #    while (st_dev, st_ino) remain identical -> same instance reused, 0 closed-DB errors under concurrency.
         real_os_stat = os.stat
         cp_resolved_norm = os.path.normcase(str(cp_path.resolve()))
+        stat_lock = threading.Lock()
         fake_ctime_bump = [0]
         stat_mutated_hits = [0]
 
@@ -1541,8 +1542,10 @@ def test_runtime_cache_survives_wal_checkpoint_ctime_mutation_and_concurrent_col
             st = real_os_stat(target, *a, **kw)
             try:
                 if os.path.normcase(os.path.abspath(os.fspath(target))) == cp_resolved_norm:
-                    stat_mutated_hits[0] += 1
-                    return _CtimeMutatedStat(st, fake_ctime_bump[0])
+                    with stat_lock:
+                        stat_mutated_hits[0] += 1
+                        bump = fake_ctime_bump[0]
+                    return _CtimeMutatedStat(st, bump)
             except Exception:
                 pass
             return st
@@ -1557,7 +1560,8 @@ def test_runtime_cache_survives_wal_checkpoint_ctime_mutation_and_concurrent_col
             try:
                 wal_barrier.wait(timeout=5.0)
                 for step in range(5):
-                    fake_ctime_bump[0] += 1_000_000 * (idx + 1)
+                    with stat_lock:
+                        fake_ctime_bump[0] += 1_000_000 * (idx + 1)
                     with gr._borrow_graph_runtime_ctx() as rt:
                         seen_rts.append(rt)
                         if idx == 0 and step == 2:
@@ -1897,6 +1901,7 @@ def test_stream_preflight_cancel_bad_timeout_and_gc_disconnect_preserve_refcount
     )
     entered = threading.Event()
     release_preflight = threading.Event()
+    preflight_completed = threading.Event()
     exited = threading.Event()
     orig_validate = gr._validate_stream_thread
 
@@ -1905,7 +1910,10 @@ def test_stream_preflight_cancel_bad_timeout_and_gc_disconnect_preserve_refcount
             if check_busy:
                 entered.set()
                 assert release_preflight.wait(timeout=5.0)
-            return orig_validate(runtime, thread_id, owner_id, check_busy=check_busy)
+            result = orig_validate(runtime, thread_id, owner_id, check_busy=check_busy)
+            if check_busy:
+                preflight_completed.set()
+            return result
         finally:
             if check_busy:
                 exited.set()
@@ -1936,14 +1944,18 @@ def test_stream_preflight_cancel_bad_timeout_and_gc_disconnect_preserve_refcount
                 "client": ("127.0.0.1", 50001), "server": ("127.0.0.1", 8000),
             }
             task = asyncio.create_task(api.app(scope, receive, send))
-            assert await asyncio.to_thread(entered.wait, 5.0)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
+            try:
+                assert await asyncio.to_thread(entered.wait, 5.0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                release_preflight.set()
+            finally:
+                release_preflight.set()
 
         asyncio.run(_cancel_during_preflight())
-        release_preflight.set()
         assert exited.wait(timeout=5.0)
+        assert preflight_completed.is_set()
         deadline = time.monotonic() + 3.0
         while rt_cancel._refs != 0 and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -2015,44 +2027,47 @@ def test_stream_preflight_cancel_bad_timeout_and_gc_disconnect_preserve_refcount
     monkeypatch.setattr(gr, "StreamingResponse", _tracking_streaming_response)
 
     with override_graph_deps(deps_gc):
-        rt_gc = get_graph_runtime()
-        status_code, frames = _asgi_stream_until_disconnect(
-            {"query": "发邮件", "thread_id": "t-p1-gc"},
-            lambda chunk, _all: "event: tool_end" in chunk and '"send_email"' in chunk,
-        )
-        assert status_code == 200
-        assert any("event: tool_end" in f for f in frames)
-        assert in_handoff.wait(timeout=5.0)
+        try:
+            rt_gc = get_graph_runtime()
+            status_code, frames = _asgi_stream_until_disconnect(
+                {"query": "发邮件", "thread_id": "t-p1-gc"},
+                lambda chunk, _all: "event: tool_end" in chunk and '"send_email"' in chunk,
+            )
+            assert status_code == 200
+            assert any("event: tool_end" in f for f in frames)
+            assert in_handoff.wait(timeout=5.0)
 
-        # Force GC of StreamingResponse while producer is still blocked inside prepare_approval handoff.
-        gc.collect()
-        gc.collect()
-        assert len(resp_refs) == 1 and resp_refs[0]() is None
-        assert rt_gc._refs >= 1
-        assert len(gr._active_streams) == 1
+            # Force GC of StreamingResponse while producer is still blocked inside prepare_approval handoff.
+            gc.collect()
+            gc.collect()
+            assert len(resp_refs) == 1 and resp_refs[0]() is None
+            assert rt_gc._refs >= 1
+            assert len(gr._active_streams) == 1
 
-        # Concurrent close_graph_runtime(timeout=0) and cache rebuild must NOT close rt_gc.conn before producer exits!
-        close_graph_runtime(timeout=0)
-        rt_rotated = get_graph_runtime()
-        assert rt_rotated is not rt_gc
-        assert rt_gc._close_pending is True
-        assert rt_gc._closed is False
-        assert rt_gc.conn.execute("SELECT 1").fetchone()[0] == 1
+            # Concurrent close_graph_runtime(timeout=0) and cache rebuild must NOT close rt_gc.conn before producer exits!
+            close_graph_runtime(timeout=0)
+            rt_rotated = get_graph_runtime()
+            assert rt_rotated is not rt_gc
+            assert rt_gc._close_pending is True
+            assert rt_gc._closed is False
+            assert rt_gc.conn.execute("SELECT 1").fetchone()[0] == 1
 
-        # Release producer: it completes prepare_approval + human_review interrupt writes to SQLite with 0 ProgrammingError.
-        allow_handoff.set()
-        deadline = time.monotonic() + 5.0
-        while (len(gr._active_streams) > 0 or not rt_gc._closing_done) and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert len(gr._active_streams) == 0
-        assert rt_gc._refs == 0
-        assert rt_gc._closed is True and rt_gc._closing_done is True
+            # Release producer: it completes prepare_approval + human_review interrupt writes to SQLite with 0 ProgrammingError.
+            allow_handoff.set()
+            deadline = time.monotonic() + 5.0
+            while (len(gr._active_streams) > 0 or not rt_gc._closing_done) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert len(gr._active_streams) == 0
+            assert rt_gc._refs == 0
+            assert rt_gc._closed is True and rt_gc._closing_done is True
 
-        # Verify producer's SQLite writes actually succeeded cleanly with no ProgrammingError!
-        snap_gc = rt_rotated.get_state("t-p1-gc")
-        assert is_waiting_human_review(snap_gc) is True
-        close_graph_runtime()
-        assert rt_rotated._closed is True and rt_rotated._closing_done is True
+            # Verify producer's SQLite writes actually succeeded cleanly with no ProgrammingError!
+            snap_gc = rt_rotated.get_state("t-p1-gc")
+            assert is_waiting_human_review(snap_gc) is True
+            close_graph_runtime()
+            assert rt_rotated._closed is True and rt_rotated._closing_done is True
+        finally:
+            allow_handoff.set()
 
     monkeypatch.setattr(gr, "StreamingResponse", orig_streaming_resp)
     shutil.rmtree(dir_gc)
@@ -2079,26 +2094,28 @@ def test_deferred_close_waits_for_closing_done_and_respects_single_deadline(tmp_
 
     assert rt.try_borrow() is True
     t_closer = threading.Thread(target=lambda: (rt.close(defer_if_busy=True, wait_timeout=2.0), close_returned.set()))
+    t_release: threading.Thread | None = None
     t_closer.start()
+    try:
+        deadline = time.monotonic() + 3.0
+        while not rt._close_pending and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert rt._close_pending is True
 
-    deadline = time.monotonic() + 3.0
-    while not rt._close_pending and time.monotonic() < deadline:
-        time.sleep(0.005)
-    assert rt._close_pending is True
+        t_release = threading.Thread(target=rt.release)
+        t_release.start()
+        assert in_finalize.wait(timeout=3.0)
 
-    t_release = threading.Thread(target=rt.release)
-    t_release.start()
-    assert in_finalize.wait(timeout=3.0)
-
-    # Last borrower set _closed=True and is mid-way through conn.close(); close(defer_if_busy=True, wait_timeout=2.0)
-    # MUST still wait for _closing_done rather than returning prematurely!
-    assert rt._closed is True
-    assert rt._closing_done is False
-    assert close_returned.wait(timeout=0.15) is False
-
-    allow_finalize.set()
-    t_release.join(timeout=5.0)
-    t_closer.join(timeout=5.0)
+        # Last borrower set _closed=True and is mid-way through conn.close(); close(defer_if_busy=True, wait_timeout=2.0)
+        # MUST still wait for _closing_done rather than returning prematurely!
+        assert rt._closed is True
+        assert rt._closing_done is False
+        assert close_returned.wait(timeout=0.15) is False
+    finally:
+        allow_finalize.set()
+        if t_release is not None:
+            t_release.join(timeout=5.0)
+        t_closer.join(timeout=5.0)
     assert close_returned.is_set() is True
     assert rt._closing_done is True
 
@@ -2108,6 +2125,7 @@ def test_deferred_close_waits_for_closing_done_and_respects_single_deadline(tmp_
     orig_finalize2 = rt2._finalize_conn_close
     in_finalize2 = threading.Event()
     allow_finalize2 = threading.Event()
+    rel2_ready = threading.Event()
 
     def _gated_finalize2():
         in_finalize2.set()
@@ -2118,17 +2136,26 @@ def test_deferred_close_waits_for_closing_done_and_respects_single_deadline(tmp_
     assert rt2.try_borrow() is True
 
     def _delayed_release():
-        time.sleep(0.08)
+        rel2_ready.set()
+        wait_end = time.monotonic() + 3.0
+        while not rt2._close_pending and time.monotonic() < wait_end:
+            time.sleep(0.005)
+        if rt2._close_pending:
+            time.sleep(0.35)
         rt2.release()
 
     t_rel2 = threading.Thread(target=_delayed_release)
     t_rel2.start()
-    t0 = time.monotonic()
-    rt2.close(defer_if_busy=False, wait_timeout=0.2)
-    elapsed = time.monotonic() - t0
-    assert elapsed < 0.35
-    allow_finalize2.set()
-    t_rel2.join(timeout=5.0)
+    try:
+        assert rel2_ready.wait(timeout=3.0)
+        t0 = time.monotonic()
+        rt2.close(defer_if_busy=False, wait_timeout=0.5)
+        elapsed = time.monotonic() - t0
+        assert in_finalize2.is_set()
+        assert elapsed < 0.70
+    finally:
+        allow_finalize2.set()
+        t_rel2.join(timeout=5.0)
     assert rt2._closing_done is True
 
     shutil.rmtree(work_dir)
@@ -2170,6 +2197,7 @@ def test_inflight_build_never_backfills_cache_after_close_or_set_graph_deps(monk
         except BaseException as exc:
             errors.append(exc)
 
+    t_build: threading.Thread | None = None
     try:
         t_build = threading.Thread(target=_caller)
         t_build.start()
@@ -2189,12 +2217,396 @@ def test_inflight_build_never_backfills_cache_after_close_or_set_graph_deps(monk
         assert built_instances[0]._closed is True
         assert built_instances[0]._closing_done is True
     finally:
+        allow_finish.set()
+        if t_build is not None:
+            t_build.join(timeout=5.0)
         monkeypatch.setattr(gr, "build_approval_graph", orig_build)
         gr.set_graph_deps(None)
         gr.close_graph_runtime()
 
     shutil.rmtree(work_dir)
     assert not work_dir.exists()
+
+
+def test_stopped_producer_never_resurrects_cache_or_poisons_thread_across_close_set_deps_and_early_disconnect(monkeypatch, tmp_path):
+    import asyncio
+    import threading
+    import time
+    import api.graph_routes as gr
+    from agents.runtime import RunCancelled
+
+    orig_thread_cls = gr.threading.Thread
+    orig_validate = gr._validate_stream_thread
+    orig_stop = gr.stop_active_graph_streams
+    orig_build = gr.build_approval_graph
+
+    def _make_paused_thread_cls(started_ev: threading.Event, allow_ev: threading.Event):
+        class _PausedProducerThread(orig_thread_cls):
+            def __init__(self, *args, **kwargs):
+                if kwargs.get("name") == "graph-agent-sse" and callable(kwargs.get("target")):
+                    real_target = kwargs["target"]
+
+                    def _wrapped_target(*t_args, **t_kwargs):
+                        started_ev.set()
+                        allow_ev.wait(timeout=5.0)
+                        return real_target(*t_args, **t_kwargs)
+
+                    kwargs = {**kwargs, "target": _wrapped_target}
+                super().__init__(*args, **kwargs)
+
+        return _PausedProducerThread
+
+    def _run_asgi_stream(payload: dict, disconnect_trigger: threading.Event | None = None) -> tuple[int, list[str]]:
+        async def _drive() -> tuple[int, list[str]]:
+            raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            request_sent = False
+            status_code = 0
+            frames: list[str] = []
+
+            async def receive():
+                nonlocal request_sent
+                if not request_sent:
+                    request_sent = True
+                    return {"type": "http.request", "body": raw_body, "more_body": False}
+                if disconnect_trigger is not None:
+                    await asyncio.to_thread(disconnect_trigger.wait, 5.0)
+                else:
+                    await asyncio.sleep(5.0)
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                nonlocal status_code
+                if message["type"] == "http.response.start":
+                    status_code = int(message["status"])
+                elif message["type"] == "http.response.body":
+                    chunk = (message.get("body") or b"").decode("utf-8")
+                    if chunk:
+                        frames.append(chunk)
+
+            scope = {
+                "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+                "scheme": "http", "path": "/chat/graph/agent/stream", "raw_path": b"/chat/graph/agent/stream",
+                "query_string": b"", "headers": [(b"content-type", b"application/json"), (b"host", b"127.0.0.1")],
+                "client": ("127.0.0.1", 50002), "server": ("127.0.0.1", 8000),
+            }
+            try:
+                await api.app(scope, receive, send)
+            finally:
+                if disconnect_trigger is not None:
+                    disconnect_trigger.set()
+            return status_code, frames
+
+        return asyncio.run(_drive())
+
+    monkeypatch.setattr(cfg, "MAIL_PROVIDER", "simulated")
+    monkeypatch.setattr(cfg, "WARMUP_ON_START", False)
+    monkeypatch.setattr(cfg, "MAIL_SCHEDULER_ENABLED", False)
+
+    # (a) override_graph_deps exit / set_graph_deps() triggered after worker.start() before producer enters borrow;
+    #     even if producer races into the window before stop_active_graph_streams sets stopped and rebuilds cache,
+    #     set_graph_deps() evicts & closes the rebuilt runtime cleanly and producer stops before stream_start().
+    dir_a = tmp_path / "p1_prod_set_deps"
+    monkeypatch.setattr(cfg, "GRAPH_CHECKPOINT_PATH", str(dir_a / "cp.sqlite3"))
+    monkeypatch.setattr(cfg, "APPROVAL_STORE_PATH", str(dir_a / "approvals.sqlite3"))
+    monkeypatch.setattr(cfg, "CHROMA_PERSIST_DIR", str(dir_a / "chroma"))
+    llm_a = _ScriptedLLM([lambda: _text_stream(["never-called-a"])])
+    deps_a = ApprovalGraphDeps(llm_client_factory=lambda: llm_a, approval_store_path=dir_a / "approvals.sqlite3")
+
+    worker_started_a = threading.Event()
+    allow_producer_a = threading.Event()
+    rebuilt_in_window_a = threading.Event()
+    allow_validate_a = threading.Event()
+    req_errors_a: list[BaseException] = []
+    t_req_a: threading.Thread | None = None
+
+    def _hook_validate_a(runtime, thread_id, owner_id, *, check_busy):
+        result = orig_validate(runtime, thread_id, owner_id, check_busy=check_busy)
+        if not check_busy:
+            rebuilt_in_window_a.set()
+            allow_validate_a.wait(timeout=5.0)
+        return result
+
+    def _hook_stop_a(timeout: float = 5.0):
+        if worker_started_a.is_set() and not allow_producer_a.is_set():
+            assert gr._runtime_cache is None
+            allow_producer_a.set()
+            assert rebuilt_in_window_a.wait(timeout=5.0)
+            assert gr._runtime_cache is not None
+            with gr._active_streams_lock:
+                stop_evs = [ev for ev, _ in gr._active_streams]
+
+            def _unblock_after_stop():
+                end = time.monotonic() + 5.0
+                while not all(ev.is_set() for ev in stop_evs) and time.monotonic() < end:
+                    time.sleep(0.005)
+                allow_validate_a.set()
+
+            orig_thread_cls(target=_unblock_after_stop, daemon=True).start()
+        return orig_stop(timeout=timeout)
+
+    try:
+        monkeypatch.setattr(gr.threading, "Thread", _make_paused_thread_cls(worker_started_a, allow_producer_a))
+        monkeypatch.setattr(gr, "_validate_stream_thread", _hook_validate_a)
+        monkeypatch.setattr(gr, "stop_active_graph_streams", _hook_stop_a)
+
+        with override_graph_deps(deps_a):
+            def _run_a():
+                try:
+                    _run_asgi_stream({"query": "hi-a", "thread_id": "t-race-set-deps"})
+                except BaseException as exc:
+                    req_errors_a.append(exc)
+
+            t_req_a = orig_thread_cls(target=_run_a, daemon=True)
+            t_req_a.start()
+            assert worker_started_a.wait(timeout=5.0)
+
+        t_req_a.join(timeout=5.0)
+        assert not t_req_a.is_alive()
+        assert req_errors_a == []
+        assert rebuilt_in_window_a.is_set()
+        assert gr._runtime_cache is None
+        assert len(gr._active_streams) == 0
+        assert llm_a.calls == []
+    finally:
+        allow_producer_a.set()
+        allow_validate_a.set()
+        monkeypatch.setattr(gr.threading, "Thread", orig_thread_cls)
+        monkeypatch.setattr(gr, "_validate_stream_thread", orig_validate)
+        monkeypatch.setattr(gr, "stop_active_graph_streams", orig_stop)
+        if t_req_a is not None:
+            t_req_a.join(timeout=5.0)
+        gr.set_graph_deps(None)
+        gr.close_graph_runtime()
+
+    shutil.rmtree(dir_a)
+    assert not dir_a.exists()
+
+    # (b) close_graph_runtime(timeout=0) triggered after worker.start() before producer enters borrow,
+    #     plus cancel_event firing mid-build with unchanged _deps_version -> _runtime_cache stays None, 0 WinError 32.
+    dir_b = tmp_path / "p1_prod_close_zero"
+    monkeypatch.setattr(cfg, "GRAPH_CHECKPOINT_PATH", str(dir_b / "cp.sqlite3"))
+    monkeypatch.setattr(cfg, "APPROVAL_STORE_PATH", str(dir_b / "approvals.sqlite3"))
+    monkeypatch.setattr(cfg, "CHROMA_PERSIST_DIR", str(dir_b / "chroma"))
+    llm_b = _ScriptedLLM([lambda: _text_stream(["never-called-b"])])
+    deps_b = ApprovalGraphDeps(llm_client_factory=lambda: llm_b, approval_store_path=dir_b / "approvals.sqlite3")
+
+    worker_started_b = threading.Event()
+    allow_producer_b = threading.Event()
+    after_close_b = [False]
+    builds_after_close_b = [0]
+    req_errors_b: list[BaseException] = []
+    t_req_b: threading.Thread | None = None
+
+    def _counting_build_b(*args, **kwargs):
+        if after_close_b[0]:
+            builds_after_close_b[0] += 1
+        return orig_build(*args, **kwargs)
+
+    try:
+        monkeypatch.setattr(gr.threading, "Thread", _make_paused_thread_cls(worker_started_b, allow_producer_b))
+        monkeypatch.setattr(gr, "build_approval_graph", _counting_build_b)
+
+        with override_graph_deps(deps_b):
+            def _run_b():
+                try:
+                    _run_asgi_stream({"query": "hi-b", "thread_id": "t-race-close-zero"})
+                except BaseException as exc:
+                    req_errors_b.append(exc)
+
+            t_req_b = orig_thread_cls(target=_run_b, daemon=True)
+            t_req_b.start()
+            assert worker_started_b.wait(timeout=5.0)
+
+            gr.close_graph_runtime(timeout=0)
+            assert gr._runtime_cache is None
+            after_close_b[0] = True
+            allow_producer_b.set()
+
+            t_req_b.join(timeout=5.0)
+            assert not t_req_b.is_alive()
+            deadline_b = time.monotonic() + 5.0
+            while len(gr._active_streams) > 0 and time.monotonic() < deadline_b:
+                time.sleep(0.01)
+            assert req_errors_b == []
+            assert len(gr._active_streams) == 0
+            assert gr._runtime_cache is None
+            assert builds_after_close_b[0] == 0
+            assert llm_b.calls == []
+
+            # Also verify _borrow_graph_runtime_ctx(cancel_event=...) pre-build and mid-build (unchanged _deps_version).
+            pre_cancel = threading.Event()
+            pre_cancel.set()
+            with pytest.raises(RunCancelled):
+                with gr._borrow_graph_runtime_ctx(cancel_event=pre_cancel):
+                    pass
+            assert gr._runtime_cache is None
+            assert builds_after_close_b[0] == 0
+
+            mid_cancel = threading.Event()
+            in_mid_build = threading.Event()
+            allow_mid_build = threading.Event()
+            mid_built: list = []
+
+            def _mid_build_b(*args, **kwargs):
+                rt_mid = orig_build(*args, **kwargs)
+                mid_built.append(rt_mid)
+                in_mid_build.set()
+                assert allow_mid_build.wait(timeout=5.0)
+                return rt_mid
+
+            monkeypatch.setattr(gr, "build_approval_graph", _mid_build_b)
+            mid_errors: list[BaseException] = []
+
+            def _mid_borrower():
+                try:
+                    with gr._borrow_graph_runtime_ctx(cancel_event=mid_cancel):
+                        pass
+                except BaseException as exc:
+                    mid_errors.append(exc)
+
+            t_mid = orig_thread_cls(target=_mid_borrower, daemon=True)
+            t_mid.start()
+            try:
+                assert in_mid_build.wait(timeout=5.0)
+                mid_cancel.set()
+                allow_mid_build.set()
+                t_mid.join(timeout=5.0)
+                assert not t_mid.is_alive()
+                assert len(mid_built) == 1
+                assert len(mid_errors) == 1 and isinstance(mid_errors[0], RunCancelled)
+                assert gr._runtime_cache is None
+                assert mid_built[0]._closed is True and mid_built[0]._closing_done is True
+            finally:
+                allow_mid_build.set()
+                t_mid.join(timeout=5.0)
+    finally:
+        allow_producer_b.set()
+        monkeypatch.setattr(gr.threading, "Thread", orig_thread_cls)
+        monkeypatch.setattr(gr, "build_approval_graph", orig_build)
+        if t_req_b is not None:
+            t_req_b.join(timeout=5.0)
+        gr.set_graph_deps(None)
+        gr.close_graph_runtime()
+
+    shutil.rmtree(dir_b)
+    assert not dir_b.exists()
+
+    # (c) Client immediate disconnect after worker.start() (before borrow AND after _validate_stream_thread before
+    #     stream_start) never resurrects cache or writes status='running' to poison thread_id; same thread_id retries cleanly.
+    dir_c = tmp_path / "p1_prod_early_disc"
+    monkeypatch.setattr(cfg, "GRAPH_CHECKPOINT_PATH", str(dir_c / "cp.sqlite3"))
+    monkeypatch.setattr(cfg, "APPROVAL_STORE_PATH", str(dir_c / "approvals.sqlite3"))
+    monkeypatch.setattr(cfg, "CHROMA_PERSIST_DIR", str(dir_c / "chroma"))
+    llm_c = _ScriptedLLM([lambda: _text_stream(["retried-ok"])])
+    deps_c = ApprovalGraphDeps(llm_client_factory=lambda: llm_c, approval_store_path=dir_c / "approvals.sqlite3")
+
+    worker_started_c1 = threading.Event()
+    allow_producer_c1 = threading.Event()
+    disconnect_c1 = threading.Event()
+    in_validate_c2 = threading.Event()
+    allow_validate_c2 = threading.Event()
+    disconnect_c2 = threading.Event()
+    t_req_c1: threading.Thread | None = None
+    t_req_c2: threading.Thread | None = None
+
+    def _hook_validate_c2(runtime, thread_id, owner_id, *, check_busy):
+        result = orig_validate(runtime, thread_id, owner_id, check_busy=check_busy)
+        if not check_busy:
+            in_validate_c2.set()
+            allow_validate_c2.wait(timeout=5.0)
+        return result
+
+    try:
+        with override_graph_deps(deps_c):
+            # (c1) Disconnect right after worker.start(), before producer enters _borrow_graph_runtime_ctx.
+            monkeypatch.setattr(gr.threading, "Thread", _make_paused_thread_cls(worker_started_c1, allow_producer_c1))
+            req_errors_c1: list[BaseException] = []
+
+            def _run_c1():
+                try:
+                    _run_asgi_stream({"query": "early-1", "thread_id": "t-early-disc"}, disconnect_trigger=disconnect_c1)
+                except BaseException as exc:
+                    req_errors_c1.append(exc)
+
+            t_req_c1 = orig_thread_cls(target=_run_c1, daemon=True)
+            t_req_c1.start()
+            assert worker_started_c1.wait(timeout=5.0)
+            disconnect_c1.set()
+            t_req_c1.join(timeout=5.0)
+            assert not t_req_c1.is_alive()
+            assert req_errors_c1 == []
+
+            # Evict the preflight cache entry without touching active streams, then wake stopped producer:
+            # producer must NOT resurrect _runtime_cache or touch SQLite.
+            with gr._runtime_lock:
+                preflight_cached = gr._runtime_cache
+                gr._runtime_cache = None
+            if preflight_cached is not None:
+                preflight_cached[1].close(defer_if_busy=True, wait_timeout=2.0)
+
+            allow_producer_c1.set()
+            deadline_c1 = time.monotonic() + 5.0
+            while len(gr._active_streams) > 0 and time.monotonic() < deadline_c1:
+                time.sleep(0.01)
+            assert len(gr._active_streams) == 0
+            assert gr._runtime_cache is None
+            assert llm_c.calls == []
+            monkeypatch.setattr(gr.threading, "Thread", orig_thread_cls)
+
+            # (c2) Disconnect after producer borrowed runtime & validated thread, right before runtime.stream_start().
+            monkeypatch.setattr(gr, "_validate_stream_thread", _hook_validate_c2)
+            req_errors_c2: list[BaseException] = []
+
+            def _run_c2():
+                try:
+                    _run_asgi_stream({"query": "early-2", "thread_id": "t-early-disc"}, disconnect_trigger=disconnect_c2)
+                except BaseException as exc:
+                    req_errors_c2.append(exc)
+
+            t_req_c2 = orig_thread_cls(target=_run_c2, daemon=True)
+            t_req_c2.start()
+            assert in_validate_c2.wait(timeout=5.0)
+            disconnect_c2.set()
+            t_req_c2.join(timeout=5.0)
+            assert not t_req_c2.is_alive()
+            assert req_errors_c2 == []
+
+            allow_validate_c2.set()
+            deadline_c2 = time.monotonic() + 5.0
+            while len(gr._active_streams) > 0 and time.monotonic() < deadline_c2:
+                time.sleep(0.01)
+            monkeypatch.setattr(gr, "_validate_stream_thread", orig_validate)
+            assert len(gr._active_streams) == 0
+            assert llm_c.calls == []
+            snap_before_retry = get_graph_runtime().get_state("t-early-disc")
+            assert not (getattr(snap_before_retry, "values", None) or {})
+
+            # (c3) Retrying the exact same thread_id succeeds cleanly (not poisoned with status='running' -> 409).
+            with TestClient(api.app) as client:
+                res_retry = client.post("/chat/graph/agent/stream", json={"query": "retry-ok", "thread_id": "t-early-disc"})
+                assert res_retry.status_code == 200, res_retry.text
+                events_retry = dict(_parse_sse(res_retry.text))
+                assert events_retry["done"]["status"] == "completed"
+                assert events_retry["done"]["answer"] == "retried-ok"
+                assert len(llm_c.calls) == 1
+
+        assert gr._runtime_cache is None
+    finally:
+        allow_producer_c1.set()
+        disconnect_c1.set()
+        allow_validate_c2.set()
+        disconnect_c2.set()
+        monkeypatch.setattr(gr.threading, "Thread", orig_thread_cls)
+        monkeypatch.setattr(gr, "_validate_stream_thread", orig_validate)
+        if t_req_c1 is not None:
+            t_req_c1.join(timeout=5.0)
+        if t_req_c2 is not None:
+            t_req_c2.join(timeout=5.0)
+        gr.set_graph_deps(None)
+        gr.close_graph_runtime()
+
+    shutil.rmtree(dir_c)
+    assert not dir_c.exists()
 
 
 
