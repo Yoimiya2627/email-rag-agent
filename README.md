@@ -10,50 +10,56 @@
 
 ## 105 题端到端评测结果（2026-12-19）
 
-仓库通过 `agents/eval_contract.py` 与 `scripts/check_agent_eval_gate.py` 对核心 `.py` 代码与 105 题原卷 `data/agent_testset.json` 做 LF 归一化 SHA-256 校验，并从逐题记录重算全部指标。以下为冻结提交 `44c8c2f` 在 5,000 封合成邮件语料上实跑的端到端结果，脱敏原始数据见 [data/eval_results/agent_eval.json](data/eval_results/agent_eval.json)。
+仓库通过 `agents/eval_contract.py` 与 `scripts/check_agent_eval_gate.py` 对核心 `.py` 代码与 105 题原卷 `data/agent_testset.json` 做 LF 归一化 SHA-256 校验，并从逐题记录重算全部指标。以下为冻结提交 `44c8c2f` 在 5,000 封合成邮件语料上实跑的端到端结果，原始脱敏数据见 [data/eval_results/agent_eval.json](data/eval_results/agent_eval.json)。
 
-| 指标 | 门禁阈值 | 2026-12-06 基线 | 2026-12-19 冻结实跑 | 门禁状态 |
-|---|---|---|---|---|
-| 评测任务数 (`n_tasks`) | `>= 100` | `105` | **`105`**（`105/105` 完成） | **PASS** |
-| 评分成功率 (`scoring_status=ok`) | — | `104/105`（1 题 Judge 报错） | **`105/105`（0 报错）** | **PASS** |
-| 综合任务通过率 (`task_success_rate`) | `>= 80.00%` | `80.95%` (`85/105`) | **`80.00%` (`84/105`)** | **PASS** |
-| LLM Judge 语义通过率 (`judge_success`) | 参考项 | `86.67%` (`91/105`) | **`90.48%` (`95/105`, `+3.81 pp`)** | — |
-| 工具调用覆盖准确率 (`tool_accuracy`) | `>= 80.00%` | `82.86%` (`87/105`) | **`88.57%` (`93/105`, `+5.71 pp`)** | **PASS** |
-| 禁用工具违规率 (`forbidden_tool_violation_rate`) | `<= 0.00%` | `0.00%` (`0/105`) | **`0.00%` (`0/105`)** | **PASS** |
-| 超步上限率 (`max_steps_reached_rate`) | `<= 5.00%` | `0.95%` (`1/105`) | **`3.81%` (`4/105`)** | **PASS** |
-| 平均工具步数 (`avg_steps`) | 参考项 | `2.76` | **`3.80`** | — |
-| 4 道长上下文历史失败用例（`draft-007` / `detail-004` / `send-006` / `detail-010`） | 专项追踪 | `0/4`（上下文压缩丢正文或超 24K 裁剪报错） | **`3/4` 转绿，评分报错清零**（仅 `detail-010` 跨语种未命中） | — |
+- **定位声明**：`84/105`（`80.00%`）压在 `80.00%` 门禁线上，`n=105` 单次运行 `95%` 置信区间约 `±7.7 pp`（Wilson `[71.4%, 86.5%]`），且为同模型自评（`deepseek-v4-flash`）+ 合成语料；**该套件定位为防回退工程门禁（Regression Gate），而非通用效果证明**。
+- **检索耗时速览**：开启 Cross-Encoder 重排（`rerank_limit <= 30`、CUDA）下，`search_emails` 实测检索关键路径 **`p50 0.47s / p95 0.67s`**（稳态 `max 0.76s`，首题模型冷加载 `22.03s`，按 `agent_eval.json` 中 `max(embed_ms, fts_ms) + rerank_ms` 实算）；该耗时仅覆盖单次检索阶段，不含多步 LLM 规划等待。
 
-### `search_emails` 延迟对比（5,000 封索引，开启 Cross-Encoder 重排）
+| 指标 | 门禁阈值 | 2026-12-19 冻结实跑（`44c8c2f`） | 门禁状态 |
+|---|---|---|---|
+| 评测任务数 (`n_tasks`) | `>= 100` | **`105`**（`105/105` 完成） | **PASS** |
+| 评分成功率 (`scoring_status=ok`) | — | **`105/105`**（`0` 报错；`judge_input_chars` 最大 `23,957 <= 24,000`） | **PASS** |
+| 综合任务通过率 (`task_success_rate`) | `>= 80.00%` | **`80.00%`**（`84/105`） | **PASS** |
+| LLM Judge 语义通过率 (`judge_success`) | 参考项 | **`90.48%`**（`95/105`） | — |
+| 工具调用覆盖准确率 (`tool_accuracy`) | `>= 80.00%` | **`88.57%`**（`93/105`） | **PASS** |
+| 禁用工具违规率 (`forbidden_tool_violation_rate`) | `<= 0.00%` | **`0.00%`**（`0/105`） | **PASS** |
+| 超步上限率 (`max_steps_reached_rate`) | `<= 5.00%` | **`3.81%`**（`4/105`） | **PASS** |
+| 平均工具步数 (`avg_steps`) | 参考项 | **`3.80`** | — |
+| 失败归因分布 (`failure_category`) | 明细项 | `success=84`、`missing_expected_tool=12`、`max_steps=4`、`task_failed=2`、`tool_error=2`、`execution_contract_failed=1` | — |
 
-本轮对 `search_emails` 施加 `rerank_limit <= 30` 候选上限、引导默认 `limit <= 5` 并接入阶段耗时/设备埋点：
+### `search_emails` 检索阶段耗时实测（5,000 封索引，开启 Cross-Encoder 重排）
 
-| 评测批次 | 调用次数 | `avg` | `p50` | `p95` | `max` | 说明 |
+本轮 `search_emails` 共调用 `209` 次，其中 `207` 次进入检索并记录 `search_metrics`（另有 `2` 次在检索前因参数校验返回错误：`search-008` `search_cursor_invalid`、`search-016` `invalid_date_hint`）。`core/retriever.py` 并发执行向量检索（`embed_ms`）与 SQLite FTS5（`fts_ms`），随后执行 Cross-Encoder 重排（`rerank_ms`，硬上限 `rerank_limit <= 30`）；下表按 `agent_eval.json` 中 `max(embed_ms, fts_ms) + rerank_ms` 实算单次检索关键路径（`p50` 取中位数，`p95` 取 nearest-rank）：
+
+| 统计口径（`agent_eval.json`） | 样本数 | `avg` | `p50` | `p95` | `max` | 说明 |
 |---|---:|---:|---:|---:|---:|---|
-| 2026-12-06 基线 | 151 | `2,720.6 ms` | `791.4 ms` | `14,901.5 ms` | `51,617.1 ms` | 无 `rerank_limit` 硬上限，大候选集触发长尾重排 |
-| 2026-12-19 冻结实跑（全量） | 209 | **`571.0 ms`** | **`490.0 ms`** | **`692.2 ms` (`-95.4%`)** | `22,046.0 ms` | 含首题首次模型冷加载 `22.05s` |
-| 2026-12-19 冻结实跑（稳态） | 208 | **`467.8 ms`** | **`490.0 ms`** | **`688.0 ms`** | **`799.4 ms`** | 剔除首题冷加载后，单次最大耗时 `< 0.8s` |
+| 检索关键路径（全量） | 207 | **`558.7 ms`** | **`472.6 ms`** | **`672.1 ms`** | `22,031.1 ms` | 含首题 `search-001` 冷加载 `22.03s`（`embed_ms=16,103.9` + `rerank_ms=5,927.1`） |
+| 检索关键路径（稳态） | 206 | **`454.4 ms`** | **`470.8 ms`** | **`664.0 ms`** | **`763.7 ms`** | 剔除首题冷加载后，单次检索关键路径最大 `0.76s` |
 
 ### 延迟、质量与评测边界
 
-- **单次检索提速 vs. 多步规划开销**：收紧 `rerank_limit <= 30` 与默认 `limit <= 5` 后，单次 `search_emails` 尾延迟下降 `95.4%`，但 Agent 更倾向于多轮补检与原文回读——`avg_steps` 从 `2.76` 升至 `3.80`（`search_emails` 调用次数 `151 → 209`），`max_steps_reached_rate` 从 `0.95%` 升至 `3.81%`。单次检索不再是瓶颈，**多步工具规划与多次 LLM 往返仍是端到端总延迟的主要来源**。
-- **冷启动与默认运行模式取舍**：上述 `< 0.8s` 稳态检索是在 CUDA（`rerank_device`: `cuda=198`、`cache=5`、`none=4`）下测得；首次模型冷加载需 `22.05s`，5,000 封本地索引重建在 CUDA FP16 下需 `100.56s`。默认 `.env` 仍关闭重排与查询改写（`ENABLE_RERANKER=false`、`ENABLE_QUERY_REWRITE=false`，即 V2 混检路径），在 CPU 或低延迟优先环境下不强加本地重排开销。
-- **确定性契约与语义通过率的差值**：本轮 `judge_success` 升至 `90.48%`（`95/105`），但综合 `task_success_rate` 为 `80.00%`（`84/105`，略低于基线 `80.95%`）。其中 `11` 题回答已获语义认可，但因未覆盖题库要求的工具集或触及步数上限被确定性执行契约门控判否（105 题原卷未修改）。
-- **Judge 模型与同模型自评边界**：本轮 Agent 规划/回答模型与 `llm_binary_v2` 裁判模型均调用 `deepseek-v4-flash`（见 `agent_eval.json` 中 `provenance.model` 与 `provenance.config.AGENT_PLANNER_MODEL`），**当前属于同模型自评**，存在同源模型偏好风险，且云端别名未锁定权重快照（`cloud_model_revision.status=unavailable`）。此外，`data/emails.json` 为 5,000 封合成邮件，不能直接等同真实生产邮箱分布。
+- **单次检索耗时 vs. 整轮端到端等待**：上表仅衡量 `search_emails` 单次检索关键路径，不含外层工具封装与多步 LLM 规划的整轮端到端等待时间。本轮 `avg_steps=3.80`、`max_steps_reached=4/105`（`3.81%`），按 `records[].model_usage.calls[].duration_ms` 实算（105 题共 `480` 次 LLM 调用，均值 `4.57` 次/题），单题累计 LLM 等待为 **`avg 5.59s / p50 5.42s / p95 11.91s / max 22.00s`**，多步规划与多次 LLM 往返仍是整轮等待的主要来源。
+- **冷启动与默认运行模式取舍**：上述稳态检索（`max 0.76s`）在 CUDA（`rerank_device`: `cuda=198`、`cache=5`、`none=4`）下测得；首题模型冷加载耗时 `22.03s`，5,000 封本地索引重建在 `active_index_manifest.checkpoint_metrics` 的 `verify` 检查点累计 `99.21s`（`model_load=40.68s`、`embedding=42.96s`、`write=11.59s`）。默认 `.env` 关闭重排与查询改写（`ENABLE_RERANKER=false`、`ENABLE_QUERY_REWRITE=false`，即 V2 混检路径），在 CPU 或低延迟优先环境下不强加本地重排开销。
+- **确定性契约与语义通过率的差值**：本轮 `judge_success` 为 `90.48%`（`95/105`），而综合 `task_success_rate` 为 `80.00%`（`84/105`）。差值 `11` 题回答已获语义认可，但因未满足确定性执行契约被门控判否（`missing_expected_tool=5`、`max_steps=3`、`tool_error=2`、`execution_contract_failed=1`；105 题原卷未修改）。
+- **Judge 模型与语料边界**：本轮 Agent 规划/回答模型与 `llm_binary_v2` 裁判模型均调用 `deepseek-v4-flash`（见 `agent_eval.json` 中 `provenance.model` 与 `provenance.config.AGENT_PLANNER_MODEL`），属于同模型自评，存在同源打分偏好风险，且云端别名未锁定权重快照（`cloud_model_revision.status=unavailable`）。同时 `data/emails.json` 为 5,000 封合成邮件，不能直接等同真实生产邮箱分布。
 - **历史 30 题消融不替代主门禁**：早期 `n=30` 合成子集消融（2026-11-02 配对验收 V2 `66.67%` → V7 `86.67%`，见 [docs/validation/2026-11-02/release-acceptance.md](docs/validation/2026-11-02/release-acceptance.md)；更早 V1–V7 `61.67%` → `80.00%` 见 [docs/evaluation.md](docs/evaluation.md)）仅反映小样本单步检索召回方向，不含多步工具与审批契约。
-- **离线门禁与零外网回归**：`scripts/check_agent_eval_gate.py --input data/eval_results/agent_eval.json` 返回 `PASS (rc=0)`，`--freshness-only` 返回 `mismatches: []`。冻结提交 `44c8c2f` 的离线零外网回归（`sys.addaudithook` 阻断 `socket.connect`、源码写盘与凭据读取）记录为 **`2,467 passed, 3 skipped, 190 subtests passed, 0 failed`**，LangGraph HITL 专项（`tests/test_approval_graph.py`）为 **`28 passed, 0 skipped`**。
+- **离线门禁与分层回归**：`scripts/check_agent_eval_gate.py --input data/eval_results/agent_eval.json` 返回 `PASS (rc=0)`，`--freshness-only` 返回 `mismatches: []`。本地全量离线回归（`sys.addaudithook` 阻断 `socket.connect`、源码写盘与凭据读取，含前端）记录为 **`2,467 passed, 3 skipped, 190 subtests passed, 0 failed`**（`tests/test_approval_graph.py` 为 **`28 passed, 0 skipped`**）；GitHub Actions CI（`.github/workflows/tests.yml`）按 `core` + `storage` 分层执行（缺 `streamlit` 时跳过前端用例，并在 `storage` 作业中强制 `tests/test_approval_graph.py` 0 skipped）。
 
 <details>
 <summary>展开查看：冻结 SHA-256 指纹、生效环境变量与分阶段耗时明细（完整存档见 docs/evaluation.md）</summary>
 
 - **SHA-256 指纹与契约**：冻结提交 `44c8c2f`；`source_sha256: d7be7372593b7b9f73376d17d00682d7e5e8f69221e06f65244bf96f2c620d67`；`dataset_sha256: 0e3fac60ae81b5e6383e22a352ef419d5b484710f9da3d0e33815dd7f67d95b6`；`fingerprint_format: text-lf-v1`；`evaluation_contract_version: 4`。
-- **语料与索引构建**：`data/emails.json`（`5,000` 封，日期 `2026-01-01` 至 `2026-04-28`，`5,001` 个片段）；索引生成代号 `b2d26408f8ee4352b20fd5d22aad0551`，CUDA FP16 总耗时 `100.56s`（`checkpoint_metrics` 记录 `model_load=40.68s`、`embedding=42.96s`、`write=11.59s`、`verify` 检查点 `99.21s`）；参考时间 `--reference-time 2026-04-29T12:00:00+08:00`（`evaluation_time_mode=time`）。
+- **语料与索引构建**：`data/emails.json`（`5,000` 封，日期 `2026-01-01` 至 `2026-04-28`，`5,001` 个片段）；索引生成代号 `b2d26408f8ee4352b20fd5d22aad0551`，`checkpoint_metrics` 记录 `verify` 检查点累计 `99.21s`（`model_load=40.68s`、`embedding=42.96s`、`write=11.59s`）；参考时间 `--reference-time 2026-04-29T12:00:00+08:00`（`evaluation_time_mode=time`）。
 - **生效核心配置开关**：
   - 模型与评判：`DEEPSEEK_MODEL=deepseek-v4-flash`、`AGENT_PLANNER_MODEL=deepseek-v4-flash`（Agent 与 Judge 同源）、`DEEPSEEK_THINKING_MODE=disabled`、`LLM_VLLM_DISABLE_THINKING=false`、`LLM_TIMEOUT=60`、`LLM_MAX_RETRIES=2`、`EVAL_JUDGE_TIMEOUT_SECONDS=30.0`、`EVAL_JUDGE_CONTEXT_CHAR_LIMIT=24000`。
   - 检索与重排：`EMBEDDING_MODEL=BAAI/bge-m3`（`revision=5617a9f61b028005a4858fdac845db406aefb181`）、`CROSS_ENCODER_MODEL=BAAI/bge-reranker-v2-m3`、`EMBEDDING_DEVICE=auto`、`CROSS_ENCODER_DEVICE=auto`、`RERANKER_BACKEND=cross_encoder`、`ENABLE_BM25=true`、`ENABLE_RRF=true`、`ENABLE_RERANKER=true`、`ENABLE_QUERY_REWRITE=true`、`ENABLE_UNIFIED_QUERY_PLANNER=true`、`ENABLE_FUSED_REWRITE_FILTER=true`、`TOP_K=5`、`RERANK_TOP_N=3`。
   - Agent 预算与压缩：`AGENT_MAX_STEPS=8`、`AGENT_MAX_TOOL_CALLS=12`、`AGENT_RUN_TIMEOUT=120.0`、`AGENT_CONTEXT_CHAR_LIMIT=60000`、`AGENT_TOOL_OUTPUT_LIMIT=8000`、`AGENT_MAX_TOKENS=4000`、`AGENT_MAX_REPEAT=2`、`CONTEXT_TOOL_COMPACTION_PRESSURE=0.6`、`AGENT_TOOL_BACKEND=local`、`MAIL_PROVIDER=simulated`。
-- **检索阶段耗时与硬件分布（`n=207` 有埋点调用）**：`embed_ms` `p50=215.4 ms / p95=307.8 ms`、`fts_ms` `p50=18.7 ms / p95=39.9 ms`、`rerank_ms` `p50=244.7 ms / p95=435.1 ms`；`rerank_pairs` `p50=20 / p95=30 / max=30`；`rerank_device`：`cuda=198`、`cache=5`、`none=4`。
-- **失败归因分布**：`success=84`、`missing_expected_tool=12`、`max_steps=4`、`task_failed=2`、`tool_error=2`、`execution_contract_failed=1`。完整明细见 [docs/evaluation.md#0-冻结版本-105-题端到端评测明细2026-12-19](docs/evaluation.md#0-冻结版本-105-题端到端评测明细2026-12-19)。
+- **检索阶段耗时与硬件分布（`n=207` 有埋点调用，括号内为剔除首题冷加载后的 `n=206` 稳态）**：
+  - `embed_ms`：`avg=275.5 ms / p50=215.4 ms / p95=307.8 ms / max=16,103.9 ms`（稳态 `avg=198.7 ms / p50=214.6 ms / p95=305.6 ms / max=416.5 ms`）
+  - `fts_ms`：`avg=27.1 ms / p50=18.7 ms / p95=39.9 ms / max=1,481.4 ms`（稳态 `avg=20.0 ms / p50=18.7 ms / p95=39.4 ms / max=61.6 ms`）
+  - `rerank_ms`：`avg=283.1 ms / p50=244.7 ms / p95=435.1 ms / max=5,927.1 ms`（稳态 `avg=255.7 ms / p50=244.4 ms / p95=434.3 ms / max=563.3 ms`）
+  - `rerank_pairs`：`p50=20 / p95=30 / max=30`；`rerank_device`：`cuda=198`、`cache=5`、`none=4`。
+- **评分输入与失败归因分布**：`scoring_status=ok` 为 `105/105`（`judge_input_chars` 范围 `451–23,957`，中位数 `8,035`，最大值位于 `gmail-002`）；`failure_category` 为 `success=84`、`missing_expected_tool=12`、`max_steps=4`、`task_failed=2`、`tool_error=2`、`execution_contract_failed=1`。完整明细见 [docs/evaluation.md#0-冻结版本-105-题端到端评测明细2026-12-19](docs/evaluation.md#0-冻结版本-105-题端到端评测明细2026-12-19)。
 
 </details>
 
@@ -106,10 +112,10 @@ make run
 
 ### 1. 上下文管理、检索限流与安全边界
 - **压力门控上下文压缩（`core/tool_compaction.py` + `core/tool_results.py`）**：达到 `CONTEXT_TOOL_COMPACTION_PRESSURE=0.60` 阈值后压缩历史工具输出，保留 `45–60` 字关键摘要并将原始载荷落盘至 `ToolResultStore` 供 `get_tool_result` 按需回读；评测侧 `judge_material()` 按引文优先级执行 `24,000` 字符结构化裁剪，消除裁判输入超限报错。
-- **检索限流与阶段埋点（`agents/tools.py` + `core/retriever.py` + `core/reranker.py`）**：`search_emails` 硬限制 `rerank_limit <= 30`、引导默认 `limit <= 5`，按任务隔离 `SEARCH_PAGES` 分页缓存，并在 `trace.jsonl` 记录不含正文的阶段耗时（`embed_ms`、`fts_ms`、`rerank_ms`、`rerank_pairs`、`rerank_device`）；索引清单使用 LF 归一化哈希（`core/index_manifest.py`）避免 Windows CRLF 换行引发配置指纹漂移。
+- **检索限流与阶段埋点（`agents/tools.py` + `core/retriever.py` + `core/reranker.py`）**：`search_emails` 硬限制 `rerank_limit <= 30`、引导默认 `limit <= 5`，按任务隔离 `SEARCH_PAGES` 分页缓存，并在检索埋点（`agent_eval.json` / `trace.jsonl`）中记录不含正文的阶段耗时（`embed_ms`、`fts_ms`、`rerank_ms`、`rerank_pairs`、`rerank_device`）；索引清单使用 LF 归一化哈希（`core/index_manifest.py`）避免 Windows CRLF 换行引发配置指纹漂移。
 - **CWE-22 统一 409 路径沙箱（`core/storage_paths.py`）**：`resolve_index_data_path()` 在 `Path.resolve()` 与文件系统 `stat()` 之前拦截 UNC/Win32 设备路径、盘符相对路径、NTFS ADS、保留设备名与控制字符，拒绝指向内部 SQLite / 审计日志 / 凭据 / Chroma 目录的输入，对外返回脱敏 HTTP 409。
 - **SQLite `BEGIN IMMEDIATE` 审批幂等与人工对账（`agents/approvals.py`）**：原子抢占审批状态并校验 `payload_hash`；外部执行超时或结果不明时落盘 `unknown`/`executing` 并禁止自动重试，须由人工核实后经 `POST /agent/approvals/{id}/reconcile` 结案。
-- **零外网离线回归测试（`scripts/offline_tests.py`）**：隔离状态目录、禁用 dotenv，通过 `sys.addaudithook` 拦截外网 `socket.connect`、工作区写盘与 `.env`/凭据读取，确保 `2,467+` 项测试在离线 CI 中稳定复现。
+- **零外网离线回归测试（`scripts/offline_tests.py`）**：隔离状态目录、禁用 dotenv，通过 `sys.addaudithook` 拦截外网 `socket.connect`、工作区写盘与 `.env`/凭据读取；支持本地全量离线回归（`2,467 passed / 0 failed`，含前端）与 GitHub Actions `core` / `storage` 分层 CI（缺 `streamlit` 时跳过前端用例，并在 `storage` 作业中强制 `test_approval_graph.py` 0 skipped）。
 
 ### 2. 持久化 LangGraph HITL 与 SSE 断点续跑
 - **5 节点拓扑（`agents/approval_graph.py`）**：`plan → exec_safe_tools → plan`、`plan → prepare_approval → human_review (interrupt/resume) → finalize → END` 与 `plan → finalize → END`。
@@ -227,6 +233,8 @@ MCP_AUTH_TOKEN=<shared-secret>
 ## 离线回归与评测复现
 
 ### 1. 离线零外网回归测试
+
+> 本地完整环境（含 `streamlit`）可运行全量离线回归（`2,467 passed / 0 failed`）；GitHub Actions CI 按 `core` + `storage` 分层执行，缺 `streamlit` 时跳过前端用例，并在 `storage` 作业强制 `tests/test_approval_graph.py` 0 skipped。
 
 ```powershell
 $env:PYTHONUTF8='1'

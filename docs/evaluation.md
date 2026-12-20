@@ -1,6 +1,6 @@
-# 评测口径、冻结基线明细与历史消融（V1–V7）
+# 评测口径、冻结实测明细与历史消融（V1–V7）
 
-> **当前主评测基线**：当前冻结版本的端到端评测结果以 105 题离线门禁报告为准，概览见 [README.md](../README.md#105-题端到端评测结果2026-12-19)，原始脱敏数据固化于 [data/eval_results/agent_eval.json](../data/eval_results/agent_eval.json)。本文先记录该 105 题批次的完整复现指纹、配置开关、失败归因与检索分阶段耗时；后半部分保留早期 30 题合成子集 V1–V7 检索消融数据，仅作历史参考。
+> **当前主评测门禁**：当前冻结版本的端到端评测结果以 105 题离线门禁报告为准，概览见 [README.md](../README.md#105-题端到端评测结果2026-12-19)，原始脱敏数据固化于 [data/eval_results/agent_eval.json](../data/eval_results/agent_eval.json)。本文先记录该 105 题批次的完整复现指纹、配置开关、失败归因与检索分阶段耗时；后半部分保留早期 30 题合成子集 V1–V7 检索消融数据，仅作历史参考。
 
 ---
 
@@ -13,9 +13,9 @@
   - `dataset_sha256`：`0e3fac60ae81b5e6383e22a352ef419d5b484710f9da3d0e33815dd7f67d95b6`
   - `fingerprint_format`：`text-lf-v1`；`evaluation_contract_version`：`4`（105 题原卷未修改）
   - 语料与索引清单指纹：`corpus.sha256=1ff438ec31e72aaca35c38fbb5f6e9dffcf5f8e19b769eade646a7366107c346`、`index_manifest.sha256=bfb3594c0c0d1ef872bf91a0646ee125594744c9a0a3057be2f939bc3dd76557`
-- **语料与本地索引**：`data/emails.json` 为 `5,000` 封合成邮件（日期覆盖 `2026-01-01` 至 `2026-04-28`，切分 `5,001` 个片段）；使用冻结代码重建 Chroma + SQLite FTS5 sidecar 索引（`generation=b2d26408f8ee4352b20fd5d22aad0551`，CUDA FP16 全程 `100.56s`，其中 `checkpoint_metrics` 记录 `model_load=40.68s`、`embedding=42.96s`、`write=11.59s`、`verify` 检查点累计 `99.21s`）。
+- **语料与本地索引**：`data/emails.json` 为 `5,000` 封合成邮件（日期覆盖 `2026-01-01` 至 `2026-04-28`，切分 `5,001` 个片段）；使用冻结代码重建 Chroma + SQLite FTS5 sidecar 索引（`generation=b2d26408f8ee4352b20fd5d22aad0551`，`active_index_manifest.checkpoint_metrics` 记录 `verify` 检查点累计 `99.21s`，其中 `model_load=40.68s`、`embedding=42.96s`、`write=11.59s`）。
 - **参考时间**：`--reference-time 2026-04-29T12:00:00+08:00`（`evaluation_time_mode=time`）。
-- **被测模型与 Judge 模型（同模型自评）**：Agent 规划/回答模型与 `llm_binary_v2` 语义裁判均调用 `deepseek-v4-flash`（见 `agent_eval.json` 中的 `provenance.model` 与 `provenance.config.AGENT_PLANNER_MODEL`，以及 `scripts/run_agent_eval.py` 中的裁判调用）。**当前属于同模型自评**，存在同源模型打分偏好风险，且云端别名未锁定权重快照（`cloud_model_revision.status=unavailable`）；为降低自评偏差，综合通过率 `task_success_rate` 同时受确定性执行契约门控（工具执行状态、期望工具覆盖、禁用工具零违规、步数上限与工具断言）。
+- **被测模型、Judge 同源性与门禁定位**：Agent 规划/回答模型与 `llm_binary_v2` 语义裁判均调用 `deepseek-v4-flash`（见 `agent_eval.json` 中的 `provenance.model` 与 `provenance.config.AGENT_PLANNER_MODEL`，以及 `scripts/run_agent_eval.py` 中的裁判调用）。**当前属于同模型自评**，存在同源打分偏好风险，且云端别名未锁定权重快照（`cloud_model_revision.status=unavailable`）；同时 `84/105`（`80.00%`）刚好压在 `80.00%` 门禁线上，`n=105` 单次运行 `95%` 置信区间约 `±7.7 pp`（Wilson `[71.4%, 86.5%]`），语料为合成邮件。因此**该套件定位为防回退工程门禁（Regression Gate），而非通用效果证明**；综合通过率 `task_success_rate` 同时受确定性执行契约门控（工具执行状态、期望工具覆盖、禁用工具零违规、步数上限与工具断言）。
 
 ### 生效配置开关（摘自 `agent_eval.json`）
 
@@ -23,18 +23,23 @@
 - **检索与重排**：`EMBEDDING_MODEL=BAAI/bge-m3`（`revision=5617a9f61b028005a4858fdac845db406aefb181`）、`CROSS_ENCODER_MODEL=BAAI/bge-reranker-v2-m3`、`EMBEDDING_DEVICE=auto`、`CROSS_ENCODER_DEVICE=auto`、`RERANKER_BACKEND=cross_encoder`、`ENABLE_BM25=true`、`ENABLE_RRF=true`、`ENABLE_RERANKER=true`、`ENABLE_QUERY_REWRITE=true`、`ENABLE_UNIFIED_QUERY_PLANNER=true`、`ENABLE_FUSED_REWRITE_FILTER=true`、`TOP_K=5`、`RERANK_TOP_N=3`。
 - **Agent 预算与压缩**：`AGENT_MAX_STEPS=8`、`AGENT_MAX_TOOL_CALLS=12`、`AGENT_RUN_TIMEOUT=120.0`、`AGENT_CONTEXT_CHAR_LIMIT=60000`、`AGENT_TOOL_OUTPUT_LIMIT=8000`、`AGENT_MAX_TOKENS=4000`、`AGENT_MAX_REPEAT=2`、`CONTEXT_TOOL_COMPACTION_PRESSURE=0.6`、`AGENT_TOOL_BACKEND=local`、`MAIL_PROVIDER=simulated`。
 
-### 失败归因与长上下文专项用例
+### 失败归因与评分输入边界
 
-- **105 题结果分布**（`summary` 与逐题统计一致）：`success=84`（`80.00%`）、`missing_expected_tool=12`、`max_steps=4`（`3.81%`）、`task_failed=2`、`tool_error=2`、`execution_contract_failed=1`；`scoring_status=ok` 为 `105/105`（0 报错）。其中 `95/105`（`90.48%`）通过了语义判断，但有 `11` 题因未满足确定性执行契约（缺期望工具或触及步数上限）被门控判为未通过。
-- **4 道长上下文历史失败用例追踪**（此前因上下文压缩丢失关键正文或超 24,000 字符评判预算报错的 `draft-007`、`detail-004`、`send-006`、`detail-010`）：本轮 `3/4` 转绿（`draft-007`、`detail-004`、`send-006` 均通过且评分正常），评分报错清零；仅 `detail-010`（英文提问检索中文邮件）因跨语种未命中仍未通过（`judge_input_chars=23674`，评分正常完成）。
+- **105 题结果分布**（`summary` 与逐题统计一致）：`task_success_rate=80.00%`（`84/105`）、`tool_accuracy=88.57%`（`93/105`）、`forbidden_tool_violation_rate=0.00%`（`0/105`）、`max_steps_reached_rate=3.81%`（`4/105`）、`avg_steps=3.80`；精确 `failure_category` 分布为 `success=84`、`missing_expected_tool=12`、`max_steps=4`、`task_failed=2`、`tool_error=2`、`execution_contract_failed=1`。
+- **评分成功率与输入上限**：`scoring_status=ok` 为 `105/105`（`0` 评分报错）；全部 105 题的 `judge_material()` 输入均严格压在 `<= 24,000` 字符预算内（`judge_input_chars` 最小值 `451`、中位数 `8,035`、最大值 `23,957`，位于 `gmail-002`）。
+- **语义通过率与确定性契约差值**：`judge_success` 为 `90.48%`（`95/105`），与 `task_success_rate`（`84/105`）相差 `11` 题；该 `11` 题回答通过语义判断，但因未满足确定性执行契约被门控判否（`missing_expected_tool=5`、`max_steps=3`、`tool_error=2`、`execution_contract_failed=1`）。
 
-### `search_emails` 分阶段耗时与硬件分布（`n=207` 有埋点调用）
+### `search_emails` 分阶段耗时与硬件分布（`agent_eval.json` 实算）
 
-- `embed_ms`：`p50=215.4 ms` / `p95=307.8 ms`
-- `fts_ms`：`p50=18.7 ms` / `p95=39.9 ms`
-- `rerank_ms`：`p50=244.7 ms` / `p95=435.1 ms`
-- `rerank_pairs`：`p50=20` / `p95=30` / `max=30`（`rerank_limit <= 30` 硬上限 100% 生效）
+本轮 `search_emails` 共调用 `209` 次，其中 `207` 次进入检索并记录 `search_metrics`（另有 `2` 次在检索前因参数校验报错：`search-008` `search_cursor_invalid`、`search-016` `invalid_date_hint`）。`core/retriever.py` 并发执行向量检索（`embed_ms`）与 SQLite FTS5（`fts_ms`），随后执行 Cross-Encoder 重排（`rerank_ms`）；以下分位按 `p50`=中位数、`p95`=nearest-rank 实算（括号内为剔除首题 `search-001` 冷加载后的 `n=206` 稳态）：
+
+- 检索关键路径 `max(embed_ms, fts_ms) + rerank_ms`：`avg=558.7 ms` / `p50=472.6 ms` / `p95=672.1 ms` / `max=22,031.1 ms`（稳态 `avg=454.4 ms` / `p50=470.8 ms` / `p95=664.0 ms` / `max=763.7 ms`）
+- `embed_ms`：`avg=275.5 ms` / `p50=215.4 ms` / `p95=307.8 ms` / `max=16,103.9 ms`（稳态 `avg=198.7 ms` / `p50=214.6 ms` / `p95=305.6 ms` / `max=416.5 ms`）
+- `fts_ms`：`avg=27.1 ms` / `p50=18.7 ms` / `p95=39.9 ms` / `max=1,481.4 ms`（稳态 `avg=20.0 ms` / `p50=18.7 ms` / `p95=39.4 ms` / `max=61.6 ms`）
+- `rerank_ms`：`avg=283.1 ms` / `p50=244.7 ms` / `p95=435.1 ms` / `max=5,927.1 ms`（稳态 `avg=255.7 ms` / `p50=244.4 ms` / `p95=434.3 ms` / `max=563.3 ms`）
+- `rerank_pairs`：`p50=20` / `p95=30` / `max=30`（全部 `207` 次均满足 `rerank_limit <= 30` 上限）
 - `rerank_device`：`cuda=198`、`cache=5`、`none=4`
+- **端到端等待口径提示**：上述指标仅覆盖 `search_emails` 单次检索阶段，不含外层封装与多步 LLM 规划等待；按 `records[].model_usage.calls[].duration_ms` 实算（105 题共 `480` 次 LLM 调用，均值 `4.57` 次/题），单题累计 LLM 等待为 `avg=5.59s`（`5,588.7 ms`）、`p50=5.42s`（`5,421.0 ms`）、`p95=11.91s`（`11,906.0 ms`）、`max=22.00s`（`21,998.0 ms`）。
 
 ### 历史 30 题检索消融边界提示
 
